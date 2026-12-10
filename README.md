@@ -12,7 +12,7 @@ Sibling to our Lumia 830 (`tesla`, 32-bit MSM8926) bring-up, kept in its own rep
 
 ## Where It Stands
 
-**Status (10 Dec 2026): Repository initialized — waiting for the Lumia 950 XL to arrive on the desk.**
+**Status (10 Dec 2026): Repository initialized — waiting for the Lumia 950 XL to arrive on the desk.** Track progress and claim work via the pinned Route & Milestone Tracker ([#21](https://github.com/a7ex-turcan/relumia-950xl/issues/21)).
 
 Nothing has been read from or written to the phone yet. All hardware claims in [docs/findings.md](docs/findings.md) are pre-arrival reading only and must be verified against the actual unit's MTP/UEFI/ACPI/Windows 10 Mobile dump on Day 1 ([docs/day1-bringup.md](docs/day1-bringup.md)).
 

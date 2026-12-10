@@ -81,4 +81,4 @@ This repository is authorized low-level bring-up of the owner's own Lumia 950 XL
   - PowerShell: `$env:GH_TOKEN = (gh auth token -h github.com -u a7ex-turcan)`
   - Git Bash: `export GH_TOKEN=$(gh auth token -h github.com -u a7ex-turcan)`
 - **Local git identity:** configured in `.git/config`; leave it as-is.
-- **Issues as the plan:** track each bring-up milestone and subsystem as a GitHub issue with priority (`P0`–`P3`) and `area:` labels; mark `in-progress` when claimed so parallel agents don't duplicate work; close only after **live verification** on the phone with evidence logged.
+- **Issues as the plan:** `#21` is the pinned Route & Milestone Tracker. Track each bring-up milestone and subsystem as a GitHub issue with priority (`P0`–`P3`) and `area:` labels; mark `in-progress` when claimed so parallel agents don't duplicate work; close only after **live verification** on the phone with evidence logged.
