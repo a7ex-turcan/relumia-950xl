@@ -1,0 +1,27 @@
+# Pictures from the webcam: never published
+captures/
+
+# What comes off the phone or goes onto it: flash backups, partitions, firmware packages.
+# A backup holds the phone's IMEI, serial number, MAC addresses, and radio calibration:
+# it stays strictly on this PC.
+dumps/
+backups/
+firmware/
+*.ffu
+*.img
+*.bin
+*.mbn
+*.hex
+*.ede
+*.edp
+*.vhd
+*.vhdx
+
+# Downloaded tools, worktrees, and build output
+vendor/
+out/
+build/
+
+.venv/
+__pycache__/
+*.pyc
