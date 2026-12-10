@@ -67,5 +67,6 @@ Each step is verified on the real phone before building on top of it:
 | [docs/phone.md](docs/phone.md) | What this specific unit has reported about itself (non-identifying metadata + partition layout) |
 | [docs/log.md](docs/log.md) | Chronological log of everything done to the phone (tools, files, hashes, outcomes) |
 | [docs/recovery-ffu.md](docs/recovery-ffu.md) | Stock FFU and Emergency Download (EDL) soft-brick recovery runbook |
+| [docs/wpinternals-3.0-from-source.md](docs/wpinternals-3.0-from-source.md) | Prebuilt patched WPinternals 3.0 (`3.0-preview4.1`) location, 5 source patches, and safe CLI usage |
 | [docs/multi-agent.md](docs/multi-agent.md) | Multi-agent worktree isolation, patch/DT numbering, RAM limits, and live-phone window handoff rules |
 | [tools/README.md](tools/README.md) | Reusable host helpers (`mtp_info.py`, `cam.py`, `shell.py`, `push.py`, `pull.py`, Windows hive/MainOS extractors) |

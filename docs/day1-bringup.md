@@ -16,7 +16,8 @@ Execute these steps **in order** once the phone arrives. Log every step (timesta
    .venv\Scripts\python tools\cam.py day1-desk-check
    ```
    Verify framing and focus (`captures/day1-desk-check.jpg`, gitignored).
-3. Verify free disk space on `D:` (need at least ~45 GB free for the 32 GB raw eMMC dump + stock FFU + extracted dumps; ~200+ GB later for LineageOS `arm64`).
+3. Copy our already-built patched **WPinternals 3.0** (`../relumia/vendor/wpinternals-3.0-build/` → `vendor/wpinternals-3.0-build/`, see [docs/wpinternals-3.0-from-source.md](wpinternals-3.0-from-source.md)) and portable `platform-tools` (`../relumia/vendor/platform-tools/` → `vendor/platform-tools/`) into `vendor/` (gitignored) so you don't have to rebuild or redownload them.
+4. Verify free disk space on `D:` (need at least ~45 GB free for the 32 GB raw eMMC dump + stock FFU + extracted dumps; ~200+ GB later for LineageOS `arm64`).
 
 ---
 
@@ -50,7 +51,7 @@ Before any unlock attempt:
 ## Step 3 — Unlock the Spec-B Bootloader
 
 1. Check battery level first (prefer ≥ 50% charged before unlocking).
-2. Unlock with WPinternals (elevated with owner approval; never auto-kill an active flash/unlock write).
+2. Unlock with our **patched WPinternals 3.0** (`vendor/wpinternals-3.0-build/WPinternals.exe`, see [docs/wpinternals-3.0-from-source.md](wpinternals-3.0-from-source.md) — elevated via `Start-Process -Verb RunAs -Wait` with owner approval; read progress from `C:\ProgramData\WPInternals\WPInternals.log`; never auto-kill an active flash/unlock write). Do not waste time on WPinternals 2.9.2 for Spec-B unlock.
 3. Verify via `-ShowPhoneInfo` that UEFI Secure Boot is disabled and Mass Storage Mode works.
 4. Confirm stock Windows 10 Mobile still boots cleanly.
 

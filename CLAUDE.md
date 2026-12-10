@@ -71,6 +71,9 @@ This repository is authorized low-level bring-up of the owner's own Lumia 950 XL
 - **Webcam:** `tools/cam.py` saves frames into `captures/` (ignored) and always restores auto-exposure on exit (`Cam.close()`). Look at one whole frame before relying on crops.
 - **Git Bash note:** write scripts as files, not shell heredocs (Git Bash mangles backslashes in heredocs); prefix Linux phone paths with `MSYS_NO_PATHCONV=1`.
 - **Downloaded third-party tools** (WPinternals, Google `platform-tools`, Google USB driver, `iasl`) go in `vendor/` (gitignored), never in tracked paths.
+- **Already built on this PC (don't redo from scratch!):**
+  - Our patched **WPinternals 3.0 (`3.0-preview4.1`)** desktop binary is already built in the sibling workspace `../relumia/vendor/wpinternals-3.0-build/` (copy to `vendor/wpinternals-3.0-build/`; see [docs/wpinternals-3.0-from-source.md](docs/wpinternals-3.0-from-source.md) for all 5 patches and how to run it elevated via `C:\ProgramData\WPInternals\WPInternals.log`). It also contains the `DiscUtils.*.dll` assemblies used by `tools/windows/extract-mainos.ps1`.
+  - Portable Google `platform-tools` (`adb.exe`, `fastboot.exe`) and the signed Google USB driver are already unpacked in `../relumia/vendor/platform-tools/` and `../relumia/vendor/google-usb-driver/` (copy into `vendor/` as needed).
 
 ---
 
