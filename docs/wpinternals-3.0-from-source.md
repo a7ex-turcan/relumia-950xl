@@ -35,13 +35,17 @@ WPinternals **2.9.2** (the newest release with a prebuilt binary) frequently fai
 3. **`WPinternals/CommandLine.cs`** — remove interactive `Console.ReadKey()` in `CloseConsole`.
 4. **`WPinternals/ViewModels/LumiaV2UnlockBootViewModel.cs` (scanner loop)** — keep `AllocateAsyncBuffersOnPhone = true` instead of toggling it off on even attempts, and log `(GapFill, AssumeImgInGap, AsyncBuf)` per attempt (needed on MSM8926; verify behavior on MSM8994 if flashing-profile scan runs).
 5. **`WPinternals/ViewModels/LumiaV2UnlockBootViewModel.cs` (`AsyncFlash` init)** — add brief settle delays (`350 ms` before `StartAsyncFlash()`, `250 ms` before `EndAsyncFlash()`) plus a 5-try retry wrapper to survive transient `NOKXFFE` WinUSB pipe hiccups on AMD xHCI host controllers.
+6. **`WPinternals/ViewModels/PhoneNotifierViewModel.cs` & `WPinternals/Models/MassStorage.cs` (dual-Lumia coexistence isolation)** — strictly pin arrival/removal matching to Microsoft **`VID_045E`** (`PID_0A00`, `PID_0A01&MI_04`, `PID_0A02`) and guard Mass Storage matching to `Size > 20 GB`, completely ignoring any co-attached Nokia Lumia 830 (`VID_0421`, 16 GB eMMC).
+7. **`WPinternals/HelperClasses/LogFile.cs` & `WPinternals/Config/WPinternalsConfig.cs` (separate log/config)** — write to `C:\ProgramData\WPInternals\WPInternals-950xl.log` and `WPInternals-950xl.config` so there is zero lock or repository collision with the sibling Lumia 830 workspace.
+8. **`WPinternals/Models/Lumia/UEFI/Flash/LumiaFlashAppPhoneInfo.cs` & `WPinternals/CommandLine.cs` (`-ShowPhoneInfo`, `-ContinueBoot`, `-UnlockBootloaderNoMSC`)** — log non-identifying Normal-mode fields (`Operator`, `ManufacturerModelName`, `ProductCode`, `SwVersion`, `HwVersion`) plus FlashApp `PlatformID`, `EmmcSizeInSectors`, and `SdCardSizeInSectors`; add `-ContinueBoot` (`NOKA`) and `-UnlockBootloaderNoMSC` (`SkipMassStorage: true`, completing Spec-B `UEFI_BS_NV` + `EFIESP` split unlock cleanly without invoking Microsoft's UEFI `SBMSM` Mass Storage Mode, which fails USB descriptor enumeration on AMD USB 3.10 xHCI ports).
+9. **`WPinternals/ViewModels/LumiaUnlockBootloaderViewModel.cs`** — log Mass Storage manual-reset instructions with `LogType.FileAndConsole` so CLI logs stay complete.
 
 ---
 
 ## Running It Safely
 
-- Shared config/profile repository lives at `C:\ProgramData\WPInternals\`.
+- Isolated config/log live at `C:\ProgramData\WPInternals\WPInternals-950xl.config` and `C:\ProgramData\WPInternals\WPInternals-950xl.log` (never collides with sibling `WPInternals.log`/`WPInternals.config`).
 - Always run **elevated** (ask owner for UAC approval) via `Start-Process -Verb RunAs -Wait` without redirecting stdout/stderr (WPinternals allocates its own console and can hang on redirected pipes).
-- **Read progress and results from `C:\ProgramData\WPInternals\WPInternals.log`.**
+- **Read progress and results from `C:\ProgramData\WPInternals\WPInternals-950xl.log`.**
 - **Never auto-kill an active flash/unlock write.**
 - Verify unlock afterward with `-ShowPhoneInfo` (`UEFI Secure Boot: Disabled`).

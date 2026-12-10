@@ -12,18 +12,18 @@ Sibling to our Lumia 830 (`tesla`, 32-bit MSM8926) bring-up, kept in its own rep
 
 ## Where It Stands
 
-**Status (10 Dec 2026): Repository initialized — waiting for the Lumia 950 XL to arrive on the desk.** Track progress and claim work via the pinned Route & Milestone Tracker ([#21](https://github.com/a7ex-turcan/relumia-950xl/issues/21)).
+**Status (10 Dec 2026): Day-1 Steps 1–3 complete — `RM-1116` (`059X523`) identified, stock FFU + EDL loaders verified, Spec-B bootloader unlocked, custom dual-boot `EFIESP` flashed & stock W10M boot verified live.** Next mandatory step: full 32 GB raw eMMC backup + ACPI/W10M ground-truth extraction (Step 4). Track progress and claim work via the pinned Route & Milestone Tracker ([#21](https://github.com/a7ex-turcan/relumia-950xl/issues/21)).
 
-Nothing has been read from or written to the phone yet. All hardware claims in [docs/findings.md](docs/findings.md) are pre-arrival reading only and must be verified against the actual unit's MTP/UEFI/ACPI/Windows 10 Mobile dump on Day 1 ([docs/day1-bringup.md](docs/day1-bringup.md)).
+All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival reading until verified against this unit's ACPI (`PLAT`), Windows 10 Mobile (`MainOS`), and live mainline Linux dumps ([docs/day1-bringup.md](docs/day1-bringup.md)).
 
 ### Hardware status under mainline Linux / LineageOS
 
 | Subsystem | Status | Notes |
 |---|---|---|
-| Bootloader unlock (Spec-B) | not started | Step 2 — WPinternals |
-| Full eMMC backup (32 GB) | not started | Step 3 — mandatory before any write |
-| Second-stage bootloader / fastboot | not started | Step 4 — BootShim / LumiaWOA UEFI / lk2nd |
-| Mainline Linux (`arm64`) + USB RNDIS shell | not started | Step 5 — `qcom/msm8994-microsoft-cityman` |
+| Bootloader unlock (Spec-B) | **done** | Verified live 10 Dec 2026 (`UEFI Secure Boot: Disabled`, 41-partition GPT, `VID_045E`-pinned WPinternals 3.0) |
+| Full eMMC backup (32 GB) | next | Step 4 — mandatory before any write to `MainOS`/`Data` |
+| Second-stage bootloader / fastboot | in progress | Dual-boot `EFIESP` flashed (default W10M verified live; Vol Up BootShim/`lk2nd`, Vol Down Developer Menu) |
+| Mainline Linux (`arm64`) + USB RNDIS shell | not started | Step 6 — `qcom/msm8994-msft-lumia-octagon-cityman` (`172.16.43.1/24`) |
 | Display (1440×2560 AMOLED, MDP5/DSI) | not started | `simpledrm` first, real DSI/AMOLED later |
 | Touch | not started | Verify IC & startup delay from ACPI/W10M |
 | Keys & vibration | not started | Power, Vol Up/Down, two-stage camera key, haptics |
@@ -49,7 +49,7 @@ Each step is verified on the real phone before building on top of it:
 3. **Unlock the Spec-B bootloader** with WPinternals.
 4. **Full raw eMMC backup** (~32 GB) + standalone device-unique partitions (`DPP`, `MODEM_FS*`, `PLAT`, GPT) into `backups/` (gitignored), verified by streaming + readback SHA-256. Extract ACPI tables (`DSDT`/`SSDT`) and Windows 10 Mobile driver/registry inventory into `dumps/` (gitignored) to populate [docs/board.md](docs/board.md).
 5. **Second-stage boot + `fastboot` / RAM-only boot loop** (BootShim + UEFI / `lk2nd` on `EFIESP`, leaving stock Windows 10 Mobile bootable for recovery and safe charging).
-6. **Mainline Linux (`arm64`) with USB networking (`172.16.42.1`)** booted purely from RAM — the fast feedback loop for hardware probing and driver development.
+6. **Mainline Linux (`arm64`) with USB networking (`172.16.43.1`)** booted purely from RAM — the fast feedback loop for hardware probing and driver development.
 7. **LineageOS (`arm64`)** on our mainline kernel up to home screen + touch + GPU (`freedreno`).
 8. **Subsystem bring-up, one piece at a time** (often in parallel git worktrees): display/brightness, Wi-Fi/BT, sensors, audio, haptics, NFC, battery gauge & charging, cameras & flash, modem, suspend.
 

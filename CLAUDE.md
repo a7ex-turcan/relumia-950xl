@@ -10,9 +10,14 @@ Read [README.md](README.md), [docs/findings.md](docs/findings.md), and [docs/day
 
 > This block goes stale as work progresses. When it disagrees with `README.md`, `docs/log.md`, or GitHub issues, **they are the truth** — check them first and verify the phone's actual state before acting.
 
-- **Phase:** Repository bootstrapped; **waiting for the Lumia 950 XL to arrive on the desk.**
-- **Phone state:** Not yet connected or inspected. Variant (`RM-1085` Single-SIM vs `RM-1116` Dual-SIM), product code, and Windows 10 Mobile build are **unknown** until Day-1 read-only inspection.
-- **First action when the phone arrives:** Follow [docs/day1-bringup.md](docs/day1-bringup.md) step by step — read-only MTP/USB check first, download matching stock FFU + emergency loaders, unlock Spec-B bootloader, take a full verified raw eMMC backup (~32 GB) before writing anything to eMMC, then extract ACPI (`PLAT`) and Windows 10 Mobile driver/registry files into `dumps/` (gitignored).
+- **Phase:** Day-1 Steps 1–3 complete (**Spec-B bootloader unlocked**, dual-boot `EFIESP` flashed and stock W10M boot verified live). **Next mandatory gate: Step 4 — full 32 GB raw eMMC backup + ACPI (`PLAT`) / W10M (`MainOS`) extraction before any permanent write to `MainOS`, `Data`, or Android partitions.**
+- **Phone state:** Microsoft **Lumia 950 XL Dual SIM (`RM-1116`, product code `059X523`, `PlatformID: Microsoft.MSM8994.P6211.2.1`)**, Windows 10 Mobile **`10.0.15254.0`** (1709), Firmware `01078.00053.16236.35018`, **UEFI Secure Boot: Disabled**, battery `99%`, connected on rear motherboard USB-C (`AMD USB 3.10`). Stock FFU + emergency loaders verified in `firmware/`. Dual-boot `EFIESP` flashed (`default` W10M verified live, Vol Up BootShim/`lk2nd`, Vol Down Developer Menu); `BACKUP_EFIESP`, `BACKUP_BS_NV`, `DPP`, `PLAT`, `MODEM_FS*`, `MainOS`, `Data` 100% untouched.
+- **CRITICAL — Co-attached Nokia Lumia 830 (`../relumia/`):** The owner's Lumia 830 (`VID_0421` / Android `VID_18D1` / USB RNDIS `172.16.42.1/24`) is permanently plugged into this same PC with active sibling agents working on it.
+  - **NEVER unplug, reboot, flash, or collide with the Lumia 830 or its agents.**
+  - Only use our local `VID_045E`-pinned `vendor/wpinternals-3.0-build/WPinternals.exe` (logs/config isolated at `WPInternals-950xl.log`/`.config`; ignores `VID_0421` and disks `<= 20 GB`).
+  - **Mainline Linux USB RNDIS subnet:** use **`172.16.43.1/24`** (never `172.16.42.1/24`, which belongs to the Lumia 830).
+  - **Never run bare `fastboot` or `adb`** without pinning `-s <serial>` and ensuring zero collision with 830 agents; prefer zero-`fastboot` boot/dump paths when available.
+  - **Desk camera (`tools/cam.py`):** pointed at both phones side by side — **Left = Lumia 830 (silver)**, **Right = Lumia 950 XL (black)**.
 
 ---
 
