@@ -79,3 +79,60 @@ Chronological record of everything read from or done to the Lumia 950 XL, newest
 - **Verified live (`18:14:25`):**
   - Desk webcam (`captures/after-efiesp-w10m-booted.jpg`, gitignored; 950 XL right, co-attached Lumia 830 left) confirmed clean stock Windows 10 Mobile boot (no gears, no BitLocker, navigation bar active).
   - `tools/mtp_info.py`: `Lumia 950 XL Dual SIM`, Windows 10 Mobile **`10.0.15254.0`**, battery **`99%`**, `VID_045E&PID_0A00` OK. Co-attached Lumia 830 untouched.
+
+### 18:40–19:16 First RAM-only Linux boot attempts off `EFIESP` (BootShim → `UEFI.elf` → `systemd-boot` → Linux 6.12) — all blocked by `bootarm.efi`
+
+*Reconstructed on 11 Dec from the Antigravity session transcript and `WPInternals-950xl.log`; only hash prefixes were recorded for the intermediate images, and only the last one (v3) survives on disk.*
+
+- Built (Docker `relumia-950xl-builder`, `--cpus=2 --memory=2g`) mainline `arm64` Linux `6.12.121-cityman-day1`: `vmlinuz.efi` (EFI zboot, built-in static BusyBox initramfs, RNDIS on `172.16.43.1/24`, `qcom_wdt`, `panic=5 oops=panic`, no charger/FG drivers) + upstream `msm8994-msft-lumia-octagon-cityman.dtb` + `systemd-bootaa64.efi` + WOA-Project `Lumia950XLPkg` `UEFI.elf` + LumiaWOA `BootShim.efi`. Recipe: `tools/linux/` (uncommitted at the time).
+- `EFIESP` images `efiesp-cityman-linux-day1.bin`, each flashed with `VID_045E`-pinned WPinternals `-FlashPartition EFIESP` (all exit 0, `LumiaV3CustomFlash`):
+  - **18:47** v0 (`e96504cd…`): BootShim entry + `nointegritychecks`/`testsigning`. To make room, the image **dropped `mobilestartup.efi`, `ffuloader.efi`, `resetphone.efi`**. Boot menu showed, but Vol Down inside the menu fired the `customactions` hotkey.
+  - **18:59** v1 (`8845eaf6…`): `customactions`/`processcustomactionsfirst` removed → menu navigates. Selecting BootShim → "a file that is signed incorrectly" error.
+  - **19:03** v1 + `bootarm.efi` patched with WPinternals `SecureBootHack-V1` (`cd2c92e1…`): **UEFI refused the modified `bootarm.efi` — "Press any key to shut down" loop** (Platform Secure Boot still checks `bootarm.efi`).
+  - **19:16** v2 (`04f70319…`): stock signed `bootarm.efi` restored; `nointegritychecks`+`testsigning` on `{bootmgr}`, `{globalsettings}`, `{bootloadersettings}` (so **Windows Loader inherited `testsigning`**); signed + unsigned BootShim entries. Phone left overnight.
+
+## 11 Dec 2026
+
+### 08:18–09:24 BootShim still rejected (`0xc0000428`); Developer Menu UEFI-variable operations; Windows starts crash-looping
+
+- 08:18–08:24: v2 boot menu → both BootShim entries → silent sad face (graphical error UX via `{inherit}`).
+- ~08:31–08:37: owner ran **Developer Menu → Advanced → UEFI Variable Service → "Delete SecureBoot Policy Variable"** (no on-screen result). Rationale (disassembly of `bootarm.efi` `10.0.10573.1000`): a `CurrentPolicy` with flag `0x2000` makes `bootarm.efi` enforce signatures even with UEFI Secure Boot disabled.
+- **08:40** v3 (`de54e917b4e0dd4e2bd079fe02d0dba03a5a8ba91f747da06060fd1d06d2209e`): removed `SbcpFlightPolicy.p7b` and `{inherit}` on the BootShim entries, `{globalsettings}` `250000E0=0` (text errors). BootShim (signed and unsigned) → **`File: \EFI\BOOT\BootShim.efi` `Status: 0xc0000428`**.
+- ~09:10–09:24: owner ran "Dump Boottime/Runtime Variables" and scrolled "Delete Selected Variables" (result not recorded).
+- **~09:24: Windows Loader → blue `:(` crash.** First Windows attempt that is known to have failed. Per `WPInternals-950xl.log`, the phone was in **`Mode: Normal` (W10M running)** when the 18:47, 18:59 and 19:02 (10 Dec) flashes and the **08:39:42 (11 Dec) flash started**. So Windows booted under v0–v2, including **after** the 08:31–08:37 policy-variable delete.
+
+### 09:46–09:54 Restored the known-good `EFIESP` — Windows still crash-loops → cause is outside `EFIESP`
+
+- 09:46 camera: 950 XL on the blue `:(` screen, not on USB.
+- **09:51:53** flashed `efiesp-cityman-step5.bin` (SHA-256 `8fb4a55db37d92b3bf15a306d4656e975857ecf3958a27be62fac21f46003485`, the image live-verified booting W10M at 18:14 on 10 Dec), `VID_045E`-pinned WPinternals `-FlashPartition EFIESP`, exit 0; `SecureBoot: Disabled (Platform: Enabled, UEFI: Disabled)` unchanged.
+- **Live (09:52–09:54):** steady boot loop, ~56 s period: `Lumia BootMgr` (`PID_0A02`) on USB ~4 s → Windows Loader → blue `:(` ~45 s later → reboot. Windows never reaches `PID_0A00`.
+- Conclusion: **the `EFIESP` contents are not the cause.** Something that survives an `EFIESP` reflash changed after 18:14 on 10 Dec. Suspects: UEFI variables (Developer Menu deletes), or `MainOS`/`Data` state written by a Windows boot under the v0–v3 BCDs (`testsigning` inherited). `BACKUP_EFIESP`, `BACKUP_BS_NV`, `DPP`, `PLAT`, `MODEM_FS*`, `MainOS` and `Data` have **not been written** by any tool. Co-attached Lumia 830 untouched.
+
+### 09:59–10:05 Developer Menu USB Mass Storage on the front-panel USB-C — fails like the rear port
+
+- Temporarily disabled volume automount on the PC (`mountvol /N`, owner-approved; restored with `mountvol /E` at 10:05) and armed an elevated raw-backup waiter (`dumps/msc/backup-950xl.ps1` → `tools/windows/raw-backup.py`, matches only a disk of exactly `31,268,536,320` B, sets it offline + read-only, two-pass SHA-256).
+- Owner moved the USB-C-to-C cable to the **front-panel USB-C (`AMD USB 3.20` chipset controller)** and entered Developer Menu → USB Mass Storage Mode (phone screen: "USB Mass Storage").
+- **Live:** `Unknown USB Device (Device Descriptor Request Failed)` (`VID_0000&PID_0002`) on `AMD USB 3.20`, same as the rear `AMD USB 3.10` port on 10 Dec. Owner confirms USB-A-to-C cables never enumerate the 950 XL on this PC in any mode; only USB-C-to-C works.
+- Conclusion: **UEFI USB Mass Storage is not usable on this PC**, on either AMD xHCI controller. Zero writes to the phone in this step.
+
+### 10:08–10:12 Reset `UEFI_BS_NV` to the WPinternals unlock image — Windows still fails; failure timed at ~5 s after hand-off
+
+- WPinternals source confirms the Spec-B `SB` NV image "normally leads to endless-loops when the NV-variables are enumerated" and carries a loop-breaker hack. The Developer Menu variable dump at 09:10 never ended, so a broken `UEFI_BS_NV` was suspected.
+- **10:09:10** flashed `UEFI_BS_NV` (`94720..95231`) with `dumps/wpinternals/sb-decompressed.bin`: byte-identical to the decompressed `WPinternals.SB` resource, SHA-256 `e0cd3600a9e1d4a014e0211797e3481e144f7183abe25eb6d13464869c8e10a2`, the same bytes the 18:00 unlock wrote. `VID_045E`-pinned `-FlashPartition UEFI_BS_NV`, owner-approved, rear USB-C, `Custom flash succeeded!`, exit 0. UEFI rebooted cleanly to BootMgr at 10:09:18.
+- **Live:** unchanged ~57 s loop. Camera burst (blue-screen detector) + USB timeline: BootMgr on USB 10:11:13 → hand-off 10:11:21 → **blue `:(` at 10:11:26 (~5 s after hand-off)** → held until 10:12:00 → reset → BootMgr 10:12:10. The failure is early: either `winload.efi` refusing to load something, or an early kernel stop. It is not a late crash.
+- `UEFI_BS_NV` is ruled out as the cause (it now holds exactly the image Windows booted from at 18:03/18:14 on 10 Dec).
+
+### 10:14–10:16 Text error UX on the known-good `EFIESP` — no error text, still blue `:(` → Windows kernel stop, not a boot-manager refusal
+
+- **10:14:58** flashed `efiesp-cityman-step5-texterr.bin` (SHA-256 `fba3901e28b31716bb0911338b2aeff2c059bba105013c019a02c67f0d0538dc`): `step5` with only `{globalsettings}` `250000E0` 1 → 0 (text boot errors, as v3 had for BootShim). Exit 0.
+- **Live:** hand-off ~10:15:16 → blue `:(` at 10:15:21 → held to 10:15:55 → reset. **No `File:`/`Status:` text** → `bootarm.efi`/`winload.efi` report no error. This is an early **Windows kernel stop** (~5 s after hand-off; ~35 s on screen, presumably writing a dump).
+- Evidence table (Windows result vs Windows Loader inheriting `testsigning`/`nointegritychecks` vs `SbcpFlightPolicy.p7b` present): v2 yes/present → **running 08:39:42 (after the policy delete)**; v3 yes/**removed** → `:(`; `step5` (+text) **no**/present → `:(`. Working hypothesis: Windows re-created the Secure Boot policy variable on its ~08:38 boot, and under that policy it needs both.
+
+### 10:19–10:21 v2 boot configuration rebuilt → **Windows 10 Mobile boots again** (verified live)
+
+- Built `efiesp-cityman-v2rebuild.bin` (SHA-256 `0a25d21c2aa66facf1f06fd9b80ab758ede203c0f9bd9a9f11c55f75e07b5a22`) from v3 (`de54e917…`) + stock `SbcpFlightPolicy.p7b` restored to `\EFI\Microsoft\boot\policies\` (SHA-256 `2ddaecc0…`, identical to the FFU copy) + `{globalsettings}` `250000E0` back to 1. So Windows Loader again inherits `testsigning=True`/`nointegritychecks=True` from `{bootloadersettings}`/`{globalsettings}`, as under v2.
+- **10:19:48** flashed it (`VID_045E`-pinned `-FlashPartition EFIESP`, exit 0; owner pre-approved EFIESP-only flashes for this recovery).
+- **Live:** BootMgr 10:19:57 → hand-off 10:20:04 → **no blue `:(`** (camera burst) → **`VID_045E&PID_0A00` (W10M, MI_00–03 OK) at 10:20:53**. `tools/mtp_info.py`: `Lumia 950 XL Dual SIM`, Windows 10 Mobile **`10.0.15254.0`**, battery **`98%`**. Camera: normal W10M UI (no-SIM notice). Safe charging path restored.
+- **Hard rule for every future `EFIESP` image (until the cause is understood):** keep `testsigning`+`nointegritychecks` inheritable by Windows Loader **and** keep `SbcpFlightPolicy.p7b`. Each config missing either one kernel-stopped today.
+- **Never** use Developer Menu → UEFI Variable Service delete options on this unit again: the 08:31–08:37 "Delete SecureBoot Policy Variable" is the only event that preceded the change in what Windows needs.
+- Current `EFIESP` boot menu (10 s): `Windows Loader` (default), `Linux 6.12 (BootShim Signed)`, `Linux 6.12 (BootShim Unsigned)` (both still `0xc0000428`), `Developer Menu`. `BACKUP_EFIESP`, `BACKUP_BS_NV`, `DPP`, `PLAT`, `MODEM_FS*`, `MainOS`, `Data` never written. `UEFI_BS_NV` rewritten once (10:09) with the same bytes the unlock wrote. Co-attached Lumia 830 untouched.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy files to the Lumia 950 XL while it runs RAM-only Linux (USB RNDIS shell at 172.16.42.1:23).
+"""Copy files to the Lumia 950 XL while it runs RAM-only Linux (USB RNDIS shell at 172.16.43.1:23).
 
 The phone's busybox has nc: a listener on port 24 writes one file, then the checksum is compared.
 

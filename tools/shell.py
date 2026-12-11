@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Open an interactive shell or run a single command on the Lumia 950 XL over USB RNDIS (telnet 172.16.42.1:23).
+"""Open an interactive shell or run a single command on the Lumia 950 XL over USB RNDIS (telnet 172.16.43.1:23).
 
 Usage:
     .venv/Scripts/python tools/shell.py                   # interactive shell
@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-HOST = "172.16.42.1"
+HOST = "172.16.43.1"
 PORT = 23
 
 IAC = 255

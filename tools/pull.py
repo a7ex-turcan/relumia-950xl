@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy files from the Lumia 950 XL while it runs RAM-only Linux (USB RNDIS shell at 172.16.42.1:23).
+"""Copy files from the Lumia 950 XL while it runs RAM-only Linux (USB RNDIS shell at 172.16.43.1:23).
 
 The phone's busybox tars the paths into nc listening on port 25; this reads the stream into a .tar.
 

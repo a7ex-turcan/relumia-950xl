@@ -1,0 +1,147 @@
+#!/bin/busybox sh
+# Lumia 950 XL (cityman, MSM8994) Day-1 RAM-only mainline Linux init
+# - Separate USB RNDIS subnet: 172.16.43.1/24 (never collides with co-attached Lumia 830 on 172.16.42.1)
+# - Starts hardware watchdog feeder immediately
+# - Zero writes to eMMC or PMIC charger registers
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+/bin/busybox --install -s /bin
+
+mkdir -p /proc /sys /dev /tmp /run /mnt /var/lib/misc /etc
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts
+mount -t tmpfs tmpfs /tmp
+mount -t tmpfs tmpfs /run
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+# Redirect our status banner to tty0 (efifb) and kmsg
+exec >/dev/tty0 2>&1
+
+clear 2>/dev/null || true
+echo "========================================"
+echo " relumia-950xl (cityman) RAM-ONLY LINUX "
+echo "========================================"
+echo "Kernel: $(uname -r) $(uname -m)"
+
+# Start watchdog feeder immediately if available
+if [ -c /dev/watchdog ]; then
+    watchdog -T 30 -t 5 /dev/watchdog &
+    echo "Watchdog: /dev/watchdog feeder RUNNING (30s/5s)"
+else
+    echo "Watchdog: /dev/watchdog not present"
+fi
+
+# Give async MMC / UDC probes a moment to settle
+sleep 2
+
+# Set up USB RNDIS gadget with Microsoft OS Descriptors (zero-INF Windows 11 driver!)
+setup_rndis() {
+    G=/sys/kernel/config/usb_gadget/cityman
+    if [ ! -d /sys/kernel/config/usb_gadget ]; then
+        echo "USB: configfs usb_gadget missing!"
+        return 1
+    fi
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+    if [ -z "$UDC" ]; then
+        echo "USB: NO UDC found in /sys/class/udc!"
+        return 1
+    fi
+    echo "USB: Found UDC=$UDC"
+
+    mkdir -p "$G"
+    echo 0x1d6b > "$G/idVendor"
+    echo 0x0104 > "$G/idProduct"
+    echo 0x0100 > "$G/bcdDevice"
+    echo 0x0200 > "$G/bcdUSB"
+    echo 0xEF > "$G/bDeviceClass"
+    echo 0x02 > "$G/bDeviceSubClass"
+    echo 0x01 > "$G/bDeviceProtocol"
+
+    mkdir -p "$G/strings/0x409"
+    echo "cityman-950xl-01" > "$G/strings/0x409/serialnumber"
+    echo "relumia-950xl" > "$G/strings/0x409/manufacturer"
+    echo "Lumia 950 XL Mainline RNDIS" > "$G/strings/0x409/product"
+
+    mkdir -p "$G/functions/rndis.usb0"
+    # Fixed locally administered MACs for deterministic Windows NIC binding
+    echo "02:95:0a:00:43:01" > "$G/functions/rndis.usb0/dev_addr"
+    echo "02:95:0a:00:43:02" > "$G/functions/rndis.usb0/host_addr"
+    echo "RNDIS" > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id"
+    echo "5162001" > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id"
+
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "RNDIS" > "$G/configs/c.1/strings/0x409/configuration"
+    echo 500 > "$G/configs/c.1/MaxPower"
+    ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/"
+
+    # Microsoft OS 1.0 Descriptors -> auto-binds inbox Windows RNDIS driver
+    echo 1 > "$G/os_desc/use"
+    echo 0xcd > "$G/os_desc/b_vendor_code"
+    echo "MSFT100" > "$G/os_desc/qw_sign"
+    ln -sf "$G/configs/c.1" "$G/os_desc/"
+
+    echo "$UDC" > "$G/UDC"
+    echo "USB: Bound RNDIS gadget to $UDC"
+    return 0
+}
+
+setup_rndis
+
+sleep 1
+if [ -d /sys/class/net/usb0 ]; then
+    ifconfig usb0 172.16.43.1 netmask 255.255.255.0 up
+    echo "NET: usb0 UP at 172.16.43.1/24"
+
+    cat > /etc/udhcpd.conf <<'EOF'
+start 172.16.43.2
+end 172.16.43.10
+interface usb0
+opt subnet 255.255.255.0
+lease_file /var/lib/misc/udhcpd.leases
+EOF
+    touch /var/lib/misc/udhcpd.leases
+    udhcpd /etc/udhcpd.conf
+    echo "DHCP: udhcpd serving 172.16.43.2-10"
+
+    telnetd -l /bin/sh -p 23
+    echo "SHELL: telnetd listening on 172.16.43.1:23"
+else
+    echo "NET: usb0 interface NOT created!"
+fi
+
+# Report storage visibility (strictly read-only!)
+echo "----------------------------------------"
+if [ -b /dev/mmcblk0 ]; then
+    SECTORS=$(cat /sys/block/mmcblk0/size 2>/dev/null || echo 0)
+    PARTS=$(ls /dev/mmcblk0p* 2>/dev/null | wc -l)
+    echo "eMMC: /dev/mmcblk0 sectors=$SECTORS parts=$PARTS"
+else
+    echo "eMMC: /dev/mmcblk0 NOT FOUND"
+fi
+if [ -b /dev/mmcblk1 ]; then
+    SDSECT=$(cat /sys/block/mmcblk1/size 2>/dev/null || echo 0)
+    echo "SD:   /dev/mmcblk1 sectors=$SDSECT"
+else
+    echo "SD:   not inserted"
+fi
+
+echo "----------------------------------------"
+echo "Key dmesg lines (usb/dwc/mmc/err):"
+dmesg | grep -iE 'dwc|usb|udc|mmc|sdhci|rndis|error|fail' | tail -n 18
+echo "----------------------------------------"
+echo "READY! Connect: tools/shell.py (172.16.43.1:23)"
+echo "Reboot cleanly: reboot -f"
+
+# Keep PID 1 alive and periodically refresh USB state line
+while true; do
+    STATE=$(cat /sys/class/udc/*/state 2>/dev/null | head -n1)
+    SPEED=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -n1)
+    CARRIER=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo "?")
+    UP=$(cut -d' ' -f1 /proc/uptime)
+    printf "\r[up=%ss] udc=%s speed=%s carrier=%s   " "$UP" "${STATE:-none}" "${SPEED:-none}" "$CARRIER"
+    sleep 3
+done
