@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Microsoft Lumia 950 XL, Qualcomm MSM8994) — USB 2.0 high-speed
+ * PHY (QUSB2) bring-up overlay.   [kernel-patch area 0500+ : modem/USB-C]
+ *
+ * Problem (Live, 11 Dec 2026): mainline 6.12 has NO USB PHY for MSM8994, so
+ * the dwc3 core binds and the RNDIS gadget is created, but the controller
+ * never drives the D+ pull-up and the host never enumerates it
+ * (udc: state=not attached, speed=UNKNOWN, phy=[] empty).
+ *
+ * Fix: add the MSM8994 high-speed QUSB2 PHY and attach it to the dwc3 core.
+ *   - PHY register base 0xf9b39000 (len 0x180) — cross-confirmed against the
+ *     Lumia downstream Mainline4Lumia/msm-3.10 msm8994.dtsi (qusb_phy_base)
+ *     and this unit's own ACPI DSDT (dwc3 @ 0xF9200000, AHB2PHY cfg clock).
+ *   - compatible "qcom,msm8996-qusb2-phy": the mainline qusb2 driver has no
+ *     msm8994 entry, and Qualcomm/maintainer review (K. Kozlowski, 2026)
+ *     confirms MSM8994's QUSB2 shares the MSM8996 constraint set.
+ *   - clocks: cfg_ahb = GCC_USB_PHY_CFG_AHB2PHY_CLK, ref = xo_board (19.2 MHz;
+ *     MSM8994 GCC has no USB2 clkref branch, so the fixed XO feeds ref).
+ *   - reset: QUSB2_PHY_RESET (gcc-msm8994 offset 0x04b8, driver index 0).
+ *   - supplies mapped to this board's pm8994 rails (octagon regulators-0):
+ *       vdd            = vreg_l28a_1p0   (core; same LDO slot msm8996 uses)
+ *       vdda-pll       = vreg_l6a_1p8    (1.8 V)
+ *       vdda-phy-dpdm  = vreg_l24a_3p075 (3.075 V)
+ *
+ * DT-only change: CONFIG_PHY_QCOM_QUSB2 is already built in cityman_day1.config.
+ * dr_mode stays "peripheral" (gadget-only); VBUS/extcon/role-switch is a
+ * separate step if the pull-up still does not assert with the PHY powered.
+ */
+
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+
+&soc {
+	hsusb_phy: phy@f9b39000 {
+		compatible = "qcom,msm8996-qusb2-phy";
+		reg = <0xf9b39000 0x180>;
+		#phy-cells = <0>;
+
+		clocks = <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>,
+			 <&xo_board>;
+		clock-names = "cfg_ahb", "ref";
+
+		resets = <&gcc QUSB2_PHY_RESET>;
+
+		vdd-supply = <&vreg_l28a_1p0>;
+		vdda-pll-supply = <&vreg_l6a_1p8>;
+		vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
+
+		status = "okay";
+	};
+};
+
+&usb3 {
+	usb@f9200000 {
+		phys = <&hsusb_phy>;
+		phy-names = "usb2-phy";
+	};
+};

@@ -219,3 +219,23 @@ Added a USB-C diagnostic dump + storage-ID fix to `tools/linux/initramfs/init`; 
 **Conclusion:** dwc3 is bound but has no VBUS/session source → never enumerates. Matches the octagon.dtsi `TODO: add VBUS GPIO 5`. `dwc3/drd.c:336` shows the extcon path runs only when `dr_mode="otg"`, and `core.c:1949` reads an `extcon` phandle. Candidate fix: `extcon-usb-gpio` on pmi8994 gpio5 + `dr_mode="otg"` + `CONFIG_EXTCON_USB_GPIO`. Competing hypothesis: the HS PHY (`qcom,usb-hs-phy`, driver `phy-qcom-usb-hs.c`) isn't Linux-initialized (no DT phy node) — may also be needed. USB-2-only (`maximum-speed="high-speed"`).
 
 **Backup paths now confirmed open (don't require USB-C):** eMMC readable at `/dev/mmcblk1` (full 31 GB, 40 parts) + working microSD slot (`mmc2`) → a RAM-Linux `dd eMMC→microSD` clone clears the mandatory Step-4 gate without USB; EDL (firehose) is the other no-USB-C route. Windows recovered after the diagnostic boot.
+
+### 13:00–14:20 USB-C root cause = missing MSM8994 QUSB2 PHY (DT-only fix built) — then the USB *data link* to the phone died
+
+**Correction to 11:56:** the "no VBUS/extcon → add pmi8994 gpio5 + `dr_mode=otg`" hypothesis was WRONG, and so was the "flip the plug" idea. Deep research (mainline source + linux-arm-msm list + Lumia downstream `Mainline4Lumia/msm-3.10` + this unit's ACPI) shows the real gap: **mainline 6.12 has no USB PHY for MSM8994 at all.** dwc3 binds but never drives the D+ pull-up because nothing powers the HS port. Confirmed unsolved upstream (Dybcio 2020 added dwc3 "without PHYs"; Vorel 2024 "none of msm899[24] has working USB"; Kozlowski 2026 "MSM8994 has QUSB2 PHY").
+
+**Fix is device-tree-only** (`CONFIG_PHY_QCOM_QUSB2=y` already built):
+- HS PHY = **QUSB2 @ `0xf9b39000`** (len 0x180), cross-confirmed vs downstream `qusb_phy_base` + ACPI DSDT. Compatible `qcom,msm8996-qusb2-phy` (no msm8994 entry upstream; 8996 cfg is correct per Kozlowski). Clocks `cfg_ahb`=GCC_USB_PHY_CFG_AHB2PHY_CLK + `ref`=`xo_board`; reset QUSB2_PHY_RESET (idx 0, off 0x04b8); supplies `vreg_l28a_1p0`/`vreg_l6a_1p8`/`vreg_l24a_3p075`. All verified in gcc-msm8994.c + phy-qcom-qusb2.c. `dr_mode` stays `peripheral`.
+- New `tools/linux/dts/cityman-usb-hsphy.dtsi` (0500+ overlay); `build-day1-efi.sh` now injects any `tools/linux/dts/*.dtsi` into the cityman .dts (idempotent). DTB rebuilt clean (no DTC warnings): `phy@f9b39000` present, dwc3 `usb@f9200000` gets `phys=<&hsusb_phy> phy-names="usb2-phy"`. `cityman.dtb` sha `4cd70903…`.
+- Packed `dumps/wpinternals/efiesp-cityman-usbphy.bin` (sha `74832a2e…`) = linuxdiag + new DTB only; `flash-usbphy.ps1` (hash-guarded). **Built + DTB-verified; NOT yet flashed/tested — blocked below.**
+
+**microSD backup path is OUT** — owner has no card (corrects the 11:56 "dd→microSD" plan). No-USB-C backup = EDL only (loaders in `firmware/emergency/`).
+
+**USB-C data link to the 950 is now dead (blocks the flash + PHY test).** Last confirmed 950 USB enum was the ~12:02 diag flash (from Windows). After ~2 h in diag Linux the link is dead in every mode:
+- W10M booted + unlocked via **Windows Loader** at the boot menu (`SbcpFlightPolicy.p7b` present under `::/Windows/` in linuxdiag EFIESP → Windows boots safe): **no `0A00`, no MTP.**
+- BootMgr menu **held open** (camera-confirmed, focus 30): **no `0A02`.** Force-reboot-catch-from-Linux never caught across ~6 tries; the 11:39 success only worked because W10M was crash-looping (many BootMgr windows) — a clean boot gives one ~5 s window.
+- **Battery pull** (full USB-C PD/mux hardware reset): no change → rules out stuck phone-side state.
+- **Two PC ports** (rear AMD 3.10 + front AMD 3.20): both log **zero USB connection events** (System log, 90 min) on plug — ports don't even register the connection. All 4 AMD xHCI = Status OK; **Lumia 830 stays enumerated (`VID_18D1&PID_4EE7`) throughout → PC USB fine, 830 untouched.**
+- USB-2 isn't orientation-muxed, so plug-flips can't matter (confirmed again). **Narrowed to the cable's data/CC line or the phone's own USB-C connector** (possibly disturbed in the battery pull). Awaiting owner: charging status (power-only vs fully dead) + different-cable test. **No non-USB path exists** (EDL also needs USB) — if the connector is dead, all flashing/testing is blocked until fixed.
+
+**Reliable-flash finding (keep):** every working EFIESP flash this session was **from Windows** (WPinternals self-reboots — no catch race). Force-reboot-catch-from-Linux is unreliable. Keep W10M bootable (Windows Loader is selectable in the linuxdiag menu) as the flash entry point.
