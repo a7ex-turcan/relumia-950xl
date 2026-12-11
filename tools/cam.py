@@ -23,8 +23,10 @@ OUT = Path(__file__).resolve().parent.parent / "captures"
 
 
 class Cam:
-    def __init__(self, index: int = 0, exposure: float | None = None, size: tuple[int, int] = (1920, 1080)):
+    def __init__(self, index: int = 0, exposure: float | None = None, size: tuple[int, int] = (1920, 1080),
+                 focus: float | None = None):
         self.index = index
+        self.focus_set = focus is not None
         atexit.register(self.close)
         self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
@@ -34,6 +36,9 @@ class Cam:
         else:
             self.cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.25)      # manual
             self.cap.set(cv2.CAP_PROP_EXPOSURE, exposure)
+        if focus is not None:                                   # the webcam's autofocus hunts on a flat
+            self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 0)             # phone screen; pin it. DirectShow range is
+            self.cap.set(cv2.CAP_PROP_FOCUS, focus)             # usually 0 (far) .. 255 (near), step ~5.
         OUT.mkdir(parents=True, exist_ok=True)
         for _ in range(30):                                     # drop initial dark/unfocused frames
             self.cap.read()
@@ -72,6 +77,8 @@ class Cam:
         if not self.cap.isOpened():
             self.cap = cv2.VideoCapture(self.index, cv2.CAP_DSHOW)
         self.cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0.75)
+        if self.focus_set:
+            self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 1)            # hand autofocus back
         self.cap.release()
         self.cap = None
 
@@ -82,10 +89,11 @@ def main() -> int:
     ap.add_argument("--exposure", type=float, help="fixed exposure, e.g. -6 for a bright screen in a dark room")
     ap.add_argument("--index", type=int, default=0, help="which camera")
     ap.add_argument("--photo", action="store_true", help="the mean of sixteen frames, as PNG")
+    ap.add_argument("--focus", type=float, help="fixed focus 0 (far)..255 (near); off = autofocus")
     ap.add_argument("--size", default="1920x1080", help="requested frame size WxH")
     args = ap.parse_args()
     w, h = (int(v) for v in args.size.lower().split("x"))
-    cam = Cam(args.index, args.exposure, (w, h))
+    cam = Cam(args.index, args.exposure, (w, h), args.focus)
     try:
         path = cam.photo(args.name) if args.photo else cam.snap(args.name)
     finally:

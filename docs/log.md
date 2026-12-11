@@ -153,3 +153,69 @@ Chronological record of everything read from or done to the Lumia 950 XL, newest
 - `UEFI.bin` 2097152 B — stock UEFI firmware (variable driver here can settle the BS_NV-vs-RPMB storage/read-order question for `CurrentPolicy`, offline).
 - `MainOS.bin` 2956984320 B — W10M system partition (driver/firmware blobs for Linux bring-up). This is build 10586 (1511); the live phone runs 15254 (1709), so it's a reference set, not the exact live drivers.
 - Note: `-DumpFFU` fails if WPinternals' stdout is piped (`OpenConsole()`→`Console.WindowWidth` throws); invoke via `Start-Process -Wait -PassThru` with no redirection, like the flash scripts.
+
+### 11:09–11:22 Clean BootShim test (BS_NV reset, policy removed) — NEGATIVE, Windows recovered
+
+Approved bounded test of whether removing `CurrentPolicy` from `UEFI_BS_NV` lets BootShim load (basis: `CurrentPolicy` attrs=3 = NV+BootService, non-authenticated → *should* live in the ordinary BS_NV store, not RPMB; and the clean "reset then boot BootShim before Windows" sequence had never actually been run). EFIESP-only + BS_NV writes, no permanent-storage writes, auto-recoverable.
+
+- **11:10:22** flashed `efiesp-cityman-linuxtest.bin` (SHA-256 `3a04ad09982a67b718feea5841b2c5b721789c7d679328d3468acfc818770e11`): = `v2rebuild` with BCD `{bootmgr}` default → BootShim Unsigned `{5533c826…}`, timeout 5 (Windows still in displayorder). Linux chain verified present (UEFI.elf, EFI/cityman/vmlinuz.efi+cityman.dtb, EFI/BOOT/BootShimU.efi, BOOTAA64.EFI). exit 0.
+- Phone auto-booted BootShim with `CurrentPolicy` still present → **halted on a dense blue-text diagnostic dump** (steady 60 s, not the sad-face, not looping; no USB). Expected pre-reset failure.
+- **11:16:05** flashed `UEFI_BS_NV` = `sb-decompressed.bin` (owner force-rebooted so WPinternals caught BootMgr; exit 0). Removes any `CurrentPolicy` from BS_NV.
+- Phone auto-booted BootShim again → **same dense-text halt** (steady 90 s, **no `VID_1D6B` RNDIS, no USB at all**). **NEGATIVE: BS_NV reset did not unblock BootShim.**
+- **11:21:31** recovered: re-flashed `efiesp-cityman-v2rebuild.bin` (Windows default). **W10M up 11:22:36** (`VID_045E&PID_0A00`), battery 99%. Safe charging path restored.
+
+**Interpretation (uncertain — screen text unreadable from the desk camera):** either (a) the enforcing `CurrentPolicy` is in RPMB (read *after* BS_NV, so a BS_NV *absence* falls through to it), or (b) the dense dump is a different failure in the BootShim→UEFI.elf→Linux chain, not the `0xc0000428` hash block. **The reset test does NOT rule out the agent's ≤1-byte "shadow" idea** (a decoy `CurrentPolicy` of size ≤1 *present* in BS_NV, which — if BS_NV is read first — short-circuits before RPMB). Next: a **text-error diagnostic** EFIESP (`{globalsettings}` `250000E0`=0 + BootShim default) to read the exact failure before deciding between the shadow attempt and a chain fix.
+
+### 11:25–11:27 BREAKTHROUGH — Linux actually BOOTS; the "dense dumps" were the Linux boot log, not errors
+
+Owner photographed the screen clearly (desk cam couldn't resolve it). The dense blue text is **our mainline Linux boot log + `tools/linux/initramfs/init` output**, running. Readable lines:
+- `SHELL: telnetd listening on 172.16.43.1:23`
+- `READY! Connect: tools/shell.py (172.16.43.1:23)`
+- `configfs-gadget cityman_gadget`, gadget MAC `02:95:0a:00:43:…`
+- the init status loop at `~32.8 s` uptime, steady.
+
+**So the entire "BootShim 0xc0000428 / CurrentPolicy" framing was wrong for the current EFIESP.** BootShim Unsigned → UEFI.elf → `vmlinuz.efi` + `cityman.dtb` → initramfs ALL work. Correcting the three earlier "halt/failure" observations today (pre-BS_NV-reset 11:11, post-reset 11:16, text-err 11:26): **all three were Linux booting**, misread as crash dumps because the desk camera couldn't resolve the text and no USB link appeared.
+
+**Why it boots now when the agent logged `0xc0000428` on 10–11 Dec:** today's Windows recovery **restored `SbcpFlightPolicy.p7b`** (v3 had removed it). That flight-signing policy is evidently what lets the testsigned/unsigned BootShim load too — so fixing Windows also fixed the Linux loader. The `CurrentPolicy`/`UEFI_BS_NV` reset was a red herring; it was never the blocker. (Keep `SbcpFlightPolicy.p7b` in every EFIESP — already a hard rule.)
+
+**The real and only blocker now: USB-C data link.** Init status line reads `udc … speed=UNKNOWN carrier=0` → the RNDIS gadget bound to dwc3 but the host never enumerated it (that's why no `VID_1D6B` ever appeared). dwc3 is correctly `dr_mode="peripheral"`, `maximum-speed="high-speed"` (base `msm8994.dtsi`), so the device side is fine. The gap is the **UC120** (Lattice iCE40 USB-C PD/mux FPGA, `uc120: ice5lp2k@0` in octagon.dtsi, "USB Face Up"): it must drive CC/connection detect + orientation + the USB data mux, and if unconfigured the data lines never reach the Type-C connector. Two `Failed to create device` lines in the log are likely the UC120/typec probe. **Next: UC120 USB-C bring-up** (check mainline 6.12 uc120/typec support vs the mainline4lumia driver; the device side needs no changes).
+
+This also means a booted-Linux path to the eventual full eMMC backup is now realistic once USB (or SD) I/O works.
+
+### 11:30–11:42 Read the full Linux boot log (camera focus=30) — root cause of the USB block found; Windows recovered
+
+Owner readjusted the desk cam; added manual focus to `tools/cam.py` (`--focus 0..255`, autofocus off + restore on close). Focus **30** resolves the 950 XL screen sharply (scratchpad `focus-sweep.py` Laplacian sweep; peak 731 vs ~270 next). Full boot log transcribed (`captures/linux-log-f30.png`, rotated `log-ccw.png`):
+
+**Confirmed GOOD:**
+- `Kernel: 6.12.121-cityman-day1 aarch64`, watchdog feeder running.
+- **eMMC fully enumerated as `/dev/mmcblk1`**: `HBG4a2 29.1 GiB`, `sectors=61071360` (= 31,268,536,320 B = the whole 32 GB), partitions **p1…p40**, plus `mmcblk1boot0/boot1/rpmb`. (SDHCI `mmc1` on `f9824900`, HS200, ADMA 64-bit.) The init script mislabels it "SD" because it expected eMMC at mmcblk0; the only block device present IS the eMMC. → **the Step-4 full raw backup is feasible from Linux once I/O works.**
+- **microSD slot present and probing**: `mmc2` on `f98a4900`, card-detect GPIO ("Got CD GPIO"), no card inserted → a potential **USB-free backup sink** (dd eMMC → inserted microSD).
+
+**The blocker — USB-C data link (`udc=not attached speed=UNKNOWN carrier=0`):** root cause is that mainline cityman USB-C is an explicit upstream TODO (octagon.dtsi):
+- UC120 (Lattice iCE40 USB-C PD PHY): only a bare `lattice,ice40-fpga-mgr`, no PD driver.
+- TI **HD3SS460** Type-C mux: no driver → orientation **hardcoded to "USB Face Up"** via pmi8994 gpio8/9/10 (POL low / AMSEL high / EN high).
+- **`TODO: add VBUS GPIO 5`** — VBUS detection not wired.
+dwc3 is `dr_mode="peripheral"`, no `phys`, no extcon/vbus. Gadget binds + pullup asserts, but with orientation fixed and no VBUS sense the host never enumerates.
+
+**Secondary (not today's blocker):** `qcom_rpm_smd_regulator … devm_regulator_register() failed, ret=-517` (EPROBE_DEFER; driver present, likely a deferred supply) and `i2c_qup … tx channel not available` on 6 QUP controllers (BAM DMA present =y but channels unavailable → I2C likely falls back to PIO). Revisit for touch/sensors/charger later.
+
+**Fix path:** (a) cheap hardware test first — **flip the USB-C plug 180°** at the phone during a Linux boot (orientation is hardcoded, so only one physical orientation may route data); (b) proper fix — wire VBUS (pmi8994 gpio5) via extcon-usb-gpio to dwc3 (and/or usb-role-switch forced device), rebuild DTB. USB 2.0 high-speed only (`maximum-speed="high-speed"`).
+
+**Windows recovery:** first v2rebuild flash hit a WPinternals `NullReferenceException` in `GetFlashAppType()` (USB-arrival race) — killed the stuck instance, relaunched; caught BootMgr 11:39:47, flash exit 0, **W10M up 11:40:51 (MI_00–03)**. Safe charging path restored.
+
+### 11:56–12:02 Diagnostic Linux boot (camera console) — USB-C blocker pinned to VBUS/session; orientation ruled out
+
+Added a USB-C diagnostic dump + storage-ID fix to `tools/linux/initramfs/init`; rebuilt `vmlinuz.efi` incrementally in the Docker builder (`tools/linux/docker-build.sh`, committed — reconstructs the invocation and installs `hexdump`/bsdextrautils, which the image was missing → the EFI zboot `truncate` step had failed). Repacked a copy of the known-good Linux EFIESP with only `::/EFI/cityman/vmlinuz.efi` swapped (`dumps/wpinternals/efiesp-cityman-linuxdiag.bin`, sha `f7afef8f…`, `flash-linuxdiag.ps1`). Flashed from Windows (WPinternals self-reboots to flash — no force-reboot), phone auto-booted Linux. Read the screen at camera focus=30.
+
+**Diagnostics (Live):**
+- `udc=f9200000.usb state=not attached spd=UNKNOWN soft=Y` — soft_connect exists.
+- `extcon:[] role:[] phy:[]` — **no extcon, no usb-role-switch, no USB PHY driver bound.**
+- `dwc3 bound:[f9200000.usb] mode:[]`.
+- `regs=90 reg_fail=0` — **90 regulators up, zero failures: the earlier `-517` was transient EPROBE_DEFER, NOT a blocker.**
+- `after: state=not attached` — unbind/rebind UDC + soft_connect toggle did NOT make it attach.
+- Storage line now correct: `mmcblk1: eMMC … parts=40`.
+- **Plug-flip test (owner flipped the Type-C plug 180°): no enumeration, no change → orientation is NOT the issue** (USB-2 D+/D- aren't orientation-muxed; confirmed empirically).
+
+**Conclusion:** dwc3 is bound but has no VBUS/session source → never enumerates. Matches the octagon.dtsi `TODO: add VBUS GPIO 5`. `dwc3/drd.c:336` shows the extcon path runs only when `dr_mode="otg"`, and `core.c:1949` reads an `extcon` phandle. Candidate fix: `extcon-usb-gpio` on pmi8994 gpio5 + `dr_mode="otg"` + `CONFIG_EXTCON_USB_GPIO`. Competing hypothesis: the HS PHY (`qcom,usb-hs-phy`, driver `phy-qcom-usb-hs.c`) isn't Linux-initialized (no DT phy node) — may also be needed. USB-2-only (`maximum-speed="high-speed"`).
+
+**Backup paths now confirmed open (don't require USB-C):** eMMC readable at `/dev/mmcblk1` (full 31 GB, 40 parts) + working microSD slot (`mmc2`) → a RAM-Linux `dd eMMC→microSD` clone clears the mandatory Step-4 gate without USB; EDL (firehose) is the other no-USB-C route. Windows recovered after the diagnostic boot.

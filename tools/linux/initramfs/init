@@ -113,35 +113,51 @@ else
     echo "NET: usb0 interface NOT created!"
 fi
 
-# Report storage visibility (strictly read-only!)
+# Report storage visibility (strictly read-only!). Identify eMMC vs SD by boot0/rpmb
+# siblings, NOT by a fixed mmcblkN number (the eMMC enumerated as mmcblk1 here).
 echo "----------------------------------------"
-if [ -b /dev/mmcblk0 ]; then
-    SECTORS=$(cat /sys/block/mmcblk0/size 2>/dev/null || echo 0)
-    PARTS=$(ls /dev/mmcblk0p* 2>/dev/null | wc -l)
-    echo "eMMC: /dev/mmcblk0 sectors=$SECTORS parts=$PARTS"
-else
-    echo "eMMC: /dev/mmcblk0 NOT FOUND"
-fi
-if [ -b /dev/mmcblk1 ]; then
-    SDSECT=$(cat /sys/block/mmcblk1/size 2>/dev/null || echo 0)
-    echo "SD:   /dev/mmcblk1 sectors=$SDSECT"
-else
-    echo "SD:   not inserted"
-fi
+for D in /sys/block/mmcblk[0-9]; do
+    [ -d "$D" ] || continue
+    N=$(basename "$D")
+    SECT=$(cat "$D/size" 2>/dev/null || echo 0)
+    GIB=$(( SECT / 2097152 ))
+    PARTS=$(ls /dev/${N}p* 2>/dev/null | wc -l)
+    if [ -b "/dev/${N}boot0" ] || [ -b "/dev/${N}rpmb" ]; then KIND="eMMC"; else KIND="SD/removable"; fi
+    echo "$N: $KIND sectors=$SECT (~${GIB}GiB) parts=$PARTS"
+done
+ls /sys/block/ | grep -q mmcblk || echo "NO mmc block devices at all!"
 
 echo "----------------------------------------"
-echo "Key dmesg lines (usb/dwc/mmc/err):"
-dmesg | grep -iE 'dwc|usb|udc|mmc|sdhci|rndis|error|fail' | tail -n 18
-echo "----------------------------------------"
-echo "READY! Connect: tools/shell.py (172.16.43.1:23)"
-echo "Reboot cleanly: reboot -f"
+echo "READY! shell.py (172.16.43.1:23) | reboot -f"
 
-# Keep PID 1 alive and periodically refresh USB state line
+# ============ USB-C BRING-UP DIAGNOSTICS (printed last so it stays on-screen) ============
+# Read-only probe of why the gadget never enumerates (udc stays 'not attached').
+UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+echo "=== USB-C DIAG ==="
+echo "udc=$UDC state=$(cat /sys/class/udc/$UDC/state 2>/dev/null) spd=$(cat /sys/class/udc/$UDC/current_speed 2>/dev/null) soft=$( [ -e /sys/class/udc/$UDC/soft_connect ] && echo Y || echo N)"
+echo "extcon:[$(ls /sys/class/extcon 2>/dev/null | tr '\n' ' ')] role:[$(ls /sys/class/usb_role 2>/dev/null | tr '\n' ' ')] phy:[$(ls /sys/class/phy 2>/dev/null | tr '\n' ' ')]"
+for e in /sys/class/extcon/*; do [ -d "$e" ] && echo "  ext $(basename $e): $(cat $e/state 2>/dev/null | tr '\n' ' ')"; done
+echo "dwc3 bound:[$(ls /sys/bus/platform/drivers/dwc3/ 2>/dev/null | grep -iE 'usb|f920' | tr '\n' ' ')] mode:[$(cat /sys/bus/platform/drivers/dwc3/*/mode 2>/dev/null | tr '\n' ' ')]"
+echo "regs=$(ls /sys/class/regulator 2>/dev/null | wc -l) reg_fail=$(dmesg | grep -ciE 'regulator_register.*failed|rpm.*-517')"
+echo "-- dmesg phy/vbus/typec/role/extcon/charger: --"
+dmesg | grep -iE 'phy|vbus|typec|role-sw|extcon|dr_mode|otg|charger|smbchg|dwc3:' | grep -ivE 'susphy|enblslpm' | tail -n 6
+# Try to force the pullup: unbind+rebind the gadget, then soft_connect if present.
+echo "-- force pullup (rebind UDC) --"
+if [ -n "$UDC" ]; then
+    echo "" > /sys/kernel/config/usb_gadget/cityman/UDC 2>/dev/null; sleep 1
+    echo "$UDC" > /sys/kernel/config/usb_gadget/cityman/UDC 2>/dev/null; sleep 1
+    [ -e /sys/class/udc/$UDC/soft_connect ] && { echo disconnect > /sys/class/udc/$UDC/soft_connect 2>/dev/null; sleep 1; echo connect > /sys/class/udc/$UDC/soft_connect 2>/dev/null; sleep 1; }
+    echo "after: state=$(cat /sys/class/udc/$UDC/state 2>/dev/null) spd=$(cat /sys/class/udc/$UDC/current_speed 2>/dev/null)"
+fi
+echo ">>> FLIP THE USB-C PLUG 180 now; watch the live line below <<<"
+
+# Keep PID 1 alive and periodically refresh USB state line (reacts to a plug flip)
 while true; do
     STATE=$(cat /sys/class/udc/*/state 2>/dev/null | head -n1)
     SPEED=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -n1)
     CARRIER=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo "?")
+    EXT=$(cat /sys/class/extcon/*/state 2>/dev/null | head -n1)
     UP=$(cut -d' ' -f1 /proc/uptime)
-    printf "\r[up=%ss] udc=%s speed=%s carrier=%s   " "$UP" "${STATE:-none}" "${SPEED:-none}" "$CARRIER"
+    printf "\r[up=%ss] udc=%s speed=%s carrier=%s ext=%s   " "$UP" "${STATE:-none}" "${SPEED:-none}" "$CARRIER" "${EXT:-none}"
     sleep 3
 done
