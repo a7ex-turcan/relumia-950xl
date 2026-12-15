@@ -26,7 +26,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | Second-stage bootloader / fastboot | in progress | Dual-boot `EFIESP` flashed (default W10M verified live; Vol Up BootShim/`lk2nd`, Vol Down Developer Menu) |
 | Mainline Linux (`arm64`) + USB RNDIS shell | **done** | Step 6, verified live 15 Dec 2026: 6.12 RAM-only boot from `EFIESP` (BootShim), efifb console, 8 CPUs; RNDIS at **SuperSpeed** (USB 2.0 D+/D- path dead on this unit) via MSM8994 QMP USB3 PHY + HD3SS460 lane switch (`172.16.43.1/24`, 56 MB/s) |
 | Display (1440×2560 AMOLED, MDP5/DSI) | not started | `simpledrm` first, real DSI/AMOLED later |
-| Touch | not started | Synaptics RMI4 answers on I2C1 `0x4B` (Live 15 Dec), no driver yet |
+| Touch | **done (Linux)** | Synaptics S3708AR, `rmi4_i2c` (F01/F12), verified 15 Dec by a corner-tap and swipe test: correct axes, 1440×2560. Android HAL side pending (#10) |
 | Keys & vibration | keys **done** | All five keys verified live by a press test (overlay `cityman-keys.dtsi` fixes a stuck volume-up, the focus keycode, the missing volume down and the inverted hall sensors); haptics peripheral present, no driver yet |
 | GPU (Adreno 430, Freedreno/Mesa) | not started | 64-bit `arm64`, 3 GB RAM |
 | Wi-Fi & Bluetooth | not started | QCA6174: Wi-Fi on PCIe, BT on UART8 (ACPI); firmware extracted from MainOS |
