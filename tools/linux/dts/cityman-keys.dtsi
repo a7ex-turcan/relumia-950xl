@@ -44,3 +44,24 @@
 &pm8994_resin {
 	status = "okay";
 };
+
+/*
+ * Hall sensors (TLMM 42 front, 75 back). Upstream: GPIO_ACTIVE_HIGH, no pull.
+ * ACPI HALL (MSHW1015) puts both on pull-ups, and live with no cover on the
+ * phone both lines read high and Linux reported SW_LID = SW_MACHINE_COVER = 1
+ * (closed). They are active-low (the magnet pulls the line low).
+ */
+&hall_front_default { /delete-property/ bias-disable; bias-pull-up; };
+&hall_back_default { /delete-property/ bias-disable; bias-pull-up; };
+
+/ {
+	gpio-hall-sensor {
+		event-hall-front-sensor {
+			gpios = <&tlmm 42 GPIO_ACTIVE_LOW>;
+		};
+
+		event-hall-back-sensor {
+			gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
