@@ -22,7 +22,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 |---|---|---|
 | Bootloader unlock (Spec-B) | **done** | Verified live 10 Dec 2026 (`UEFI Secure Boot: Disabled`, 41-partition GPT, `VID_045E`-pinned WPinternals 3.0) |
 | Full eMMC backup (32 GB) | **done** | Step 4, 15 Dec 2026: raw `mmcblk1` + boot0/1 over Linux RNDIS, SHA-256 matched on phone, stream and readback; ACPI + W10M firmware extracted (`docs/board.md`) |
-| Hardware bus audit | in progress | Step 7 ([#7](https://github.com/a7ex-turcan/relumia-950xl/issues/7)): SPMI map (216 PMIC peripherals), I2C/SPI brought up in PIO mode (BAM DMA probe fails), 7 upstream DT problems listed in `docs/board.md` |
+| Hardware bus audit | in progress | Step 7 ([#7](https://github.com/a7ex-turcan/relumia-950xl/issues/7)): SPMI map (216 PMIC peripherals), I2C/SPI brought up in PIO mode (BAM DMA probe fails), 9 upstream DT problems listed in `docs/board.md` |
 | Second-stage bootloader / fastboot | in progress | Dual-boot `EFIESP` flashed (default W10M verified live; Vol Up BootShim/`lk2nd`, Vol Down Developer Menu) |
 | Mainline Linux (`arm64`) + USB RNDIS shell | **done** | Step 6, verified live 15 Dec 2026: 6.12 RAM-only boot from `EFIESP` (BootShim), efifb console, 8 CPUs; RNDIS at **SuperSpeed** (USB 2.0 D+/D- path dead on this unit) via MSM8994 QMP USB3 PHY + HD3SS460 lane switch (`172.16.43.1/24`, 56 MB/s) |
 | Display (1440×2560 AMOLED, MDP5/DSI) | not started | `simpledrm` first, real DSI/AMOLED later |
@@ -33,7 +33,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | USB-C & charging (PMI8994) | not started | **Safety gate:** no charger writes without owner OK |
 | Fuel gauge / battery level | not started | Read-only BMS / FG first |
 | Audio (SLIMbus / WCD9330) | not started | Verify codec & routing from ACPI/W10M |
-| Sensors (IMU, mag, ALS/prox, barometer) | not started | Verify buses/IDs from ACPI/W10M |
+| Sensors (IMU, mag, ALS/prox, barometer) | in progress | Sensor bus up (PIO); AK09912, ZPA2326 and APDS-9930 IDs verified live; IMU at `0x68` not yet identified |
 | NFC | not started | Verify chip/bus from ACPI/W10M |
 | Cameras (20 MP PureView + front + triple-LED flash) | not started | CCI / CAMSS / flash controller |
 | Modem & GPS (MSM8994 MSS) | not started | Verify firmware/MBN from MainOS |

@@ -26,13 +26,14 @@
 &blsp2_spi4 { /delete-property/ dmas; /delete-property/ dma-names; };
 
 /*
- * BLSP1 QUP5 (sensor bus: AK09912, ZPA2326, MPU6500) is the one QUP that the
- * Windows ACPI does not hand to the HLOS: W10M reaches these sensors through
- * SEN1 (QCOM2495), most likely via the sensor DSP, which would then own this
- * QUP behind an XPU. An apps-side access at boot could abort and crash-loop
- * the phone, so it stays off until it is tested on its own.
+ * BLSP1 QUP5 (sensor bus: AK09912, ZPA2326, MPU6500) is the one QUP the
+ * Windows ACPI does not hand to the HLOS (W10M reaches these sensors through
+ * SEN1 / QCOM2495). Tested from Linux before enabling it here (Live 15 Dec):
+ * its pins 23/24 were left as plain GPIOs, and a devmem read and a same-value
+ * write of its registers (with the BLSP1 AHB clock awake) went through
+ * without an XPU fault, so the apps CPU may use it.
  */
-&blsp1_i2c5 { status = "disabled"; };
+&blsp1_i2c5 { /delete-property/ dmas; /delete-property/ dma-names; };
 
 /*
  * FAN53526 at IC11 0x6c is the LPDDR 1.1 V supply. CONFIG_REGULATOR_FAN53555
@@ -41,3 +42,14 @@
  * during bring-up; its ID registers can still be read through i2c-dev.
  */
 &vreg_lpddr_1p1 { status = "disabled"; };
+
+/*
+ * I2C7 pull-ups. The ACPI PEP package of the I2C7 controller itself votes
+ * PPP_RESOURCE_ID_LVS2_A (+ SMPS4), and so does APS1 (prox/ALS on I2C7);
+ * the octagon DT also feeds the QUP5 sensors from vreg_lvs2a_1p8. Linux
+ * leaves LVS2 off (nothing consumes it), so I2C7 SDA/SCL (TLMM 43/44) sit low
+ * and every transfer times out (Live 15 Dec). Keep it on via the RPM, as
+ * Windows does whenever the bus is in use. (The pm8994 SPMI regulator driver
+ * also registers an lvs2, without constraints, so it never switches it off.)
+ */
+&vreg_lvs2a_1p8 { regulator-always-on; };
