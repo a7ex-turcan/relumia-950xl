@@ -521,3 +521,11 @@ PLL status reads **all-zero** (block looks unpowered/unclocked, not merely unloc
     - display: `ColorData.bin`
     - audio: 9 × `*_cal_8994.acdb`
   - Not found in MainOS: Adreno 430 PM4/PFP microcode (mainline uses linux-firmware's `a420_pm4.fw`/`a420_pfp.fw` for A430).
+- **Stock BCD archived** from the never-written `BACKUP_EFIESP` → `backups/950xl-2026-12-15-linux/stock-bcd/` (+ SHA256SUMS). Only a `Windows Loader` entry; no testsigning/nointegritychecks elements, no custom entries. Its FAT timestamp is 10 Dec 18:00, so W10M itself may have rewritten the hive since the factory, but nothing custom is in it.
+- **`docs/board.md` populated** with the ACPI and Windows columns. Findings, all from live ACPI or MainOS:
+  - Wi-Fi is QCA6174 **on PCIe** (`PCI0` @ `0xF8A00000`); BT is on `UAR8`.
+  - The sensor bus (BLSP1 QUP5 `0xF9927000`) is **not in ACPI**: Windows reaches the sensors through `SEN1`.
+  - SLIMbus is at `0xFE12F000`/`0xFE1AF000`.
+  - A second, HS-only USB controller `UFN1` sits at `0xF9A55000`.
+  - The UC120 is a Lattice iCE5LP (`ice5lp_2k.sys`), and the HD3SS460 has a Windows `typecmux.sys`.
+  - The Step 4 tasks are complete, with closing evidence in #4.
