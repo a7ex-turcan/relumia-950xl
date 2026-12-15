@@ -33,6 +33,48 @@ ln -sf busybox "$INITRAMFS_DIR/bin/sh"
 (cd "$INITRAMFS_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null) > "$BUILD/initramfs.cpio"
 ls -lh "$BUILD/initramfs.cpio"
 
+echo "=== 1b. Applying repo kernel patches (tools/linux/patches/*.patch) ==="
+# $SRC is a persisted volume, so patching must be idempotent and survive a patch
+# being edited or removed. Every file the patch set touches is rebuilt in a scratch
+# tree from a pristine copy (saved on first sight as <file>.relumia-pristine) plus
+# all patches in order, then copied into $SRC only if it differs, so an unchanged
+# patch set triggers no recompiles. Files an earlier patch set modified but the
+# current one no longer touches are restored. A file a patch creates (absent from
+# the pristine tree) is marked <file>.relumia-new and deleted again once no patch
+# creates it. Applied before configuring so a patch may add Kconfig symbols.
+shopt -s nullglob
+PATCHES=("$REPO"/tools/linux/patches/*.patch)
+shopt -u nullglob
+PTMP=$(mktemp -d)
+TOUCHED=$(for p in "${PATCHES[@]}"; do sed -n 's#^+++ b/\([^[:space:]]*\).*#\1#p' "$p" | tr -d '\r'; done | sort -u)
+for f in $TOUCHED; do
+	mkdir -p "$PTMP/$(dirname "$f")"
+	[ -f "$SRC/$f.relumia-new" ] && continue
+	if [ ! -f "$SRC/$f.relumia-pristine" ] && [ ! -f "$SRC/$f" ]; then
+		mkdir -p "$SRC/$(dirname "$f")"; : > "$SRC/$f.relumia-new"; continue
+	fi
+	[ -f "$SRC/$f.relumia-pristine" ] || cp -p "$SRC/$f" "$SRC/$f.relumia-pristine"
+	cp "$SRC/$f.relumia-pristine" "$PTMP/$f"
+done
+for p in "${PATCHES[@]}"; do
+	echo "  + $(basename "$p")"
+	sed 's/\r$//' "$p" | patch -d "$PTMP" -p1 --no-backup-if-mismatch -s
+done
+for f in $TOUCHED; do
+	cmp -s "$PTMP/$f" "$SRC/$f" || { cp "$PTMP/$f" "$SRC/$f"; echo "  ~ updated $f"; }
+done
+while IFS= read -r -d '' pf; do
+	f=${pf#"$SRC/"}; f=${f%.relumia-pristine}
+	printf '%s\n' "$TOUCHED" | grep -qxF "$f" && continue
+	cmp -s "$pf" "$SRC/$f" || { cp "$pf" "$SRC/$f"; echo "  - restored pristine $f"; }
+done < <(find "$SRC" -name '*.relumia-pristine' -print0)
+while IFS= read -r -d '' nf; do
+	f=${nf#"$SRC/"}; f=${f%.relumia-new}
+	printf '%s\n' "$TOUCHED" | grep -qxF "$f" && continue
+	rm -f "$SRC/$f" "$nf"; echo "  - removed patch-created $f"
+done < <(find "$SRC" -name '*.relumia-new' -print0)
+rm -rf "$PTMP"
+
 echo "=== 2. Configuring minimal arm64 kernel for cityman ==="
 export ARCH=arm64
 export CROSS_COMPILE=aarch64-linux-gnu-
@@ -47,7 +89,7 @@ make -C "$SRC" O="$BUILD/kbuild" olddefconfig
 
 # Sanity check critical symbols
 echo "=== Critical Kconfig check ==="
-grep -E '^CONFIG_(EFI_STUB|EFI_ZBOOT|KERNEL_ZSTD|ACPI|FB_EFI|FONT_TER16x32|MMC_BLOCK_MINORS|MMC_SDHCI_MSM|USB_DWC3_QCOM|USB_DWC3_GADGET|USB_CONFIGFS_RNDIS|QCOM_WDT|MSM_GCC_8994|PINCTRL_MSM8994|SPMI_MSM_PMIC_ARB|REGULATOR_QCOM_SMD_RPM|PHY_QCOM_QUSB2|CHARGER|BATTERY_QCOM)=' "$BUILD/kbuild/.config" || true
+grep -E '^CONFIG_(EFI_STUB|EFI_ZBOOT|KERNEL_ZSTD|ACPI|FB_EFI|FONT_TER16x32|MMC_BLOCK_MINORS|MMC_SDHCI_MSM|USB_DWC3_QCOM|USB_DWC3_GADGET|USB_CONFIGFS_RNDIS|QCOM_WDT|MSM_GCC_8994|PINCTRL_MSM8994|SPMI_MSM_PMIC_ARB|REGULATOR_QCOM_SMD_RPM|PHY_QCOM_QUSB2|PHY_QCOM_QMP_USB_MSM8994|CHARGER|BATTERY_QCOM)=' "$BUILD/kbuild/.config" || true
 
 echo "=== 2b. Injecting repo device-tree overlays (tools/linux/dts/*.dtsi) ==="
 # Each overlay is one subsystem's DT additions (see docs/multi-agent.md numbering).

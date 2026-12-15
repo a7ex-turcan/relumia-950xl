@@ -1,0 +1,535 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0502] phy: qcom: add MSM8994 QMP USB3 (SuperSpeed) PHY driver
+
+The Lumia 950 XL (cityman) enumerates as SuperSpeed under Windows and in its
+UEFI flash mode (PC root-hub IOCTLs, Live 15 Dec), while every Linux attempt
+used the USB 2.0 pins, which look dead on this unit. Mainline has no driver
+for the MSM8994 QMP USB3 PHY: its first-generation "PCIE_USB3" register map
+predates phy-qcom-qmp-usb.c (MSM8996 on).
+
+Add a small generic-PHY driver ported from the vendor msm-3.10
+phy-msm-ssusb-qmp.c: regulators (vdd 1.0 V, vdda18 1.8 V), aux/cfg_ahb/pipe
+clocks plus the optional SS PHY LDO gate, a pulse of the USB3_PHY and
+USB3PHY_PHY BCRs, AHB2PHY one-wait-state, the rev0/rev1 init table picked by
+the PCS revision ID, SW reset release + SERDES/PCS start, pipe clock on, and a
+wait for PHYSTATUS. The optional "tcsr" register gets the vendor dwc3-msm
+"enable USB3 on the primary port" write. All of it runs in .init so the PIPE
+clock is live before dwc3 soft-resets its core.
+
+Bring-up aids: an "armed" module parameter (init defers until set, so
+userspace can save logs first) and qmp_regs/qmp_poke sysfs attributes.
+
+DT: compatible "qcom,msm8994-qmp-usb3-phy"; reg-names "qmp" (0x800 block),
+optional "ahb2phy", "tcsr"; clock-names "aux", "cfg_ahb", "pipe", optional
+"ldo"; reset-names "phy", "phy_phy"; vdd-supply, vdda18-supply; #phy-cells 0.
+
+diff -urN a/drivers/phy/qualcomm/Kconfig b/drivers/phy/qualcomm/Kconfig
+--- a/drivers/phy/qualcomm/Kconfig
++++ b/drivers/phy/qualcomm/Kconfig
+@@ -114,6 +114,16 @@
+ 
+ endif # PHY_QCOM_QMP
+ 
++config PHY_QCOM_QMP_USB_MSM8994
++	tristate "Qualcomm MSM8994 QMP USB3 PHY driver"
++	depends on ARCH_QCOM || COMPILE_TEST
++	depends on OF && COMMON_CLK
++	select GENERIC_PHY
++	help
++	  Enable this to support the first-generation QMP USB3 (SuperSpeed)
++	  PHY of the Qualcomm MSM8994 (Snapdragon 810) SoC, whose register
++	  layout predates the one handled by PHY_QCOM_QMP_USB.
++
+ config PHY_QCOM_QUSB2
+ 	tristate "Qualcomm QUSB2 PHY Driver"
+ 	depends on OF && (ARCH_QCOM || COMPILE_TEST)
+diff -urN a/drivers/phy/qualcomm/Makefile b/drivers/phy/qualcomm/Makefile
+--- a/drivers/phy/qualcomm/Makefile
++++ b/drivers/phy/qualcomm/Makefile
+@@ -13,6 +13,7 @@
+ obj-$(CONFIG_PHY_QCOM_QMP_UFS)		+= phy-qcom-qmp-ufs.o
+ obj-$(CONFIG_PHY_QCOM_QMP_USB)		+= phy-qcom-qmp-usb.o
+ obj-$(CONFIG_PHY_QCOM_QMP_USB_LEGACY)	+= phy-qcom-qmp-usb-legacy.o
++obj-$(CONFIG_PHY_QCOM_QMP_USB_MSM8994)	+= phy-qcom-qmp-usb-msm8994.o
+ 
+ obj-$(CONFIG_PHY_QCOM_QUSB2)		+= phy-qcom-qusb2.o
+ obj-$(CONFIG_PHY_QCOM_SNPS_EUSB2)	+= phy-qcom-snps-eusb2.o
+diff -urN a/drivers/phy/qualcomm/phy-qcom-qmp-usb-msm8994.c b/drivers/phy/qualcomm/phy-qcom-qmp-usb-msm8994.c
+--- /dev/null
++++ b/drivers/phy/qualcomm/phy-qcom-qmp-usb-msm8994.c
+@@ -0,0 +1,475 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM8994 QMP USB3 (SuperSpeed) PHY
++ *
++ * The MSM8994 QMP is the first-generation "PCIE_USB3" QMP: one 0x800 block
++ * with QSERDES COM at 0x000, TX at 0x200, RX at 0x400 and PCS at 0x600. Its
++ * register map predates the layouts phy-qcom-qmp-usb.c knows (MSM8996 on), so
++ * it gets this small driver. The init tables and sequence follow the vendor
++ * msm-3.10 driver (phy-msm-ssusb-qmp.c: qmp_settings_rev0/rev1, picked by the
++ * PCS revision ID, no "misc"/PLL-override extras on MSM8994); the optional
++ * "tcsr" register is the USB3 port select the vendor dwc3-msm glue sets to 1
++ * ("Enable USB3 on the primary USB port") before the controller starts.
++ *
++ * The whole PHY is brought up in .init, as the vendor kernel did, so the PIPE
++ * clock already runs when dwc3 soft-resets its core.
++ *
++ * Bring-up aid: while the "armed" parameter is 0, .init returns -EPROBE_DEFER
++ * (dwc3 stays deferred) so userspace can save its logs before the first PHY
++ * register access; it then sets the parameter and re-probes dwc3. Boot with
++ * phy_qcom_qmp_usb_msm8994.armed=1 to start the PHY right away. The qmp_regs
++ * sysfs attribute reports the PHY state; qmp_poke ("<off> <val>", hex) writes
++ * one register of an initialized PHY.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/phy/phy.h>
++#include <linux/platform_device.h>
++#include <linux/regulator/consumer.h>
++#include <linux/reset.h>
++
++#define QMP_SIZE			0x800
++
++#define PCS_SW_RESET			0x600
++#define PCS_POWER_DOWN_CONTROL		0x604
++#define PCS_START_CONTROL		0x608
++#define PCS_AUTONOMOUS_MODE_CTRL	0x6bc
++#define PCS_STATUS			0x728
++#define PCS_REVISION_ID0		0x730
++#define PCS_REVISION_ID1		0x734
++#define PCS_REVISION_ID2		0x738
++#define PCS_REVISION_ID3		0x73c
++
++#define SW_PWRDN			BIT(0)
++#define SERDES_START			BIT(0)
++#define PCS_START			BIT(1)
++#define PHYSTATUS			BIT(6)
++
++#define AHB2PHY_TOP_CFG			0x10
++#define AHB2PHY_ONE_WAIT_STATE		0x11
++
++#define QMP_REV0			0x10000000
++#define QMP_REV1			0x10000001
++
++#define VDDA18_LOAD_UA			23000
++
++struct qmp_reg {
++	u16 off;
++	u8 val;
++};
++
++/* PCIE_USB3_PHY_REVISION_ID == 0x10000000 */
++static const struct qmp_reg msm8994_qmp_rev0[] = {
++	{ 0x048, 0x08 },	/* COM_SYSCLK_EN_SEL_TXBAND */
++	{ 0x0a4, 0x82 },	/* COM_DEC_START1 */
++	{ 0x104, 0x03 },	/* COM_DEC_START2 */
++	{ 0x0f8, 0xd5 },	/* COM_DIV_FRAC_START1 */
++	{ 0x0fc, 0xaa },	/* COM_DIV_FRAC_START2 */
++	{ 0x100, 0x4d },	/* COM_DIV_FRAC_START3 */
++	{ 0x094, 0x11 },	/* COM_PLLLOCK_CMP_EN */
++	{ 0x088, 0x2b },	/* COM_PLLLOCK_CMP1 */
++	{ 0x08c, 0x68 },	/* COM_PLLLOCK_CMP2 */
++	{ 0x10c, 0x7c },	/* COM_PLL_CRCTRL */
++	{ 0x034, 0x07 },	/* COM_PLL_CP_SETI */
++	{ 0x038, 0x1f },	/* COM_PLL_IP_SETP */
++	{ 0x03c, 0x0f },	/* COM_PLL_CP_SETP */
++	{ 0x024, 0x01 },	/* COM_PLL_IP_SETI */
++	{ 0x00c, 0x0f },	/* COM_IE_TRIM */
++	{ 0x010, 0x0f },	/* COM_IP_TRIM */
++	{ 0x014, 0x46 },	/* COM_PLL_CNTRL */
++	{ 0x400, 0xda },	/* RX_CDR_CONTROL1 */
++	{ 0x404, 0x42 },	/* RX_CDR_CONTROL2 */
++	{ 0x41c, 0x75 },	/* RX_UCDR_SO_SATURATION_AND_ENABLE */
++	{ 0x04c, 0x90 },	/* COM_RESETSM_CNTRL */
++	{ 0x050, 0x05 },	/* COM_RESETSM_CNTRL2 */
++	{ 0x0d8, 0x20 },	/* COM_RES_CODE_START_SEG1 */
++	{ 0x0e0, 0x77 },	/* COM_RES_CODE_CAL_CSR */
++	{ 0x0e8, 0x15 },	/* COM_RES_TRIM_CONTROL */
++	{ 0x268, 0x02 },	/* TX_RCV_DETECT_LVL */
++	{ 0x4f0, 0x67 },	/* RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1 */
++	{ 0x4f4, 0x80 },	/* RX_RX_OFFSET_ADAPTOR_CNTRL2 */
++	{ 0x4bc, 0x06 },	/* RX_RX_EQU_ADAPTOR_CNTRL2 */
++	{ 0x4c0, 0x6c },	/* RX_RX_EQU_ADAPTOR_CNTRL3 */
++	{ 0x4c4, 0xa7 },	/* RX_RX_EQU_ADAPTOR_CNTRL4 */
++	{ 0x4f8, 0x40 },	/* RX_SIGDET_ENABLES */
++	{ 0x500, 0x73 },	/* RX_SIGDET_CNTRL */
++	{ 0x504, 0x06 },	/* RX_SIGDET_DEGLITCH_CNTRL */
++	{ 0x64c, 0x48 },	/* PCS_RX_IDLE_DTCT_CNTRL */
++	{ 0x0ac, 0x01 },	/* COM_SSC_EN_CENTER */
++	{ 0x0b0, 0x02 },	/* COM_SSC_ADJ_PER1 */
++	{ 0x0b8, 0x31 },	/* COM_SSC_PER1 */
++	{ 0x0bc, 0x01 },	/* COM_SSC_PER2 */
++	{ 0x0c0, 0x19 },	/* COM_SSC_STEP_SIZE1 */
++	{ 0x0c4, 0x19 },	/* COM_SSC_STEP_SIZE2 */
++	{ 0x654, 0x08 },	/* PCS_POWER_STATE_CONFIG2 */
++	{ 0x65c, 0xe5 },	/* PCS_RCVR_DTCT_DLY_P1U2_L */
++	{ 0x660, 0x03 },	/* PCS_RCVR_DTCT_DLY_P1U2_H */
++	{ 0x6a0, 0x13 },	/* PCS_RXEQTRAINING_RUN_TIME */
++	{ 0x66c, 0xff },	/* PCS_LOCK_DETECT_CONFIG1 */
++	{ 0x674, 0x17 },	/* PCS_LOCK_DETECT_CONFIG3 */
++	{ 0x6ac, 0x05 },	/* PCS_FLL_CNTRL2 */
++};
++
++/*
++ * PCIE_USB3_PHY_REVISION_ID == 0x10000001: QSERDES_COM registers between 0x58
++ * and 0x14c moved up by 8 bytes.
++ */
++static const struct qmp_reg msm8994_qmp_rev1[] = {
++	{ 0x048, 0x08 },	/* COM_SYSCLK_EN_SEL_TXBAND */
++	{ 0x0ac, 0x82 },	/* COM_DEC_START1 */
++	{ 0x10c, 0x03 },	/* COM_DEC_START2 */
++	{ 0x100, 0xd5 },	/* COM_DIV_FRAC_START1 */
++	{ 0x104, 0xaa },	/* COM_DIV_FRAC_START2 */
++	{ 0x108, 0x4d },	/* COM_DIV_FRAC_START3 */
++	{ 0x09c, 0x11 },	/* COM_PLLLOCK_CMP_EN */
++	{ 0x090, 0x2b },	/* COM_PLLLOCK_CMP1 */
++	{ 0x094, 0x68 },	/* COM_PLLLOCK_CMP2 */
++	{ 0x114, 0x7c },	/* COM_PLL_CRCTRL */
++	{ 0x034, 0x1f },	/* COM_PLL_CP_SETI */
++	{ 0x038, 0x12 },	/* COM_PLL_IP_SETP */
++	{ 0x03c, 0x0f },	/* COM_PLL_CP_SETP */
++	{ 0x024, 0x01 },	/* COM_PLL_IP_SETI */
++	{ 0x00c, 0x0f },	/* COM_IE_TRIM */
++	{ 0x010, 0x0f },	/* COM_IP_TRIM */
++	{ 0x014, 0x46 },	/* COM_PLL_CNTRL */
++	{ 0x41c, 0x75 },	/* RX_UCDR_SO_SATURATION_AND_ENABLE */
++	{ 0x04c, 0x90 },	/* COM_RESETSM_CNTRL */
++	{ 0x050, 0x07 },	/* COM_RESETSM_CNTRL2 */
++	{ 0x004, 0xe1 },	/* COM_PLL_VCOTAIL_EN */
++	{ 0x0e0, 0x24 },	/* COM_RES_CODE_START_SEG1 */
++	{ 0x0e8, 0x77 },	/* COM_RES_CODE_CAL_CSR */
++	{ 0x0f0, 0x15 },	/* COM_RES_TRIM_CONTROL */
++	{ 0x268, 0x02 },	/* TX_RCV_DETECT_LVL */
++	{ 0x4f0, 0x67 },	/* RX_RX_EQ_OFFSET_ADAPTOR_CNTRL1 */
++	{ 0x4f4, 0x80 },	/* RX_RX_OFFSET_ADAPTOR_CNTRL2 */
++	{ 0x4bc, 0x06 },	/* RX_RX_EQU_ADAPTOR_CNTRL2 */
++	{ 0x4c0, 0x6c },	/* RX_RX_EQU_ADAPTOR_CNTRL3 */
++	{ 0x4c4, 0xa7 },	/* RX_RX_EQU_ADAPTOR_CNTRL4 */
++	{ 0x4f8, 0x40 },	/* RX_SIGDET_ENABLES */
++	{ 0x500, 0x73 },	/* RX_SIGDET_CNTRL */
++	{ 0x504, 0x06 },	/* RX_SIGDET_DEGLITCH_CNTRL */
++	{ 0x64c, 0x48 },	/* PCS_RX_IDLE_DTCT_CNTRL */
++	{ 0x0b4, 0x01 },	/* COM_SSC_EN_CENTER */
++	{ 0x0b8, 0x02 },	/* COM_SSC_ADJ_PER1 */
++	{ 0x0c0, 0x31 },	/* COM_SSC_PER1 */
++	{ 0x0c4, 0x01 },	/* COM_SSC_PER2 */
++	{ 0x0c8, 0x19 },	/* COM_SSC_STEP_SIZE1 */
++	{ 0x0cc, 0x19 },	/* COM_SSC_STEP_SIZE2 */
++	{ 0x654, 0x08 },	/* PCS_POWER_STATE_CONFIG2 */
++	{ 0x65c, 0xe5 },	/* PCS_RCVR_DTCT_DLY_P1U2_L */
++	{ 0x660, 0x03 },	/* PCS_RCVR_DTCT_DLY_P1U2_H */
++	{ 0x6a0, 0x13 },	/* PCS_RXEQTRAINING_RUN_TIME */
++	{ 0x66c, 0xff },	/* PCS_LOCK_DETECT_CONFIG1 */
++	{ 0x674, 0x17 },	/* PCS_LOCK_DETECT_CONFIG3 */
++	{ 0x6ac, 0x05 },	/* PCS_FLL_CNTRL2 */
++};
++
++struct qmp_msm8994 {
++	struct device *dev;
++	void __iomem *base;
++	void __iomem *ahb2phy;
++	void __iomem *tcsr;
++
++	struct clk *aux_clk;
++	struct clk *cfg_ahb_clk;
++	struct clk *pipe_clk;
++	struct clk *ldo_clk;
++	struct reset_control *phy_reset;
++	struct reset_control *phy_phy_reset;
++	struct regulator *vdd;
++	struct regulator *vdda18;
++
++	u32 revid;
++	u32 tcsr_uefi;
++	bool initialized;
++};
++
++static bool armed;
++module_param(armed, bool, 0644);
++MODULE_PARM_DESC(armed, "let the PHY initialize (until then dwc3 probe defers)");
++
++static u32 qmp_msm8994_revid(struct qmp_msm8994 *qmp)
++{
++	return (readl(qmp->base + PCS_REVISION_ID3) & 0xff) << 24 |
++	       (readl(qmp->base + PCS_REVISION_ID2) & 0xff) << 16 |
++	       (readl(qmp->base + PCS_REVISION_ID1) & 0xff) << 8 |
++	       (readl(qmp->base + PCS_REVISION_ID0) & 0xff);
++}
++
++static int qmp_msm8994_init(struct phy *phy)
++{
++	struct qmp_msm8994 *qmp = phy_get_drvdata(phy);
++	const struct qmp_reg *tbl;
++	unsigned int i, n;
++	u32 val;
++	int ret;
++
++	if (!READ_ONCE(armed)) {
++		dev_info(qmp->dev, "init held until armed\n");
++		return -EPROBE_DEFER;
++	}
++
++	/* bring-up: one line per step, so a crash photo shows where it stopped */
++	dev_info(qmp->dev, "init: regulators\n");
++	regulator_set_load(qmp->vdda18, VDDA18_LOAD_UA);
++	ret = regulator_enable(qmp->vdd);
++	if (ret)
++		return dev_err_probe(qmp->dev, ret, "vdd enable\n");
++	ret = regulator_enable(qmp->vdda18);
++	if (ret) {
++		dev_err(qmp->dev, "vdda18 enable: %d\n", ret);
++		goto err_vdd;
++	}
++
++	dev_info(qmp->dev, "init: clocks\n");
++	ret = clk_prepare_enable(qmp->ldo_clk);
++	if (ret)
++		goto err_vdda18;
++	clk_set_rate(qmp->aux_clk, clk_round_rate(qmp->aux_clk, ULONG_MAX));
++	ret = clk_prepare_enable(qmp->aux_clk);
++	if (ret)
++		goto err_ldo;
++	ret = clk_prepare_enable(qmp->cfg_ahb_clk);
++	if (ret)
++		goto err_aux;
++
++	dev_info(qmp->dev, "init: aux %lu Hz, BCR pulse\n", clk_get_rate(qmp->aux_clk));
++	/* vendor msm_ssphy_qmp_reset(): pulse the PHY and PHY-PHY BCRs */
++	reset_control_assert(qmp->phy_phy_reset);
++	reset_control_assert(qmp->phy_reset);
++	usleep_range(100, 150);
++	reset_control_deassert(qmp->phy_reset);
++	reset_control_deassert(qmp->phy_phy_reset);
++	usleep_range(100, 150);
++
++	if (qmp->tcsr) {
++		dev_info(qmp->dev, "init: tcsr read\n");
++		qmp->tcsr_uefi = readl(qmp->tcsr);
++		dev_info(qmp->dev, "init: tcsr %08x, write 1\n", qmp->tcsr_uefi);
++		writel(1, qmp->tcsr);
++	}
++	if (qmp->ahb2phy) {
++		dev_info(qmp->dev, "init: ahb2phy\n");
++		writel(AHB2PHY_ONE_WAIT_STATE, qmp->ahb2phy + AHB2PHY_TOP_CFG);
++	}
++
++	dev_info(qmp->dev, "init: revid\n");
++	qmp->revid = qmp_msm8994_revid(qmp);
++	if (qmp->revid == QMP_REV0) {
++		tbl = msm8994_qmp_rev0;
++		n = ARRAY_SIZE(msm8994_qmp_rev0);
++	} else {
++		if (qmp->revid != QMP_REV1)
++			dev_warn(qmp->dev, "unknown revid %08x, using rev1 table\n",
++				 qmp->revid);
++		tbl = msm8994_qmp_rev1;
++		n = ARRAY_SIZE(msm8994_qmp_rev1);
++	}
++
++	dev_info(qmp->dev, "init: rev %08x, tables\n", qmp->revid);
++	writel(SW_PWRDN, qmp->base + PCS_POWER_DOWN_CONTROL);
++	for (i = 0; i < n; i++)
++		writel(tbl[i].val, qmp->base + tbl[i].off);
++	writel(0, qmp->base + PCS_SW_RESET);
++	writel(SERDES_START | PCS_START, qmp->base + PCS_START_CONTROL);
++
++	/* the vendor driver enables the pipe clock only once the PHY started */
++	dev_info(qmp->dev, "init: started, pipe clock\n");
++	ret = clk_prepare_enable(qmp->pipe_clk);
++	if (ret) {
++		dev_err(qmp->dev, "pipe clock enable: %d\n", ret);
++		goto err_powerdown;
++	}
++
++	/* Not fatal: keep going so dwc3 probes and the state can be inspected. */
++	if (readl_poll_timeout(qmp->base + PCS_STATUS, val, !(val & PHYSTATUS),
++			       10, 10000))
++		dev_err(qmp->dev, "PHYSTATUS still set after 10 ms\n");
++
++	qmp->initialized = true;
++	dev_info(qmp->dev, "up: rev=%08x tcsr=%08x->%08x pcs_status=%08x\n",
++		 qmp->revid, qmp->tcsr_uefi,
++		 qmp->tcsr ? readl(qmp->tcsr) : 0, readl(qmp->base + PCS_STATUS));
++	return 0;
++
++err_powerdown:
++	writel(0, qmp->base + PCS_POWER_DOWN_CONTROL);
++	reset_control_assert(qmp->phy_reset);
++	clk_disable_unprepare(qmp->cfg_ahb_clk);
++err_aux:
++	clk_disable_unprepare(qmp->aux_clk);
++err_ldo:
++	clk_disable_unprepare(qmp->ldo_clk);
++err_vdda18:
++	regulator_disable(qmp->vdda18);
++err_vdd:
++	regulator_disable(qmp->vdd);
++	return ret;
++}
++
++static int qmp_msm8994_exit(struct phy *phy)
++{
++	struct qmp_msm8994 *qmp = phy_get_drvdata(phy);
++
++	qmp->initialized = false;
++	clk_disable_unprepare(qmp->pipe_clk);
++	writel(0, qmp->base + PCS_START_CONTROL);
++	writel(0, qmp->base + PCS_POWER_DOWN_CONTROL);
++	reset_control_assert(qmp->phy_reset);
++	clk_disable_unprepare(qmp->cfg_ahb_clk);
++	clk_disable_unprepare(qmp->aux_clk);
++	clk_disable_unprepare(qmp->ldo_clk);
++	regulator_disable(qmp->vdda18);
++	regulator_disable(qmp->vdd);
++	return 0;
++}
++
++static const struct phy_ops qmp_msm8994_ops = {
++	.init = qmp_msm8994_init,
++	.exit = qmp_msm8994_exit,
++	.owner = THIS_MODULE,
++};
++
++static ssize_t qmp_regs_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct qmp_msm8994 *qmp = dev_get_drvdata(dev);
++
++	if (!qmp->initialized)
++		return sysfs_emit(buf, "off armed=%d\n", READ_ONCE(armed));
++
++	return sysfs_emit(buf,
++			  "rev=%08x pcs=%08x pwr=%02x start=%02x swrst=%02x auto=%02x tcsr=%08x\n",
++			  qmp->revid, readl(qmp->base + PCS_STATUS),
++			  readl(qmp->base + PCS_POWER_DOWN_CONTROL) & 0xff,
++			  readl(qmp->base + PCS_START_CONTROL) & 0xff,
++			  readl(qmp->base + PCS_SW_RESET) & 0xff,
++			  readl(qmp->base + PCS_AUTONOMOUS_MODE_CTRL) & 0xff,
++			  qmp->tcsr ? readl(qmp->tcsr) : 0);
++}
++static DEVICE_ATTR_RO(qmp_regs);
++
++static ssize_t qmp_poke_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct qmp_msm8994 *qmp = dev_get_drvdata(dev);
++	unsigned int off, val;
++
++	if (sscanf(buf, "%x %x", &off, &val) != 2 || off >= QMP_SIZE || off & 3)
++		return -EINVAL;
++	if (!qmp->initialized)
++		return -EAGAIN;
++
++	dev_info(dev, "poke %03x: %08x -> %02x\n", off, readl(qmp->base + off), val);
++	writel(val, qmp->base + off);
++	return count;
++}
++static DEVICE_ATTR_WO(qmp_poke);
++
++static struct attribute *qmp_msm8994_attrs[] = {
++	&dev_attr_qmp_regs.attr,
++	&dev_attr_qmp_poke.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(qmp_msm8994);
++
++static void __iomem *qmp_msm8994_map_optional(struct platform_device *pdev,
++					       const char *name)
++{
++	struct resource *res;
++
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++	if (!res)
++		return NULL;
++	/* not requested: the region may sit inside another driver's block */
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?:
++	       IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int qmp_msm8994_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct phy_provider *provider;
++	struct qmp_msm8994 *qmp;
++	struct phy *phy;
++
++	qmp = devm_kzalloc(dev, sizeof(*qmp), GFP_KERNEL);
++	if (!qmp)
++		return -ENOMEM;
++	qmp->dev = dev;
++	platform_set_drvdata(pdev, qmp);
++
++	qmp->base = devm_platform_ioremap_resource_byname(pdev, "qmp");
++	if (IS_ERR(qmp->base))
++		return PTR_ERR(qmp->base);
++	qmp->ahb2phy = qmp_msm8994_map_optional(pdev, "ahb2phy");
++	if (IS_ERR(qmp->ahb2phy))
++		return PTR_ERR(qmp->ahb2phy);
++	qmp->tcsr = qmp_msm8994_map_optional(pdev, "tcsr");
++	if (IS_ERR(qmp->tcsr))
++		return PTR_ERR(qmp->tcsr);
++
++	qmp->aux_clk = devm_clk_get(dev, "aux");
++	if (IS_ERR(qmp->aux_clk))
++		return dev_err_probe(dev, PTR_ERR(qmp->aux_clk), "aux clock\n");
++	qmp->cfg_ahb_clk = devm_clk_get(dev, "cfg_ahb");
++	if (IS_ERR(qmp->cfg_ahb_clk))
++		return dev_err_probe(dev, PTR_ERR(qmp->cfg_ahb_clk), "cfg_ahb clock\n");
++	qmp->pipe_clk = devm_clk_get(dev, "pipe");
++	if (IS_ERR(qmp->pipe_clk))
++		return dev_err_probe(dev, PTR_ERR(qmp->pipe_clk), "pipe clock\n");
++	qmp->ldo_clk = devm_clk_get_optional(dev, "ldo");
++	if (IS_ERR(qmp->ldo_clk))
++		return dev_err_probe(dev, PTR_ERR(qmp->ldo_clk), "ldo clock\n");
++
++	qmp->phy_reset = devm_reset_control_get_exclusive(dev, "phy");
++	if (IS_ERR(qmp->phy_reset))
++		return dev_err_probe(dev, PTR_ERR(qmp->phy_reset), "phy reset\n");
++	qmp->phy_phy_reset = devm_reset_control_get_exclusive(dev, "phy_phy");
++	if (IS_ERR(qmp->phy_phy_reset))
++		return dev_err_probe(dev, PTR_ERR(qmp->phy_phy_reset), "phy_phy reset\n");
++
++	qmp->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(qmp->vdd))
++		return dev_err_probe(dev, PTR_ERR(qmp->vdd), "vdd supply\n");
++	qmp->vdda18 = devm_regulator_get(dev, "vdda18");
++	if (IS_ERR(qmp->vdda18))
++		return dev_err_probe(dev, PTR_ERR(qmp->vdda18), "vdda18 supply\n");
++
++	phy = devm_phy_create(dev, NULL, &qmp_msm8994_ops);
++	if (IS_ERR(phy))
++		return dev_err_probe(dev, PTR_ERR(phy), "phy create\n");
++	phy_set_drvdata(phy, qmp);
++
++	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
++	if (IS_ERR(provider))
++		return PTR_ERR(provider);
++
++	dev_info(dev, "registered, armed=%d\n", READ_ONCE(armed));
++	return 0;
++}
++
++static const struct of_device_id qmp_msm8994_of_match[] = {
++	{ .compatible = "qcom,msm8994-qmp-usb3-phy" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, qmp_msm8994_of_match);
++
++static struct platform_driver qmp_msm8994_driver = {
++	.probe = qmp_msm8994_probe,
++	.driver = {
++		.name = "qcom-qmp-usb-msm8994-phy",
++		.of_match_table = qmp_msm8994_of_match,
++		.dev_groups = qmp_msm8994_groups,
++	},
++};
++module_platform_driver(qmp_msm8994_driver);
++
++MODULE_DESCRIPTION("Qualcomm MSM8994 QMP USB3 PHY driver");
++MODULE_LICENSE("GPL");

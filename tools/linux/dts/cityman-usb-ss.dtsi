@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman USB 3 SuperSpeed (area: USB-C, patch 0502)
+ *
+ * Why (Live 15 Dec 2026): read-only root-hub IOCTLs on the PC showed this
+ * 950 XL running SuperSpeed on the USB3 side of the Type-C port under
+ * Windows 10 Mobile and in UEFI flash mode, and every failed enumeration on
+ * the USB 2.0 companion port. Its D+/D- path looks bad, so Linux uses the SS
+ * lanes too: the MSM8994 QMP USB3 PHY (patch 0502, ported from the vendor
+ * msm-3.10 phy-msm-ssusb-qmp.c), dwc3 at super-speed with the real PIPE
+ * clock, and the HD3SS460 lane switch enabled.
+ *
+ * Load after cityman-usb-hsphy.dtsi (the include order is alphabetical).
+ */
+
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+
+&soc {
+	/* Vendor msm8994.dtsi "ssphy0" (qcom,usb-ssphy-qmp). */
+	usb3_qmpphy: phy@f9b38000 {
+		compatible = "qcom,msm8994-qmp-usb3-phy";
+		reg = <0xf9b38000 0x800>,	/* COM 0x0, TX 0x200, RX 0x400, PCS 0x600 */
+		      <0xf9b3e000 0x400>,	/* AHB2PHY */
+		      <0xfd4ab000 0x4>;		/* TCSR USB3 port select (vendor dwc3-msm) */
+		reg-names = "qmp", "ahb2phy", "tcsr";
+
+		clocks = <&gcc GCC_USB3_PHY_AUX_CLK>,
+			 <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>,
+			 <&gcc GCC_USB3_PHY_PIPE_CLK>,
+			 <&gcc USB_SS_PHY_LDO>;
+		clock-names = "aux", "cfg_ahb", "pipe", "ldo";
+
+		resets = <&gcc USB3_PHY_RESET>, <&gcc USB3PHY_PHY_RESET>;
+		reset-names = "phy", "phy_phy";
+
+		vdd-supply = <&vreg_l28a_1p0>;		/* always-on in octagon */
+		vdda18-supply = <&vreg_l6a_1p8>;
+
+		#phy-cells = <0>;
+	};
+};
+
+&usb3 {
+	/* The controller now gets a real PIPE clock from the QMP PHY. */
+	/delete-property/ qcom,select-utmi-as-pipe-clk;
+};
+
+&{/soc@0/usb@f92f8800/usb@f9200000} {
+	maximum-speed = "super-speed";
+	phys = <&usb3_qmpphy>;
+	phy-names = "usb3-phy";
+
+	/* Bring-up: keep the PIPE PHY in P0, no U1/U2 (vendor usb3-u1u2-disable). */
+	snps,dis_u3_susphy_quirk;
+	snps,dis-u1-entry-quirk;
+	snps,dis-u2-entry-quirk;
+
+	/* 19.2 MHz reference, as vendor dwc3_msm_update_ref_clk() programs */
+	snps,ref-clock-period-ns = <52>;
+};
+
+/*
+ * TI HD3SS460 Type-C lane switch (ACPI \_SB.CPSW, PMI8994 gpio8 POL, gpio9
+ * AMSEL, gpio10 EN). Datasheet SLLSEM7D Table 1: EN low = every port HighZ,
+ * which is how Linux left it (SD log, Live 15 Dec: gpio8/9/10 all "out low").
+ * EN high with AMSEL low routes 2 lanes of USB SS (+2 of alt mode) whether the
+ * GPIOs drive 3.3 V (EN=H) or 1.8 V (EN=M); AMSEL high could select 4-lane DP.
+ * POL picks the plug orientation; with no UC120 (CC) driver yet, userspace
+ * tries both (initramfs init, gpio sysfs). These pins only steer data lanes:
+ * no charger register is touched.
+ *
+ * drive-push-pull: the v7 boot (Live 15 Dec, SD log) found all three in
+ * open-drain mode (the pinctrl keeps the firmware's buffer type unless told).
+ * Open-drain "high" only floats the pin, and POL's pull-down then keeps it
+ * low, so the orientation flip would never reach the switch.
+ */
+&hd3ss460_pol {
+	drive-push-pull;
+	output-low;
+};
+
+&hd3ss460_amsel {
+	/delete-property/ bias-pull-up;
+	bias-disable;
+	drive-push-pull;
+	output-low;
+};
+
+&hd3ss460_en {
+	drive-push-pull;
+	output-high;
+};

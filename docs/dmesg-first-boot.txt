@@ -1,0 +1,492 @@
+# First mainline Linux boot of the Lumia 950 XL (cityman) with working USB:
+# SS v7c image, 15 Dec 2026, RAM-only (EFIESP BootShim -> vmlinuz.efi 6.12.121), dmesg
+# taken over the RNDIS telnet shell. Sanitized: the microSD card RCA is replaced by
+# <rca>; the gadget MACs are the fixed locally administered ones from initramfs/init.
+# See docs/log.md, 15 Dec ("SS v7c first Linux boot").
+
+[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd032]
+[    0.000000] Linux version 6.12.121-cityman-day1 (root@45b895473fc3) (aarch64-linux-gnu-gcc (Debian 14.2.0-19) 14.2.0, GNU ld (GNU Binutils for Debian) 2.44) #14 SMP PREEMPT Tue Dec 15 12:03:13 UTC 2026
+[    0.000000] Machine model: Microsoft Lumia 950 XL
+[    0.000000] earlycon: efifb0 at I/O port 0x0 (options '')
+[    0.000000] Malformed early option 'earlycon'
+[    0.000000] efi: EFI v2.7 by LumiaWoA authors
+[    0.000000] efi: ACPI 2.0=0x5e500018 SMBIOS=0x5fdf0000 SMBIOS 3.0=0x5fdd0000 MEMATTR=0x5e1fa018 MEMRESERVE=0x5e1af618 
+[    0.000000] earlycon: efifb0 at I/O port 0x0 (options '')
+[    0.000000] printk: legacy bootconsole [efifb0] enabled
+[    0.000000] OF: reserved mem: 0x0000000003400000..0x0000000003400fff (4 KiB) nomap non-reusable dfps-data@3400000
+[    0.000000] OF: reserved mem: 0x0000000007000000..0x000000000c9fffff (92160 KiB) nomap non-reusable memory@7000000
+[    0.000000] OF: reserved mem: 0x000000000ca00000..0x000000000e1fffff (24576 KiB) nomap non-reusable memory@ca00000
+[    0.000000] OF: reserved mem: 0x0000000000200000..0x00000000002fffff (1024 KiB) nomap non-reusable memory@200000
+[    0.000000] OF: reserved mem: 0x0000000000300000..0x000000000037ffff (512 KiB) nomap non-reusable memory@300000
+[    0.000000] OF: reserved mem: 0x0000000000380000..0x0000000000380fff (4 KiB) nomap non-reusable memory@380000
+[    0.000000] OF: reserved mem: 0x0000000000381000..0x0000000000384fff (16 KiB) nomap non-reusable memory@381000
+[    0.000000] OF: reserved mem: 0x0000000000385000..0x0000000000385fff (4 KiB) nomap non-reusable memory@385000
+[    0.000000] OF: reserved mem: 0x0000000000386000..0x0000000000388fff (12 KiB) nomap non-reusable memory@386000
+[    0.000000] OF: reserved mem: 0x0000000000389000..0x0000000000389fff (4 KiB) nomap non-reusable memory@389000
+[    0.000000] OF: reserved mem: 0x000000000038e000..0x00000000003fffff (456 KiB) nomap non-reusable memory@38e000
+[    0.000000] OF: reserved mem: 0x0000000000c50000..0x0000000000cfffff (704 KiB) nomap non-reusable memory@400000
+[    0.000000] OF: reserved mem: 0x0000000000c00000..0x0000000000c3ffff (256 KiB) nomap non-reusable memory@c00000
+[    0.000000] OF: reserved mem: 0x0000000000c40000..0x0000000000c4ffff (64 KiB) nomap non-reusable memory@c40000
+[    0.000000] OF: reserved mem: 0x0000000006500000..0x00000000069fffff (5120 KiB) nomap non-reusable memory@6500000
+[    0.000000] OF: reserved mem: 0x0000000006a00000..0x0000000006bfffff (2048 KiB) nomap non-reusable memory@6a00000
+[    0.000000] OF: reserved mem: 0x0000000006c00000..0x0000000006cfffff (1024 KiB) nomap non-reusable memory@6c00000
+[    0.000000] OF: reserved mem: 0x0000000006d00000..0x0000000006e5ffff (1408 KiB) nomap non-reusable memory@6d00000
+[    0.000000] OF: reserved mem: 0x0000000006e60000..0x0000000006e6ffff (64 KiB) nomap non-reusable memory@6e60000
+[    0.000000] OF: reserved mem: 0x0000000006e70000..0x0000000006e7ffff (64 KiB) nomap non-reusable memory@6e70000
+[    0.000000] OF: reserved mem: 0x0000000006e80000..0x0000000006ffffff (1536 KiB) nomap non-reusable memory@6e80000
+[    0.000000] OF: reserved mem: 0x000000000e200000..0x000000000e6fffff (5120 KiB) nomap non-reusable memory@e200000
+[    0.000000] OF: reserved mem: 0x000000000e700000..0x000000000e703fff (16 KiB) nomap non-reusable memory@e700000
+[    0.000000] OF: reserved mem: 0x000000000e704000..0x000000000eefffff (8176 KiB) nomap non-reusable memory@e704000
+[    0.000000] OF: reserved mem: 0x000000000ef00000..0x000000000f1fffff (3072 KiB) nomap non-reusable memory@ef00000
+[    0.000000] Zone ranges:
+[    0.000000]   DMA      [mem 0x0000000000100000-0x00000000dfffffff]
+[    0.000000]   DMA32    empty
+[    0.000000]   Normal   empty
+[    0.000000] Movable zone start for each node
+[    0.000000] Early memory node ranges
+[    0.000000]   node   0: [mem 0x0000000000100000-0x00000000001fffff]
+[    0.000000]   node   0: [mem 0x0000000000200000-0x00000000002fffff]
+[    0.000000]   node   0: [mem 0x0000000000380000-0x00000000003fffff]
+[    0.000000]   node   0: [mem 0x0000000000c00000-0x0000000000cfffff]
+[    0.000000]   node   0: [mem 0x0000000000d00000-0x00000000033fffff]
+[    0.000000]   node   0: [mem 0x0000000003400000-0x0000000003400fff]
+[    0.000000]   node   0: [mem 0x0000000003401000-0x00000000064fffff]
+[    0.000000]   node   0: [mem 0x0000000006500000-0x00000000069fffff]
+[    0.000000]   node   0: [mem 0x0000000006c00000-0x000000000f1fffff]
+[    0.000000]   node   0: [mem 0x000000000f200000-0x000000005cc7ffff]
+[    0.000000]   node   0: [mem 0x000000005cc80000-0x000000005cccffff]
+[    0.000000]   node   0: [mem 0x000000005ccd0000-0x000000005e367fff]
+[    0.000000]   node   0: [mem 0x000000005e368000-0x000000005e39ffff]
+[    0.000000]   node   0: [mem 0x000000005e3a0000-0x000000005e3affff]
+[    0.000000]   node   0: [mem 0x000000005e3b0000-0x000000005e3bffff]
+[    0.000000]   node   0: [mem 0x000000005e3c0000-0x000000005e3fffff]
+[    0.000000]   node   0: [mem 0x000000005e400000-0x000000005e4bffff]
+[    0.000000]   node   0: [mem 0x000000005e4c0000-0x000000005fbfffff]
+[    0.000000]   node   0: [mem 0x000000005fc00000-0x000000005ffdffff]
+[    0.000000]   node   0: [mem 0x000000005ffe0000-0x000000005fffffff]
+[    0.000000]   node   0: [mem 0x0000000080000000-0x00000000dfffffff]
+[    0.000000] Initmem setup node 0 [mem 0x0000000000100000-0x00000000dfffffff]
+[    0.000000] On node 0, zone DMA: 256 pages in unavailable ranges
+[    0.000000] On node 0, zone DMA: 128 pages in unavailable ranges
+[    0.000000] On node 0, zone DMA: 2048 pages in unavailable ranges
+[    0.000000] On node 0, zone DMA: 512 pages in unavailable ranges
+[    0.000000] psci: probing for conduit method from DT.
+[    0.000000] psci: PSCIv1.0 detected in firmware.
+[    0.000000] psci: Using standard PSCI v0.2 function IDs
+[    0.000000] psci: MIGRATE_INFO_TYPE not supported.
+[    0.000000] psci: SMC Calling Convention v1.0
+[    0.000000] percpu: Embedded 20 pages/cpu s50840 r0 d31080 u81920
+[    0.000000] pcpu-alloc: s50840 r0 d31080 u81920 alloc=20*4096
+[    0.000000] pcpu-alloc: [0] 0 [0] 1 [0] 2 [0] 3 [0] 4 [0] 5 [0] 6 [0] 7 
+[    0.000000] Detected VIPT I-cache on CPU0
+[    0.000000] CPU features: detected: ARM erratum 843419
+[    0.000000] alternatives: applying boot alternatives
+[    0.000000] Kernel command line: earlycon=efifb console=tty0 video=efifb fbcon=font:TER16x32 acpi=off clk_ignore_unused pd_ignore_unused panic=5 oops=panic
+[    0.000000] Unknown kernel command line parameters "acpi=off", will be passed to user space.
+[    0.000000] Dentry cache hash table entries: 524288 (order: 10, 4194304 bytes, linear)
+[    0.000000] Inode-cache hash table entries: 262144 (order: 9, 2097152 bytes, linear)
+[    0.000000] Built 1 zonelists, mobility grouping on.  Total pages: 783488
+[    0.000000] mem auto-init: stack:all(zero), heap alloc:off, heap free:off
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size adjusted to 2MB
+[    0.000000] software IO TLB: area num 8.
+[    0.000000] software IO TLB: SWIOTLB bounce buffer size roundup to 4MB
+[    0.000000] software IO TLB: mapped [mem 0x00000000dc400000-0x00000000dc800000] (4MB)
+[    0.000000] SLUB: HWalign=64, Order=0-3, MinObjects=0, CPUs=8, Nodes=1
+[    0.000000] rcu: Preemptible hierarchical RCU implementation.
+[    0.000000] rcu: 	RCU event tracing is enabled.
+[    0.000000] rcu: RCU calculated value of scheduler-enlistment delay is 25 jiffies.
+[    0.000000] NR_IRQS: 64, nr_irqs: 64, preallocated irqs: 0
+[    0.000000] Root IRQ handler: gic_handle_irq
+[    0.000000] rcu: srcu_init: Setting srcu_struct sizes based on contention.
+[    0.000000] clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff, max_idle_ns: 7645041785100000 ns
+[    0.000000] arch_timer: cp15 and mmio timer(s) running at 19.20MHz (virt/virt).
+[    0.000000] clocksource: arch_sys_counter: mask: 0xffffffffffffff max_cycles: 0x46d987e47, max_idle_ns: 440795202767 ns
+[    0.000001] sched_clock: 56 bits at 19MHz, resolution 52ns, wraps every 4398046511078ns
+[    0.087106] Console: colour dummy device 80x25
+[    0.174150] printk: legacy console [tty0] enabled
+[    0.261011] printk: legacy bootconsole [efifb0] disabled
+[    0.347929] Calibrating delay loop (skipped), value calculated using timer frequency.. 38.40 BogoMIPS (lpj=76800)
+[    0.347963] pid_max: default: 32768 minimum: 301
+[    0.348164] Mount-cache hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    0.348204] Mountpoint-cache hash table entries: 8192 (order: 4, 65536 bytes, linear)
+[    0.350180] rcu: Hierarchical SRCU implementation.
+[    0.350207] rcu: 	Max phase no-delay instances is 1000.
+[    0.350383] Timer migration: 1 hierarchy levels; 8 children per group; 1 crossnode level
+[    0.350526] Remapping and enabling EFI services.
+[    0.350947] smp: Bringing up secondary CPUs ...
+[    0.352013] Detected VIPT I-cache on CPU1
+[    0.352142] CPU1: Booted secondary processor 0x0000000001 [0x410fd032]
+[    0.353412] Detected VIPT I-cache on CPU2
+[    0.353498] CPU2: Booted secondary processor 0x0000000002 [0x410fd032]
+[    0.354549] Detected VIPT I-cache on CPU3
+[    0.354628] CPU3: Booted secondary processor 0x0000000003 [0x410fd032]
+[    0.356895] CPU features: detected: Spectre-v2
+[    0.356919] CPU features: detected: Spectre-v4
+[    0.356932] CPU features: detected: Spectre-BHB
+[    0.356945] CPU features: detected: ARM erratum 832075
+[    0.356955] Detected PIPT I-cache on CPU4
+[    0.357120] CPU4: Booted secondary processor 0x0000000100 [0x411fd071]
+[    0.358377] Detected PIPT I-cache on CPU5
+[    0.358537] CPU5: Booted secondary processor 0x0000000101 [0x411fd071]
+[    0.359797] Detected PIPT I-cache on CPU6
+[    0.359962] CPU6: Booted secondary processor 0x0000000102 [0x411fd071]
+[    0.361244] Detected PIPT I-cache on CPU7
+[    0.361408] CPU7: Booted secondary processor 0x0000000103 [0x411fd071]
+[    0.361583] smp: Brought up 1 node, 8 CPUs
+[    0.361784] SMP: Total of 8 processors activated.
+[    0.361800] CPU: All CPU(s) started at EL1
+[    0.361816] CPU features: detected: 32-bit EL0 Support
+[    0.361833] CPU features: detected: CRC32 instructions
+[    0.361956] alternatives: applying system-wide alternatives
+[    0.363740] Memory: 2908264K/3133952K available (5696K kernel code, 926K rwdata, 1488K rodata, 2304K init, 351K bss, 221976K reserved, 0K cma-reserved)
+[    0.364455] devtmpfs: initialized
+[    0.372762] futex hash table entries: 2048 (order: 5, 131072 bytes, linear)
+[    0.372936] pinctrl core: initialized pinctrl subsystem
+[    0.373599] SMBIOS 3.3.0 present.
+[    0.373642] DMI: Microsoft Mobile Lumia 950 XL/Lumia 950 XL, BIOS 50b2cb49 (EDK2 970e2629) 09/11/2022
+[    0.373711] DMI: Memory slots populated: 1/1
+[    0.374273] NET: Registered PF_NETLINK/PF_ROUTE protocol family
+[    0.375231] DMA: preallocated 512 KiB GFP_KERNEL pool for atomic allocations
+[    0.375456] DMA: preallocated 512 KiB GFP_KERNEL|GFP_DMA pool for atomic allocations
+[    0.375683] DMA: preallocated 512 KiB GFP_KERNEL|GFP_DMA32 pool for atomic allocations
+[    0.376303] ASID allocator initialised with 65536 entries
+[    0.400214] pps_core: LinuxPPS API ver. 1 registered
+[    0.400253] pps_core: Software ver. 5.3.6 - Copyright 2005-2007 Rodolfo Giometti <giometti@linux.it>
+[    0.400290] PTP clock support registered
+[    0.400680] efivars: Registered efivars operations
+[    0.400902] qcom_scm: convention: smc arm 32
+[    0.402297] clocksource: Switched to clocksource arch_sys_counter
+[    0.410688] NET: Registered PF_INET protocol family
+[    0.411025] IP idents hash table entries: 65536 (order: 7, 524288 bytes, linear)
+[    0.415386] tcp_listen_portaddr_hash hash table entries: 2048 (order: 3, 32768 bytes, linear)
+[    0.415464] Table-perturb hash table entries: 65536 (order: 6, 262144 bytes, linear)
+[    0.415505] TCP established hash table entries: 32768 (order: 6, 262144 bytes, linear)
+[    0.415844] TCP bind hash table entries: 32768 (order: 8, 1048576 bytes, linear)
+[    0.417004] TCP: Hash tables configured (established 32768 bind 32768)
+[    0.417184] UDP hash table entries: 2048 (order: 4, 65536 bytes, linear)
+[    0.417330] UDP-Lite hash table entries: 2048 (order: 4, 65536 bytes, linear)
+[    0.417640] NET: Registered PF_UNIX/PF_LOCAL protocol family
+[    0.421127] workingset: timestamp_bits=62 max_order=20 bucket_order=0
+[    0.426319] bam-dma-engine f9904000.dma-controller: probe with driver bam-dma-engine failed with error -22
+[    0.426656] bam-dma-engine f9944000.dma-controller: probe with driver bam-dma-engine failed with error -22
+[    0.428312] msm_serial f991e000.serial: msm_serial: detected port #0
+[    0.428438] msm_serial f991e000.serial: uartclk = 1843200
+[    0.429107] f991e000.serial: ttyMSM0 at MMIO 0xf991e000 (irq = 20, base_baud = 115200) is a MSM
+[    0.429960] msm_serial f995e000.serial: msm_serial: detected port #1
+[    0.430071] msm_serial f995e000.serial: uartclk = 19200000
+[    0.430630] f995e000.serial: ttyMSM1 at MMIO 0xf995e000 (irq = 21, base_baud = 1200000) is a MSM
+[    0.431112] msm_serial: driver initialized
+[    0.434186] spmi_pmic_arb fc4cf000.spmi: PMIC arbiter version v1 (0x20000002)
+[    0.437248] msm_serial f995e000.serial: Failed to create device link (0x180) with fc4cf000.spmi:pmic@0:gpio@c000
+[    0.440047] msm_serial f995e000.serial: Failed to create device link (0x180) with fc4cf000.spmi:pmic@0:gpio@c000
+[    0.443298] /soc@0/spmi@fc4cf000/pmic@2/gpio@c000: Fixed dependency cycle(s) with /soc@0/spmi@fc4cf000/pmic@2/gpio@c000/en-high-state
+[    0.443398] /soc@0/spmi@fc4cf000/pmic@2/gpio@c000: Fixed dependency cycle(s) with /soc@0/spmi@fc4cf000/pmic@2/gpio@c000/amsel-high-state
+[    0.443487] /soc@0/spmi@fc4cf000/pmic@2/gpio@c000: Fixed dependency cycle(s) with /soc@0/spmi@fc4cf000/pmic@2/gpio@c000/pol-low-state
+[    0.450167] s2: Bringing 760000uV into 980000-980000uV
+[    0.452365] dwc3-qcom f92f8800.usb: hsphy uefi: ver=10060001 ctrl=1f2259b2 common=0071dc88 povr=00de07a4 gcfg=00000070 irq=00000000
+[    0.452426] dwc3-qcom f92f8800.usb: hsphy uefi csr: 78=88888888 90=20202020 c4=00 e8=5050505 ec=1010101
+[    0.454914] dwc3-qcom f92f8800.usb: hsphy reset: ver=10060001 ctrl=1f2259b2 common=0071dc88 povr=00de07a4 gcfg=00000070 irq=00000000
+[    0.454973] dwc3-qcom f92f8800.usb: hsphy reset csr: 78=88888888 90=20202020 c4=00 e8=5050505 ec=1010101
+[    0.457254] dwc3-qcom f92f8800.usb: hsphy init: ver=10060001 ctrl=1f2259b2 common=0071d488 povr=00d191a7 gcfg=00000070 irq=00000000
+[    0.457308] dwc3-qcom f92f8800.usb: hsphy init csr: 78=88888888 90=20202020 c4=00 e8=5050505 ec=1010101
+[    0.458033] dwc3-qcom f92f8800.usb: hsphy vbus: ver=10060001 ctrl=1f3279b2 common=0071d488 povr=00d191a7 gcfg=00000070 irq=00000000
+[    0.458083] dwc3-qcom f92f8800.usb: hsphy vbus csr: 78=88888888 90=20202020 c4=00 e8=5050505 ec=1010101
+[    0.459169] i2c_dev: i2c /dev entries driver
+[    0.459540] i2c_qup f9923000.i2c: 
+[    0.459540]  tx channel not available
+[    0.459738] i2c_qup f9924000.i2c: 
+[    0.459738]  tx channel not available
+[    0.459938] i2c_qup f9927000.i2c: 
+[    0.459938]  tx channel not available
+[    0.460131] i2c_qup f9928000.i2c: 
+[    0.460131]  tx channel not available
+[    0.460344] i2c_qup f9963000.i2c: 
+[    0.460344]  tx channel not available
+[    0.460580] i2c_qup f9967000.i2c: 
+[    0.460580]  tx channel not available
+[    0.462345] input: pm8941_pwrkey as /devices/platform/soc@0/fc4cf000.spmi/spmi-0/0-00/fc4cf000.spmi:pmic@0:pon@800/fc4cf000.spmi:pmic@0:pon@800:pwrkey/input/input0
+[    0.463917] sdhci: Secure Digital Host Controller Interface driver
+[    0.463953] sdhci: Copyright(c) Pierre Ossman
+[    0.463969] sdhci-pltfm: SDHCI platform and OF driver helper
+[    0.464305] efifb: probing for efifb
+[    0.464384] efifb: framebuffer at 0x400000, using 8100k, total 8100k
+[    0.464407] efifb: mode is 1080x1920x32, linelength=4320, pages=1
+[    0.464428] efifb: scrolling: redraw
+[    0.464442] efifb: Truecolor: size=8:8:8:8, shift=24:16:8:0
+[    0.465947] Console: switching to colour frame buffer device 67x60
+[    0.482078] fb0: EFI VGA frame buffer device
+[    0.483438] NET: Registered PF_INET6 protocol family
+[    0.484604] Segment Routing with IPv6
+[    0.484833] In-situ OAM (IOAM) with IPv6
+[    0.485081] sit: IPv6, IPv4 and MPLS over IPv4 tunneling driver
+[    0.485922] NET: Registered PF_PACKET protocol family
+[    0.498367] mmc1: SDHCI controller on f9824900.mmc [f9824900.mmc] using ADMA 64-bit
+[    0.535201] i2c_qup f9923000.i2c: 
+[    0.535201]  tx channel not available
+[    0.535872] i2c_qup f9924000.i2c: 
+[    0.535872]  tx channel not available
+[    0.536511] i2c_qup f9927000.i2c: 
+[    0.536511]  tx channel not available
+[    0.537136] i2c_qup f9928000.i2c: 
+[    0.537136]  tx channel not available
+[    0.537771] i2c_qup f9963000.i2c: 
+[    0.537771]  tx channel not available
+[    0.538462] i2c_qup f9967000.i2c: 
+[    0.538462]  tx channel not available
+[    0.540472] i2c_qup f9923000.i2c: 
+[    0.540472]  tx channel not available
+[    0.540549] s3: Bringing 0uV into 1300000-1300000uV
+[    0.541093] i2c_qup f9924000.i2c: 
+[    0.541093]  tx channel not available
+[    0.541393] s4: Bringing 0uV into 1800000-1800000uV
+[    0.541714] i2c_qup f9927000.i2c: 
+[    0.541714]  tx channel not available
+[    0.541958] s5: Bringing 0uV into 2150000-2150000uV
+[    0.542608] s7: Bringing 0uV into 1000000-1000000uV
+[    0.542977] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    0.543073] l1: Bringing 0uV into 1000000-1000000uV
+[    0.543632] i2c_qup f9928000.i2c: 
+[    0.543632]  tx channel not available
+[    0.543644] l2: Bringing 0uV into 1250000-1250000uV
+[    0.552443] i2c_qup f9963000.i2c: 
+[    0.552443]  tx channel not available
+[    0.561329] l3: Bringing 0uV into 1200000-1200000uV
+[    0.577459] s1: Bringing 0uV into 1025000-1025000uV
+[    0.577749] i2c_qup f9967000.i2c: 
+[    0.577749]  tx channel not available
+[    0.579855] i2c_qup f9923000.i2c: 
+[    0.579855]  tx channel not available
+[    0.580331] i2c_qup f9924000.i2c: 
+[    0.580331]  tx channel not available
+[    0.580812] i2c_qup f9927000.i2c: 
+[    0.580812]  tx channel not available
+[    0.582209] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    0.582615] i2c_qup f9928000.i2c: 
+[    0.582615]  tx channel not available
+[    0.582970] i2c_qup f9963000.i2c: 
+[    0.582970]  tx channel not available
+[    0.583637] i2c_qup f9967000.i2c: 
+[    0.583637]  tx channel not available
+[    0.585502] i2c_qup f9923000.i2c: 
+[    0.585502]  tx channel not available
+[    0.586126] l4: Bringing 0uV into 1225000-1225000uV
+[    0.586834] l6: Bringing 0uV into 1800000-1800000uV
+[    0.587685] l8: Bringing 0uV into 1800000-1800000uV
+[    0.588172] l9: Bringing 0uV into 1800000-1800000uV
+[    0.588667] l10: Bringing 0uV into 1800000-1800000uV
+[    0.589319] l11: Bringing 0uV into 1200000-1200000uV
+[    0.590305] l12: Bringing 0uV into 1800000-1800000uV
+[    0.591231] qcom_rpm_smd_regulator remoteproc:smd-edge:rpm-requests:regulators-0: l13: devm_regulator_register() failed, ret=-517
+[    0.593911] boost-bypass: Bringing 0uV into 3300000-3300000uV
+[    0.609118] i2c_qup f9924000.i2c: 
+[    0.609118]  tx channel not available
+[    0.640130] mmc1: new HS200 MMC card at address 0001
+[    0.641155] i2c_qup f9927000.i2c: 
+[    0.641155]  tx channel not available
+[    0.656991] mmcblk1: mmc1:0001 HBG4a 29.1 GiB
+[    0.663879] i2c_qup f9928000.i2c: 
+[    0.663879]  tx channel not available
+[    0.684696]  mmcblk1: p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32 p33 p34 p35 p36 p37 p38 p39 p40
+[    0.693024] i2c_qup f9963000.i2c: 
+[    0.693024]  tx channel not available
+[    0.694973] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    0.714523] mmcblk1boot0: mmc1:0001 HBG4a 4.00 MiB
+[    0.720554] i2c_qup f9967000.i2c: 
+[    0.720554]  tx channel not available
+[    0.728525] mmcblk1boot1: mmc1:0001 HBG4a 4.00 MiB
+[    0.736020] i2c_qup f9923000.i2c: 
+[    0.736020]  tx channel not available
+[    0.738521] s3: Bringing 0uV into 1300000-1300000uV
+[    0.738911] s4: Bringing 0uV into 1800000-1800000uV
+[    0.739230] s5: Bringing 0uV into 2150000-2150000uV
+[    0.739453] s7: Bringing 0uV into 1000000-1000000uV
+[    0.739667] l1: Bringing 0uV into 1000000-1000000uV
+[    0.739932] l2: Bringing 0uV into 1250000-1250000uV
+[    0.740221] l3: Bringing 0uV into 1200000-1200000uV
+[    0.740680] l4: Bringing 0uV into 1225000-1225000uV
+[    0.747354] i2c_qup f9924000.i2c: 
+[    0.747354]  tx channel not available
+[    0.754505] l6: Bringing 0uV into 1800000-1800000uV
+[    0.762259] input: gpio-keys as /devices/platform/gpio-keys/input/input1
+[    0.767770] l8: Bringing 0uV into 1800000-1800000uV
+[    0.780043] mmcblk1rpmb: mmc1:0001 HBG4a 4.00 MiB, chardev (248:0)
+[    0.787316] l9: Bringing 0uV into 1800000-1800000uV
+[    0.787876] input: GPIO Hall Effect Sensor as /devices/platform/gpio-hall-sensor/input/input2
+[    0.788336] i2c_qup f9927000.i2c: 
+[    0.788336]  tx channel not available
+[    0.788677] i2c_qup f9928000.i2c: 
+[    0.788677]  tx channel not available
+[    0.789200] i2c_qup f9963000.i2c: 
+[    0.789200]  tx channel not available
+[    0.789538] i2c_qup f9967000.i2c: 
+[    0.789538]  tx channel not available
+[    0.790852] i2c_qup f9923000.i2c: 
+[    0.790852]  tx channel not available
+[    0.791149] i2c_qup f9924000.i2c: 
+[    0.791149]  tx channel not available
+[    0.791714] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    0.800172] i2c_qup f9927000.i2c: 
+[    0.800172]  tx channel not available
+[    0.802663] clk: Not disabling unused clocks
+[    0.802676] PM: genpd: Not disabling unused power domains
+[    0.804094] Warning: unable to open an initial console.
+[    0.806724] l10: Bringing 0uV into 1800000-1800000uV
+[    0.819478] i2c_qup f9928000.i2c: 
+[    0.819478]  tx channel not available
+[    0.826305] l11: Bringing 0uV into 1200000-1200000uV
+[    0.839165] i2c_qup f9963000.i2c: 
+[    0.839165]  tx channel not available
+[    0.860713] l12: Bringing 0uV into 1800000-1800000uV
+[    0.874353] i2c_qup f9967000.i2c: 
+[    0.874353]  tx channel not available
+[    0.881532] l13: Bringing 0uV into 1850000-1850000uV
+[    0.889983] i2c_qup f9923000.i2c: 
+[    0.889983]  tx channel not available
+[    0.903366] l14: Bringing 0uV into 1800000-1800000uV
+[    0.910146] i2c_qup f9924000.i2c: 
+[    0.910146]  tx channel not available
+[    0.924786] l15: Bringing 0uV into 1800000-1800000uV
+[    0.932128] i2c_qup f9927000.i2c: 
+[    0.932128]  tx channel not available
+[    0.939005] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    0.939044] l16: Bringing 0uV into 2700000-2700000uV
+[    0.939349] l17: Bringing 0uV into 2800000-2800000uV
+[    0.945821] l18: Bringing 0uV into 2850000-2850000uV
+[    1.372414] l19: Bringing 0uV into 3300000-3300000uV
+[    1.380227] l20: Bringing 0uV into 2950000-2950000uV
+[    1.387990] l21: Bringing 0uV into 2950000-2950000uV
+[    1.395737] l22: Bringing 0uV into 3000000-3000000uV
+[    1.403469] l23: Bringing 0uV into 2850000-2850000uV
+[    1.411348] l24: Bringing 0uV into 3075000-3075000uV
+[    1.419128] l25: Bringing 0uV into 1150000-1150000uV
+[    1.426912] l26: Bringing 0uV into 1000000-1000000uV
+[    1.434677] l27: Bringing 0uV into 1000000-1000000uV
+[    1.442596] l28: Bringing 0uV into 1000000-1000000uV
+[    1.450172] l29: Bringing 0uV into 2850000-2850000uV
+[    1.457770] l30: Bringing 0uV into 1800000-1800000uV
+[    1.465165] l31: Bringing 0uV into 1200000-1200000uV
+[    1.472286] l32: Bringing 0uV into 1800000-1800000uV
+[    1.480925] i2c_qup f9928000.i2c: 
+[    1.480925]  tx channel not available
+[    1.481525] Freeing unused kernel memory: 2304K
+[    1.493796] i2c_qup f9963000.i2c: 
+[    1.493796]  tx channel not available
+[    1.500062] Run /init as init process
+[    1.512321] i2c_qup f9967000.i2c: 
+[    1.512321]  tx channel not available
+[    1.518198]   with arguments:
+[    1.529863]     /init
+[    1.529870]   with environment:
+[    1.529876]     HOME=/
+[    1.529882]     TERM=linux
+[    1.529888]     acpi=off
+[    1.531160] qcom-qmp-usb-msm8994-phy f9b38000.phy: registered, armed=0
+[    1.545129] qcom-qmp-usb-msm8994-phy f9b38000.phy: init held until armed
+[    1.557891] phy phy-f9b38000.phy.0: phy init failed --> -517
+[    1.565362] i2c_qup f9923000.i2c: 
+[    1.565362]  tx channel not available
+[    1.579015] i2c_qup f9924000.i2c: 
+[    1.579015]  tx channel not available
+[    1.592489] i2c_qup f9927000.i2c: 
+[    1.592489]  tx channel not available
+[    1.593271] i2c_qup f9928000.i2c: 
+[    1.593271]  tx channel not available
+[    1.593771] i2c_qup f9963000.i2c: 
+[    1.593771]  tx channel not available
+[    1.594340] i2c_qup f9967000.i2c: 
+[    1.594340]  tx channel not available
+[    1.595118] sdhci_msm f98a4900.mmc: Got CD GPIO
+[    1.627657] mmc2: SDHCI controller on f98a4900.mmc [f98a4900.mmc] using ADMA 64-bit
+[    1.629778] qcom-qmp-usb-msm8994-phy f9b38000.phy: init held until armed
+[    1.630158] phy phy-f9b38000.phy.0: phy init failed --> -517
+[    1.631247] i2c_qup f9923000.i2c: 
+[    1.631247]  tx channel not available
+[    1.632103] i2c_qup f9924000.i2c: 
+[    1.632103]  tx channel not available
+[    1.632879] i2c_qup f9927000.i2c: 
+[    1.632879]  tx channel not available
+[    1.633791] i2c_qup f9928000.i2c: 
+[    1.633791]  tx channel not available
+[    1.634742] i2c_qup f9963000.i2c: 
+[    1.634742]  tx channel not available
+[    1.635619] i2c_qup f9967000.i2c: 
+[    1.635619]  tx channel not available
+[    1.692400] mmc2: new ultra high speed DDR50 SDHC card at address <rca>
+[    1.693602] mmcblk2: mmc2:<rca> USDU1 30.0 GiB
+[    1.695760]  mmcblk2: p1
+[    1.697806] qcom-qmp-usb-msm8994-phy f9b38000.phy: init held until armed
+[    1.698109] phy phy-f9b38000.phy.0: phy init failed --> -517
+[    1.699095] i2c_qup f9923000.i2c: 
+[    1.699095]  tx channel not available
+[    1.699861] i2c_qup f9924000.i2c: 
+[    1.699861]  tx channel not available
+[    1.700633] i2c_qup f9927000.i2c: 
+[    1.700633]  tx channel not available
+[    1.701397] i2c_qup f9928000.i2c: 
+[    1.701397]  tx channel not available
+[    1.702179] i2c_qup f9963000.i2c: 
+[    1.702179]  tx channel not available
+[    1.703127] i2c_qup f9967000.i2c: 
+[    1.703127]  tx channel not available
+[    4.358751] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: regulators
+[    4.359262] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: clocks
+[    4.359559] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: aux 1200000 Hz, BCR pulse
+[    4.360242] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: tcsr read
+[    4.360530] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: tcsr 00000000, write 1
+[    4.360863] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: ahb2phy
+[    4.361135] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: revid
+[    4.361402] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: rev 10000001, tables
+[    4.361742] qcom-qmp-usb-msm8994-phy f9b38000.phy: init: started, pipe clock
+[    4.362110] qcom-qmp-usb-msm8994-phy f9b38000.phy: up: rev=10000001 tcsr=00000000->00000001 pcs_status=a6a6a6a6
+[    4.366874] i2c_qup f9923000.i2c: 
+[    4.366874]  tx channel not available
+[    4.367627] i2c_qup f9924000.i2c: 
+[    4.367627]  tx channel not available
+[    4.368274] i2c_qup f9927000.i2c: 
+[    4.368274]  tx channel not available
+[    4.368896] i2c_qup f9928000.i2c: 
+[    4.368896]  tx channel not available
+[    4.369522] i2c_qup f9963000.i2c: 
+[    4.369522]  tx channel not available
+[    4.370183] i2c_qup f9967000.i2c: 
+[    4.370183]  tx channel not available
+[    4.856792] configfs-gadget.cityman gadget.0: HOST MAC 02:95:0a:00:43:02
+[    4.856825] configfs-gadget.cityman gadget.0: MAC 02:95:0a:00:43:01
+[    4.861158] i2c_qup f9923000.i2c: 
+[    4.861158]  tx channel not available
+[    4.861972] i2c_qup f9924000.i2c: 
+[    4.861972]  tx channel not available
+[    4.862810] i2c_qup f9927000.i2c: 
+[    4.862810]  tx channel not available
+[    4.863609] i2c_qup f9928000.i2c: 
+[    4.863609]  tx channel not available
+[    4.864420] i2c_qup f9963000.i2c: 
+[    4.864420]  tx channel not available
+[    4.865237] i2c_qup f9967000.i2c: 
+[    4.865237]  tx channel not available
+[    5.917533] i2c_qup f9923000.i2c: 
+[    5.917533]  tx channel not available
+[    5.935816] i2c_qup f9924000.i2c: 
+[    5.935816]  tx channel not available
+[    5.953705] i2c_qup f9927000.i2c: 
+[    5.953705]  tx channel not available
+[    5.971514] i2c_qup f9928000.i2c: 
+[    5.971514]  tx channel not available
+[    5.989012] i2c_qup f9963000.i2c: 
+[    5.989012]  tx channel not available
+[    6.006136] i2c_qup f9967000.i2c: 
+[    6.006136]  tx channel not available
+[   19.407826] i2c_qup f9923000.i2c: 
+[   19.407826]  tx channel not available
+[   19.423090] i2c_qup f9924000.i2c: 
+[   19.423090]  tx channel not available
+[   19.437895] i2c_qup f9927000.i2c: 
+[   19.437895]  tx channel not available
+[   19.452361] i2c_qup f9928000.i2c: 
+[   19.452361]  tx channel not available
+[   19.466834] i2c_qup f9963000.i2c: 
+[   19.466834]  tx channel not available
+[   19.480833] i2c_qup f9967000.i2c: 
+[   19.480833]  tx channel not available
+[   32.042461] s2: disabling
+[   98.038316] random: crng init done

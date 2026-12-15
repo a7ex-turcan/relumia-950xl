@@ -2,7 +2,7 @@
 # Lumia 950 XL (cityman, MSM8994) Day-1 RAM-only mainline Linux init
 # - Separate USB RNDIS subnet: 172.16.43.1/24 (never collides with co-attached Lumia 830 on 172.16.42.1)
 # - Starts hardware watchdog feeder immediately
-# - Zero writes to eMMC or PMIC charger registers
+# - Zero writes to eMMC or PMIC charger registers (PMIC writes: GPIO8 lane-switch orientation only; SD-card log in relumia/)
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 
@@ -89,13 +89,11 @@ setup_rndis() {
     return 0
 }
 
-setup_rndis
 
-sleep 1
-if [ -d /sys/class/net/usb0 ]; then
+# RNDIS network + DHCP + telnet on usb0 (172.16.43.1/24, never the 830's .42).
+net_up() {
+    [ -d /sys/class/net/usb0 ] || { echo "NET: usb0 interface NOT created!"; return 1; }
     ifconfig usb0 172.16.43.1 netmask 255.255.255.0 up
-    echo "NET: usb0 UP at 172.16.43.1/24"
-
     cat > /etc/udhcpd.conf <<'EOF'
 start 172.16.43.2
 end 172.16.43.10
@@ -105,59 +103,195 @@ lease_file /var/lib/misc/udhcpd.leases
 EOF
     touch /var/lib/misc/udhcpd.leases
     udhcpd /etc/udhcpd.conf
-    echo "DHCP: udhcpd serving 172.16.43.2-10"
-
     telnetd -l /bin/sh -p 23
-    echo "SHELL: telnetd listening on 172.16.43.1:23"
-else
-    echo "NET: usb0 interface NOT created!"
-fi
+    echo "NET: usb0 172.16.43.1/24, udhcpd .2-.10, telnetd :23"
+}
 
 # Report storage visibility (strictly read-only!). Identify eMMC vs SD by boot0/rpmb
 # siblings, NOT by a fixed mmcblkN number (the eMMC enumerated as mmcblk1 here).
-echo "----------------------------------------"
 for D in /sys/block/mmcblk[0-9]; do
     [ -d "$D" ] || continue
     N=$(basename "$D")
     SECT=$(cat "$D/size" 2>/dev/null || echo 0)
-    GIB=$(( SECT / 2097152 ))
     PARTS=$(ls /dev/${N}p* 2>/dev/null | wc -l)
     if [ -b "/dev/${N}boot0" ] || [ -b "/dev/${N}rpmb" ]; then KIND="eMMC"; else KIND="SD/removable"; fi
-    echo "$N: $KIND sectors=$SECT (~${GIB}GiB) parts=$PARTS"
+    echo "$N: $KIND sectors=$SECT (~$(( SECT / 2097152 ))GiB) parts=$PARTS"
 done
-ls /sys/block/ | grep -q mmcblk || echo "NO mmc block devices at all!"
 
-echo "----------------------------------------"
-echo "READY! shell.py (172.16.43.1:23) | reboot -f"
+# ============ USB 3 SUPERSPEED BRING-UP (v7) ============
+# The USB 2.0 pins of this unit look dead (PC root-hub IOCTLs, Live 15 Dec:
+# W10M and UEFI flash mode both run SuperSpeed on the USB3 port). So:
+#  1. snapshot + SD log "pre" (before any new hardware access),
+#  2. arm the MSM8994 QMP USB3 PHY (patch 0502 holds its init until then) and
+#     re-probe dwc3, snapshot + SD log "arm",
+#  3. RNDIS gadget, then try both plug orientations through the HD3SS460 POL
+#     pin (pmi8994 gpio8; EN high / AMSEL low come from the DT), SD log "post",
+#  4. live loop; if still not attached it keeps alternating POL every 30 s.
+# Console ~67 x 60 (Live 15 Dec): on-screen lines stay under 64 columns.
+# Writes: PMIC GPIO8 (lane-switch orientation) and the SD card relumia/ folder
+# only. No eMMC, no PMIC charger register.
+echo 4 > /proc/sys/kernel/printk 2>/dev/null
+DIAG=/tmp/diag.txt
+say() { echo "$*" | tee -a $DIAG; }
+note() { echo "$*" >> $DIAG; }
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+G=/sys/kernel/config/usb_gadget/cityman
+DD=/sys/kernel/debug/usb/f9200000.usb
+QP=$(ls /sys/module/phy_qcom_qmp_usb_msm8994/parameters/armed 2>/dev/null)
+QR=$(ls /sys/bus/platform/devices/*.phy/qmp_regs 2>/dev/null | head -n1)
+UDC=""
+udc_find() { UDC=$(ls /sys/class/udc 2>/dev/null | head -n1); }
+udc_state() { [ -n "$UDC" ] && cat /sys/class/udc/$UDC/state 2>/dev/null; }
+st() { case "$(udc_state)" in "not attached") echo NA;; "") echo none;; *) udc_state;; esac; }
+attached() { case "$(udc_state)" in ""|"not attached") return 1;; esac; }
+link() { cat $DD/link_state 2>/dev/null | cut -c1-11; }
+spd() { cat /sys/class/udc/$UDC/current_speed 2>/dev/null | sed 's/-speed//;s/UNKNOWN/unk/'; }
+qmp() { cat "$QR" 2>/dev/null || echo "(no qmp_regs)"; }
+pcs() { qmp | sed -n 's/.*pcs=\([0-9a-f]*\).*/\1/p'; }
+dwc3_regs() { grep -E "^($1) =" $DD/regdump 2>/dev/null | sed -e 's/ = 0x/=/' -e 's/GUSB3PIPECTL(0)/U3PIPE/' -e 's/GDBGLTSSM/LTSSM/' | tr '\n' ' '; }
+ltssm() { dwc3_regs GDBGLTSSM | sed 's/LTSSM=//;s/ //g'; }
+irqs() { awk '/dwc3|pwr_event|hs_phy|qusb2|ss_phy/ { n=0; for (i=2; i<=NF && $i ~ /^[0-9]+$/; i++) n+=$i; printf "%s=%d ", $NF, n }' /proc/interrupts; }
+klog() { dmesg | grep -iE "$1" | tail -n "$2" | sed 's/^\[[ 0-9.]*\] //' | cut -c1-63; }
 
-# ============ USB-C BRING-UP DIAGNOSTICS (printed last so it stays on-screen) ============
-# Read-only probe of why the gadget never enumerates (udc stays 'not attached').
-UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
-echo "=== USB-C DIAG ==="
-echo "udc=$UDC state=$(cat /sys/class/udc/$UDC/state 2>/dev/null) spd=$(cat /sys/class/udc/$UDC/current_speed 2>/dev/null) soft=$( [ -e /sys/class/udc/$UDC/soft_connect ] && echo Y || echo N)"
-echo "extcon:[$(ls /sys/class/extcon 2>/dev/null | tr '\n' ' ')] role:[$(ls /sys/class/usb_role 2>/dev/null | tr '\n' ' ')] phy:[$(ls /sys/class/phy 2>/dev/null | tr '\n' ' ')]"
-for e in /sys/class/extcon/*; do [ -d "$e" ] && echo "  ext $(basename $e): $(cat $e/state 2>/dev/null | tr '\n' ' ')"; done
-echo "dwc3 bound:[$(ls /sys/bus/platform/drivers/dwc3/ 2>/dev/null | grep -iE 'usb|f920' | tr '\n' ' ')] mode:[$(cat /sys/bus/platform/drivers/dwc3/*/mode 2>/dev/null | tr '\n' ' ')]"
-echo "regs=$(ls /sys/class/regulator 2>/dev/null | wc -l) reg_fail=$(dmesg | grep -ciE 'regulator_register.*failed|rpm.*-517')"
-echo "-- dmesg phy/vbus/typec/role/extcon/charger: --"
-dmesg | grep -iE 'phy|vbus|typec|role-sw|extcon|dr_mode|otg|charger|smbchg|dwc3:' | grep -ivE 'susphy|enblslpm' | tail -n 6
-# Try to force the pullup: unbind+rebind the gadget, then soft_connect if present.
-echo "-- force pullup (rebind UDC) --"
-if [ -n "$UDC" ]; then
-    echo "" > /sys/kernel/config/usb_gadget/cityman/UDC 2>/dev/null; sleep 1
-    echo "$UDC" > /sys/kernel/config/usb_gadget/cityman/UDC 2>/dev/null; sleep 1
-    [ -e /sys/class/udc/$UDC/soft_connect ] && { echo disconnect > /sys/class/udc/$UDC/soft_connect 2>/dev/null; sleep 1; echo connect > /sys/class/udc/$UDC/soft_connect 2>/dev/null; sleep 1; }
-    echo "after: state=$(cat /sys/class/udc/$UDC/state 2>/dev/null) spd=$(cat /sys/class/udc/$UDC/current_speed 2>/dev/null)"
+# SD-card log (owner OK'd 15 Dec 2026: one relumia/ folder on the microSD).
+# Mounts partition 1 of the first removable mmc device (never the eMMC, known
+# by its boot0/rpmb siblings), writes diag + dmesg, syncs, unmounts.
+# sd_mount: 0 = /mnt/sd/relumia ready (unmount with sd_umount).
+sd_mount() {
+    for D in /sys/block/mmcblk[0-9]; do
+        N=$(basename "$D")
+        { [ -b "/dev/${N}boot0" ] || [ -b "/dev/${N}rpmb" ]; } && continue
+        P=/dev/${N}p1; [ -b "$P" ] || P=/dev/$N
+        mkdir -p /mnt/sd
+        if mount -t vfat -o rw,noatime "$P" /mnt/sd 2>/dev/null || mount -t exfat -o rw,noatime "$P" /mnt/sd 2>/dev/null; then
+            mkdir -p /mnt/sd/relumia && return 0
+            umount /mnt/sd
+        fi
+        SDERR="$P not mountable"; return 1
+    done
+    SDERR="no removable mmc [$(ls /sys/block | tr '\n' ' ')]"; return 1
+}
+sd_umount() { sync; umount /mnt/sd; }
+# The RTC is unset (every boot is 1970-01-01 00:00), so name logs by boot id.
+BOOTID=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)
+sdlog() {
+    dmesg > /tmp/dmesg.txt
+    sd_mount || { say "SD $1: $SDERR"; return; }
+    F=/mnt/sd/relumia/ss-$BOOTID-up$(cut -d. -f1 /proc/uptime)-$1.txt
+    cat $DIAG /tmp/dmesg.txt > "$F"
+    sd_umount && say "SD $1: ${F#/mnt/sd/relumia/}" || say "SD $1: write/unmount problem"
+}
+
+clear 2>/dev/null
+say "== USB SS DIAG v7b (QMP USB3 + HD3SS460) t=$(cut -d' ' -f1 /proc/uptime)"
+note "extcon:[$(ls /sys/class/extcon 2>/dev/null | tr '\n' ' ')] role:[$(ls /sys/class/usb_role 2>/dev/null | tr '\n' ' ')] phy:[$(ls /sys/class/phy 2>/dev/null | tr '\n' ' ')]"
+note "regs=$(ls /sys/class/regulator 2>/dev/null | wc -l) reg_fail=$(dmesg | grep -ciE 'regulator_register.*failed|rpm.*-517')"
+dmesg | grep -E 'hsphy[ :]' | sed 's/^.*hsphy[: ]*//' >> $DIAG
+
+# Power side, read-only (PMI8994 USID 2 regmap debugfs, 9 bytes per register
+# line). RT_STS 0x1310 b2 = USBIN_SRC_DET; IDEV_STS 0x1608 = APSD result.
+RM=$(ls -d /sys/kernel/debug/regmap/0-02 /sys/kernel/debug/regmap/*-02 2>/dev/null | head -n1)
+pmi() { dd if="$RM/registers" bs=9 skip=$((0x$1)) count=$2 2>/dev/null | cut -d' ' -f2 | tr '\n' ' '; }
+if [ -r "$RM/registers" ]; then
+    say "vbus: rt=$(pmi 1310 1)in=$(pmi 130d 1)icl2=$(pmi 1309 1)apsd=$(pmi 1608 1)"
+    for B in 1300 1310 1600 1610 1000 1010 1200 1210 1400 1410 1100 1110; do note "$B: $(pmi $B 16)"; done
+else
+    say "pmi8994 regmap not found"
 fi
-echo ">>> FLIP THE USB-C PLUG 180 now; watch the live line below <<<"
 
-# Keep PID 1 alive and periodically refresh USB state line (reacts to a plug flip)
+# HD3SS460 pins (pmi8994 gpio8 POL, gpio9 AMSEL, gpio10 EN) + UC120 (tlmm
+# gpio95 IRQ, pmi gpio4 reset), as the GPIO debugfs reports them.
+gpios() {
+    cat /sys/kernel/debug/gpio > /tmp/gpio.txt 2>/dev/null
+    awk '/^gpiochip/ { chip = ($0 ~ /pmic@2/) ? "pmi" : (($0 ~ /pinctrl|fd510000/) ? "soc" : "") ; next }
+         chip == "soc" && $1 ~ /^gpio95$/ { printf "soc %s\n", $0 }
+         chip == "pmi" && $1 ~ /^gpio(4|5|8|9|10):?$/ { printf "pmi %s\n", $0 }' /tmp/gpio.txt | sed 's/  */ /g' | cut -c1-63
+}
+gpios | tee -a $DIAG
+cat /tmp/gpio.txt >> $DIAG
+# Raw PMI8994 GPIO config (base 0xC000 + 0x100*(n-1); 0x40 MODE, 0x41 VIN,
+# 0x42 PULL, 0x45 OUT_CTL (b5:4 0=push-pull 1=open-drain), 0x46 EN).
+[ -r "$RM/registers" ] && for B in C340 C440 C740 C840 C940; do note "$B: $(pmi $B 16)"; done
+say "pre: qmp=$(qmp) $(ls /sys/class/udc 2>/dev/null | wc -l) udc"
+# Crash-loop breaker: the boot menu defaults to Linux, so a crash while arming
+# would loop (Live 15 Dec, v7: 39 s cycle). relumia/arm-pending is created
+# before arming and removed once arming returned; if a boot finds it, the
+# previous one died there, so this one skips arming and stays up.
+SAFE=0
+if sd_mount; then
+    if [ -f /mnt/sd/relumia/arm-pending ]; then
+        SAFE=1; mv /mnt/sd/relumia/arm-pending /mnt/sd/relumia/arm-crashed-up$(cut -d. -f1 /proc/uptime)
+    else
+        echo "arming at up $(cut -d' ' -f1 /proc/uptime)" > /mnt/sd/relumia/arm-pending
+    fi
+    sd_umount
+fi
+sdlog pre
+
+# --- 2. arm the QMP PHY and re-probe dwc3 (deferred until now)
+if [ "$SAFE" = 1 ]; then
+    say "!! SAFE MODE: last boot crashed arming the PHY; not armed"
+    udc_find
+elif [ -n "$QP" ]; then
+    # every PHY init step on screen: a crash photo shows the last one
+    echo 7 > /proc/sys/kernel/printk 2>/dev/null
+    echo 1 > "$QP"
+    echo f9200000.usb > /sys/bus/platform/drivers_probe 2>/dev/null
+    echo 4 > /proc/sys/kernel/printk 2>/dev/null
+    for i in 1 2 3 4 5 6 7 8 9 10; do udc_find; [ -n "$UDC" ] && break; sleep 1; done
+    sd_mount && { rm -f /mnt/sd/relumia/arm-pending; sd_umount; }
+else
+    say "!! no armed parameter (patch 0502 missing?)"
+    udc_find
+fi
+say "arm: udc=${UDC:-none} qmp: $(qmp | cut -c1-48)"
+klog 'qmp|f9b38000|dwc3|f9200000' 4 | tee -a $DIAG
+say "$(dwc3_regs 'GCTL|DSTS|GUSB3PIPECTL\(0\)|GDBGLTSSM')"
+note "dwc3 $(dwc3_regs 'GSNPSID|DCTL|GSTS|GUSB2PHYCFG\(0\)|GUCTL|GFLADJ|DEVTEN')"
+sdlog arm
+
+# --- 3. RNDIS gadget, then the orientation ladder
+setup_rndis >> $DIAG 2>&1 && say "rndis: bound to $UDC" || say "rndis: setup failed"
+net_up >> $DIAG 2>&1
+POLG=""
+for C in /sys/class/gpio/gpiochip*; do
+    case "$(cat $C/label 2>/dev/null)" in *pmic@2:gpio*) POLG=$(( $(cat $C/base) + 7 ));; esac
+done
+[ -n "$POLG" ] && { [ -d /sys/class/gpio/gpio$POLG ] || echo $POLG > /sys/class/gpio/export; }
+POL=low
+setpol() { POL=$1; [ -n "$POLG" ] && echo $1 > /sys/class/gpio/gpio$POLG/direction 2>/dev/null; }
+rebind() { echo "" > $G/UDC 2>/dev/null; sleep 1; echo "$UDC" > $G/UDC 2>/dev/null; }
+step() {
+    setpol $1; rebind
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 1
+        note "  pol=$1 t=$i $(st) $(link) lt=$(ltssm) pcs=$(pcs)"
+        attached && break
+    done
+    say "P$(echo $1 | cut -c1) $(st) $(link) $(spd) lt=$(ltssm) pcs=$(pcs)"
+}
+if [ -n "$UDC" ]; then
+    say "-- POL ladder (gpio$POLG): state link speed ltssm pcs"
+    for P in low high low high; do step $P; attached && break; done
+    attached && say "*** ATTACHED $(udc_state) $(spd) pol=$POL ***" || say "ladder: not attached"
+fi
+say "$(irqs)"
+sdlog post
+say "(detail: /tmp/diag.txt + dmesg, telnet 172.16.43.1)"
+
+# Keep PID 1 alive. One line refreshed in place, a new one when the state
+# changes. While not attached, alternate POL + re-bind every 30 s.
+LAST=""; N=0; T=0
 while true; do
-    STATE=$(cat /sys/class/udc/*/state 2>/dev/null | head -n1)
-    SPEED=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -n1)
-    CARRIER=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo "?")
-    EXT=$(cat /sys/class/extcon/*/state 2>/dev/null | head -n1)
-    UP=$(cut -d' ' -f1 /proc/uptime)
-    printf "\r[up=%ss] udc=%s speed=%s carrier=%s ext=%s   " "$UP" "${STATE:-none}" "${SPEED:-none}" "$CARRIER" "${EXT:-none}"
+    if [ -n "$UDC" ] && ! attached && [ $T -ge 10 ]; then
+        T=0; N=$((N + 1))
+        [ "$POL" = low ] && setpol high || setpol low
+        rebind
+    fi
+    T=$((T + 1))
+    S="$(st) $(link) p=$(echo $POL | cut -c1)$N c=$(cat /sys/class/net/usb0/carrier 2>/dev/null || echo '?')"
+    if [ "$S" != "$LAST" ] && attached; then echo; note "$(cut -d. -f1 /proc/uptime)s $S"; fi
+    LAST="$S"
+    printf "\r[%5ss] %s" "$(cut -d. -f1 /proc/uptime)" "$(echo "$S" | cut -c1-54)"
     sleep 3
 done

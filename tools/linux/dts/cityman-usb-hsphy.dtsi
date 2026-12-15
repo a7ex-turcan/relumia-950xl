@@ -1,58 +1,93 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * cityman (Microsoft Lumia 950 XL, Qualcomm MSM8994) — USB 2.0 high-speed
- * PHY (QUSB2) bring-up overlay.   [kernel-patch area 0500+ : modem/USB-C]
+ * cityman (Microsoft Lumia 950 XL, Qualcomm MSM8994): power and bring up the
+ * dwc3's USB 2.0 high-speed PHY.   [kernel-patch area 0500+ : modem/USB-C]
  *
- * Problem (Live, 11 Dec 2026): mainline 6.12 has NO USB PHY for MSM8994, so
- * the dwc3 core binds and the RNDIS gadget is created, but the controller
- * never drives the D+ pull-up and the host never enumerates it
- * (udc: state=not attached, speed=UNKNOWN, phy=[] empty).
+ * Problem (Live, 11 Dec 2026): the dwc3 core binds and the RNDIS gadget is
+ * created, but the host never sees the phone (udc: state=not attached,
+ * speed=UNKNOWN). Mainline has no driver for this PHY, so nothing powers it.
  *
- * Fix: add the MSM8994 high-speed QUSB2 PHY and attach it to the dwc3 core.
- *   - PHY register base 0xf9b39000 (len 0x180) — cross-confirmed against the
- *     Lumia downstream Mainline4Lumia/msm-3.10 msm8994.dtsi (qusb_phy_base)
- *     and this unit's own ACPI DSDT (dwc3 @ 0xF9200000, AHB2PHY cfg clock).
- *   - compatible "qcom,msm8996-qusb2-phy": the mainline qusb2 driver has no
- *     msm8994 entry, and Qualcomm/maintainer review (K. Kozlowski, 2026)
- *     confirms MSM8994's QUSB2 shares the MSM8996 constraint set.
- *   - clocks: cfg_ahb = GCC_USB_PHY_CFG_AHB2PHY_CLK, ref = xo_board (19.2 MHz;
- *     MSM8994 GCC has no USB2 clkref branch, so the fixed XO feeds ref).
- *   - reset: QUSB2_PHY_RESET (gcc-msm8994 offset 0x04b8, driver index 0).
- *   - supplies mapped to this board's pm8994 rails (octagon regulators-0):
- *       vdd            = vreg_l28a_1p0   (core; same LDO slot msm8996 uses)
- *       vdda-pll       = vreg_l6a_1p8    (1.8 V)
- *       vdda-phy-dpdm  = vreg_l24a_3p075 (3.075 V)
+ * Which PHY: the dwc3 @ 0xf9200000 uses the Synopsys 28nm "femto" HS PHY that
+ * sits behind its QSCRATCH block (0xf92f8800). It does NOT use the QUSB2 PHY
+ * @ 0xf9b39000, which belongs to the second (ChipIdea/EHCI) controller
+ * @ 0xf9a55000. Evidence:
+ *   - This unit's ACPI (DSDT \_SB.URS0.UFN0.PHYC): the only PHY write is
+ *     0x00D191A7 -> 0xF92F8814 (QSCRATCH PARAMETER_OVERRIDE_X). DSDT and SSDT
+ *     never reference 0xF9B39xxx.
+ *   - Qualcomm downstream msm8994.dtsi: dwc3@f9200000 usb-phy = <&hsphy0>
+ *     ("qcom,usb-hsphy" @ f92f8800); qusb_phy is used by ehci@f9a55000.
+ *   - Live 11 Dec: an earlier version of this file added a QUSB2 node. It bound,
+ *     its PLL never locked (status 0), and dwc3 lost its UDC. Wrong PHY.
  *
- * DT-only change: CONFIG_PHY_QCOM_QUSB2 is already built in cityman_day1.config.
- * dr_mode stays "peripheral" (gadget-only); VBUS/extcon/role-switch is a
- * separate step if the pull-up still does not assert with the PHY powered.
+ * What Windows powers for the device-mode controller (PEP \_SB.URS0.UFN0, D0):
+ *   LDO24 3.075 V (5.8 mA), LDO6 1.8 V (41.1 mA), LDO28 1.0 V (26 mA),
+ *   footswitch VDD_USB_30, gcc_usb30_{master,sleep,mock_utmi}_clk,
+ *   gcc_sys_noc_usb3_axi_clk and gcc_usb2_hs_phy_sleep_clk.
+ * Mainline already covers the GDSC and the controller clocks, and L28 is
+ * always-on in octagon.dtsi. Missing: L6 and L24 (no consumer anywhere in
+ * mainline) and the PHY sleep clock. With no PHY driver to own them, keep the
+ * two rails on and let dwc3-qcom (which enables every clock in its node, by
+ * index) take the sleep clock.
+ *
+ * Live 11 Dec 17:08: power alone is not enough (UDC back, still "not
+ * attached"). The PHY gates its D+ pull-up on VBUS valid, and on this board
+ * VBUS is sensed by the PMIC, not the PHY. Downstream msm8994 sets
+ * qcom,vbus-valid-override, which makes the PHY driver set VBUSVLDEXTSEL0 +
+ * VBUSVLDEXT0 ("Enable D+ pull-up resistor"); mainline never does. Kernel patch
+ * tools/linux/patches/0500-usb-dwc3-qcom-msm8994-femto-hsphy.patch implements
+ * the downstream init + that override; the qcom,hsphy-* properties below opt in.
+ *   - hsphy-init: this unit's Windows value (ACPI UFN0.PHYC). Downstream's
+ *     generic msm8994 value is 0x00D191A4.
+ *   - hsphy-set-pllbtune: downstream SoC dtsi (qcom,set-pllbtune).
+ *   - second reg: femto PHY CSR window (downstream "phy_csr"), used for the
+ *     downstream exit-from-retention steps and the register dumps; its bus
+ *     clock (AHB2PHY) is added so the accesses can't stall.
+ *
+ * Live 15 Dec (femto image, owner photo): every PHY and controller write lands
+ * (VBUSVLDEXT0, UTMI_OTG_VBUS_VALID, RUN_STOP=1) yet the link only drifts to
+ * L2 suspend and the host never resets it. One step Windows and downstream
+ * both do and we did not: reset the PHY with its sleep clock running. Windows'
+ * UFN0 D0 resets gcc_usb30_sleep_clk and gcc_usb2_hs_phy_sleep_clk (PEP CLOCK
+ * action 9) and runs "HSUSBResetSequence"; downstream msm_hsphy_reset() pulses
+ * the sleep clock's BCR (qcom,sleep-clk-reset). Kernel patch 0501 exposes the
+ * BCRs (USB_30_BCR 0x3c0, USB2_HS_PHY_ONLY_BCR 0x4b0) and qcom,hsphy-reset
+ * makes patch 0500 pulse them for 1 ms with the clocks on, before any PHY
+ * programming.
  */
 
 #include <dt-bindings/clock/qcom,gcc-msm8994.h>
 
-&soc {
-	hsusb_phy: phy@f9b39000 {
-		compatible = "qcom,msm8996-qusb2-phy";
-		reg = <0xf9b39000 0x180>;
-		#phy-cells = <0>;
+&vreg_l6a_1p8 {
+	regulator-always-on;
+	regulator-system-load = <41100>;	/* Windows PEP vote for USB */
+};
 
-		clocks = <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>,
-			 <&xo_board>;
-		clock-names = "cfg_ahb", "ref";
-
-		resets = <&gcc QUSB2_PHY_RESET>;
-
-		vdd-supply = <&vreg_l28a_1p0>;
-		vdda-pll-supply = <&vreg_l6a_1p8>;
-		vdda-phy-dpdm-supply = <&vreg_l24a_3p075>;
-
-		status = "okay";
-	};
+&vreg_l24a_3p075 {
+	regulator-always-on;			/* load 5800 already matches Windows */
 };
 
 &usb3 {
-	usb@f9200000 {
-		phys = <&hsusb_phy>;
-		phy-names = "usb2-phy";
-	};
+	reg = <0xf92f8800 0x400>,	/* QSCRATCH (as msm8994.dtsi) */
+	      <0xf9b3a000 0x110>;	/* femto PHY CSR (downstream phy_csr) */
+
+	/* msm8994.dtsi clocks + PHY sleep and PHY bus clocks, appended so indices stay */
+	clocks = <&gcc GCC_USB30_MASTER_CLK>,
+		 <&gcc GCC_SYS_NOC_USB3_AXI_CLK>,
+		 <&gcc GCC_USB30_SLEEP_CLK>,
+		 <&gcc GCC_USB30_MOCK_UTMI_CLK>,
+		 <&gcc GCC_USB2_HS_PHY_SLEEP_CLK>,
+		 <&gcc GCC_USB_PHY_CFG_AHB2PHY_CLK>;
+	clock-names = "core",
+		      "iface",
+		      "sleep",
+		      "mock_utmi",
+		      "phy_sleep",
+		      "phy_cfg_ahb";
+
+	resets = <&gcc USB30_RESET>, <&gcc USB2_HS_PHY_RESET>;
+	qcom,hsphy-reset;
+
+	qcom,hsphy-init = <0x00d191a7>;
+	qcom,hsphy-set-pllbtune;
+	qcom,hsphy-vbus-valid-override;
 };

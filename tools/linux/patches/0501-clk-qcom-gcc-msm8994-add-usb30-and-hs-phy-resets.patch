@@ -1,0 +1,34 @@
+From: relumia-950xl
+Subject: [PATCH 0501] clk: qcom: gcc-msm8994: add the USB30 and HS PHY block resets
+
+Expose two block control registers that mainline gcc-msm8994 lacks:
+  USB30_RESET        USB_30_BCR            0x03c0 (downstream: the
+                     gcc_usb30_master_clk branch reset)
+  USB2_HS_PHY_RESET  USB2_HS_PHY_ONLY_BCR  0x04b0 (downstream: the
+                     gcc_usb2_hs_phy_sleep_clk branch reset that
+                     msm_hsphy_reset() pulses for qcom,sleep-clk-reset)
+Offsets from downstream drivers/clk/qcom/clock-gcc-8994.c. Windows resets
+both in the D0 entry of its USB function device (DSDT PEP, \_SB.URS0.UFN0).
+Used by patch 0500 (qcom,hsphy-reset) on cityman.
+---
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -2630,6 +2630,8 @@
+ 	[PCIE_PHY_0_RESET] = { 0x1b18 },
+ 	[PCIE_PHY_1_RESET] = { 0x1b98 },
+ 	[QUSB2_PHY_RESET] = { 0x04b8 },
++	[USB30_RESET] = { 0x03c0 },
++	[USB2_HS_PHY_RESET] = { 0x04b0 },
+ };
+ 
+ static const struct regmap_config gcc_msm8994_regmap_config = {
+--- a/include/dt-bindings/clock/qcom,gcc-msm8994.h
++++ b/include/dt-bindings/clock/qcom,gcc-msm8994.h
+@@ -175,5 +175,7 @@
+ #define PCIE_PHY_1_RESET		3
+ #define QUSB2_PHY_RESET			4
+ #define MSS_RESET				5
++#define USB30_RESET			6
++#define USB2_HS_PHY_RESET		7
+ 
+ #endif

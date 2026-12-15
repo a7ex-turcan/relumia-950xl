@@ -6,6 +6,7 @@ Usage:
     .venv/Scripts/python tools/shell.py "uname -a"        # run one command and print stdout
     .venv/Scripts/python tools/shell.py -t 120 "cmd"      # same, waiting up to 120 s for it to end
 """
+import re
 import socket
 import sys
 import threading
@@ -57,6 +58,9 @@ def run_command(cmd: str, host: str = HOST, port: int = PORT, timeout: float = 1
 
     payload = f"echo {marker_start}; ({cmd}) 2>&1; echo {marker_end}; exit\n".encode("utf-8")
     s.sendall(payload)
+    # The shell echoes the command line, which contains the end marker too: only
+    # the marker alone on its own line means the command has finished.
+    end_line = re.compile(rb"(?:^|\n)" + marker_end.encode() + rb"\r?(?:\n|$)")
 
     out = bytearray()
     t1 = time.time()
@@ -66,10 +70,10 @@ def run_command(cmd: str, host: str = HOST, port: int = PORT, timeout: float = 1
             if not chunk:
                 break
             out.extend(strip_telnet(chunk, s))
-            if marker_end.encode() in out:
+            if end_line.search(out):
                 break
         except socket.timeout:
-            if marker_end.encode() in out:
+            if end_line.search(out):
                 break
     s.close()
 

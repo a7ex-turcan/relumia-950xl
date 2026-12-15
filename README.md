@@ -23,7 +23,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | Bootloader unlock (Spec-B) | **done** | Verified live 10 Dec 2026 (`UEFI Secure Boot: Disabled`, 41-partition GPT, `VID_045E`-pinned WPinternals 3.0) |
 | Full eMMC backup (32 GB) | next | Step 4 — mandatory before any write to `MainOS`/`Data` |
 | Second-stage bootloader / fastboot | in progress | Dual-boot `EFIESP` flashed (default W10M verified live; Vol Up BootShim/`lk2nd`, Vol Down Developer Menu) |
-| Mainline Linux (`arm64`) + USB RNDIS shell | not started | Step 6 — `qcom/msm8994-msft-lumia-octagon-cityman` (`172.16.43.1/24`) |
+| Mainline Linux (`arm64`) + USB RNDIS shell | **done** | Step 6, verified live 15 Dec 2026: 6.12 RAM-only boot from `EFIESP` (BootShim), efifb console, 8 CPUs; RNDIS at **SuperSpeed** (USB 2.0 D+/D- path dead on this unit) via MSM8994 QMP USB3 PHY + HD3SS460 lane switch (`172.16.43.1/24`, 56 MB/s) |
 | Display (1440×2560 AMOLED, MDP5/DSI) | not started | `simpledrm` first, real DSI/AMOLED later |
 | Touch | not started | Verify IC & startup delay from ACPI/W10M |
 | Keys & vibration | not started | Power, Vol Up/Down, two-stage camera key, haptics |

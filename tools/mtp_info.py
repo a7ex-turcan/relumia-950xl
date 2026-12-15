@@ -8,6 +8,9 @@ No driver, no administrator prompt.
 
 The serial number is one of the properties. It is never read here, and the device's instance ID (which
 holds it) is used to open the device and never printed.
+
+Only Microsoft-VID (`VID_045E`) devices are opened: the co-attached Nokia Lumia 830 (`VID_0421`), which
+another project's agents use, can also show up as a portable device and must never be touched.
 """
 import subprocess
 import sys
@@ -33,10 +36,10 @@ def key(pid: int):
 
 
 def device_paths() -> list[str]:
-    """The interface path of each portable device that is present. Built from the instance ID."""
+    """The interface path of each present 950 XL portable device (VID_045E only). Built from the instance ID."""
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
-         "(Get-PnpDevice -Class WPD -PresentOnly | Where-Object InstanceId -like 'USB\\*').InstanceId"],
+         "(Get-PnpDevice -Class WPD -PresentOnly | Where-Object InstanceId -like 'USB\\VID_045E&*').InstanceId"],
         capture_output=True, text=True).stdout
     return ["\\\\?\\" + line.strip().replace("\\", "#") + "#" + WPD_INTERFACE
             for line in out.splitlines() if line.strip()]
@@ -45,7 +48,7 @@ def device_paths() -> list[str]:
 def main() -> int:
     paths = device_paths()
     if not paths:
-        print("no portable device on USB: is the phone connected, and its Windows running?")
+        print("no 950 XL portable device on USB: is the phone connected, and its Windows running?")
         return 1
     for path in paths:
         client = cc.CreateObject(types.PortableDeviceValues, interface=api.IPortableDeviceValues)

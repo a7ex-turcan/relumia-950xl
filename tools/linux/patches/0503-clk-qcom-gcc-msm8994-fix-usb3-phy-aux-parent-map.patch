@@ -1,0 +1,23 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0503] clk: qcom: gcc-msm8994: add the missing usb3_phy_aux_clk_src parent map
+
+usb3_phy_aux_clk_src has a frequency table (1.2 MHz from XO) but no
+parent_map, so any rate request on it (clk_round_rate()/clk_set_rate(), e.g.
+from the USB3 QMP PHY driver) ends in qcom_find_src_index() dereferencing a
+NULL map. Live 15 Dec 2026 on cityman: Oops in qcom_find_src_index+0x38 via
+clk_rcg2_determine_rate <- clk_round_rate <- qmp_msm8994_init.
+
+Its only parent is XO, which is source 0 of the GCC RCG muxes, the first
+entry of gcc_xo_gpll0_map.
+
+diff -ur a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -1081,6 +1081,7 @@
+ static struct clk_rcg2 usb3_phy_aux_clk_src = {
+ 	.cmd_rcgr = 0x1414,
+ 	.hid_width = 5,
++	.parent_map = gcc_xo_gpll0_map,
+ 	.freq_tbl = ftbl_usb3_phy_aux_clk_src,
+ 	.clkr.hw.init = &(struct clk_init_data){
+ 		.name = "usb3_phy_aux_clk_src",
