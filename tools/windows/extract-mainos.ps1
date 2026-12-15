@@ -6,7 +6,9 @@
 #       -Out dumps\w10m\files `
 #       Windows\System32\config\SYSTEM Windows\System32\config\SOFTWARE
 #
-# Uses the DiscUtils assemblies shipped with WPinternals (default: vendor\wpinternals).
+# -ListTo <file.txt> also writes every file in the volume as "<size><TAB><path>" (sorted by path).
+#
+# Uses the DiscUtils assemblies shipped with WPinternals (default: vendor\wpinternals-3.0-build).
 # Extracted files are Microsoft/Qualcomm/OEM binaries and registry hives: they stay in dumps\ (gitignored),
 # never committed to the repository.
 [CmdletBinding(PositionalBinding = $false)]
@@ -15,7 +17,8 @@ param(
     [Parameter(Mandatory = $true)][long]$MainOsLba,
     [Parameter(Mandatory = $true)][long]$MainOsSectors,
     [string]$Out = "$PSScriptRoot\..\..\dumps\w10m\files",
-    [string]$DiscUtilsDir = "$PSScriptRoot\..\..\vendor\wpinternals",
+    [string]$DiscUtilsDir = "$PSScriptRoot\..\..\vendor\wpinternals-3.0-build",
+    [string]$ListTo,
     [Parameter(ValueFromRemainingArguments = $true)][string[]]$Paths
 )
 $ErrorActionPreference = "Stop"
@@ -28,6 +31,12 @@ $fs = [IO.File]::Open((Resolve-Path $Image), [IO.FileMode]::Open, [IO.FileAccess
 try {
     $part = New-Object DiscUtils.Streams.SubStream($fs, ($MainOsLba * 512), ($MainOsSectors * 512))
     $ntfs = New-Object DiscUtils.Ntfs.NtfsFileSystem($part)
+    if ($ListTo) {
+        $files = $ntfs.GetFiles("", "*.*", [IO.SearchOption]::AllDirectories) | Sort-Object
+        $lines = foreach ($f in $files) { "{0}`t{1}" -f $ntfs.GetFileLength($f), $f }
+        [IO.File]::WriteAllLines($ListTo, [string[]]$lines)
+        Write-Host "listed $($files.Count) files -> $ListTo"
+    }
     foreach ($p in $Paths) {
         if (-not $ntfs.FileExists($p)) { Write-Host "missing: $p"; continue }
         $dst = Join-Path $Out ([IO.Path]::GetFileName($p))
