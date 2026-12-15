@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lumia 950 XL (cityman): safety nets for unattended bring-up.
+ *
+ * PMIC watchdog. The APSS watchdog (qcom_wdt, f9017000) does not reset this phone (Live,
+ * 15 Dec): with its feeder killed, the counter ran past BITE_TIME and nothing happened. It also
+ * counts at about 5.5 k ticks/s instead of 32 768/s, apparently pausing while the CPUs are power
+ * collapsed. The PM8994 PON block has its own watchdog, on the PMIC's clock, whose S2 action
+ * is a PMIC hard reset (the same reset as holding Volume Down + Power). Mainline drives it
+ * with pm8916_wdt. Firmware leaves it disabled (S2_CTL2 = 0) with S2_CTL = shutdown. The
+ * driver sets hard reset at probe. No interrupt: the bark (pretimeout) is not used.
+ *
+ * No ramoops: RAM does not survive this phone's resets (PS_HOLD is set to hard reset, PON 0x85a
+ * = 0x07), tried with 2 MiB at 0x50000000 on 15 Dec. Logs that must outlive a reset go to SD.
+ */
+
+&pm8994_pon {
+	pm8994_wdt: watchdog {
+		compatible = "qcom,pm8916-wdt";
+		timeout-sec = <60>;
+	};
+};

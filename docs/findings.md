@@ -58,5 +58,11 @@ Everything below is **pre-arrival reading** gathered on 10 Dec 2026 before the p
 2. **USB ports matter during WPinternals unlock/flashing.** Rear motherboard USB 2.0 ports are significantly more reliable than front-panel or picky USB 3.0 ports for Lumia FlashMode / Emergency Download handoffs.
 3. **Never touch charger registers without explicit owner approval.** Bring up read-only fuel-gauge telemetry first, verify every register by hand, and use stock Windows 10 Mobile to charge safely until native charging is proven and approved.
 4. **Watchdog + `panic=5 oops=panic` + `EFIESP` BCD backup.** Before running unattended or rapid kernel loops, verify that a kernel panic actually resets back into your fastboot/bootloader menu, and always keep a verified copy of the stock Windows 10 Mobile `BCD` so you can switch back to W10M cleanly.
+   - **On the 950 XL (Live, 15 Dec 2026):**
+     - The APSS watchdog (`qcom_wdt`, `f9017000`) **never resets the phone**. Its counter runs past BITE_TIME with no reset, and it counts at about 5.5 k ticks/s instead of 32 768/s, apparently pausing while the CPUs are power collapsed.
+     - The **PM8994 PON watchdog** (`pm8916_wdt`, node in `cityman-safety.dtsi`) **does reset it**: a PMIC hard reset when the timeout runs out, POFF reason `PMIC_WD`.
+     - A kernel panic reboots via PS_HOLD in about 60 s.
+     - PS_HOLD is configured as a hard reset, and **RAM does not survive any of these resets**, so pstore/ramoops cannot carry a log across them. Use the SD card instead.
+     - A userspace feeder keeps the PMIC watchdog quiet even when the kernel is stuck in `reboot` or driver shutdown, so a fallback must kill the feeder before trying to reboot.
 5. **Minimal AIDL HALs over `mainline-common` stubs.** Clean, focused vendor AIDL HALs (`vibrator`, `lights`, `sensors`, `health`, `power`, interim torch `camera`) compile quickly offline with `clang++` against AOSP/LineageOS AIDL headers and avoid broken generic stubs.
 6. **Memory-cap heavy builds.** Always cap Docker kernel builds (`--cpus=2 --memory=2g`) and run LineageOS builds inside a memory-limited cgroup/WSL distro so builds never starve the host PC.

@@ -655,3 +655,38 @@ All register access is `devmem` from the Linux shell; register maps from the dow
   - At boot USB, touch, the cluster clocks and schedutil all come up as before, with no lockup or stall messages.
   - In the first ~30 s each CPU spent 19–25 s in power collapse. CPU0, which takes most interrupts, had 75 of 353 power-collapse entries refused (fall-throughs).
   - **18:22:37 `burst.sh 60 15000` again: 36,793 idle entries, 7,795 hashes, 0 bad**, peak 67 °C, battery register `0xc4`.
+
+### 15 Dec — Suspend to idle (s2idle) and the watchdog that never bites (#19)
+- **s2idle kernel:** config `SUSPEND`, `PM_DEBUG`, `PM_ADVANCED_DEBUG`, `RTC_DRV_PM8XXX` (alarm only, `RTC_SYSTOHC` off). `/sys/power/mem_sleep` offers only `[s2idle]`: the hypervisor's PSCI has no SYSTEM_SUSPEND. vmlinuz `7c4a4f06…`, dtb `c6a28783…` (unchanged). `efiesp-cityman-s2idle.bin` `ec514f42bd415d06c9f2074de5c933a08e8d4d85ac9f6bc8566d5ddca9ed4aa7`, written from Linux 18:38:14 and verified, up 18:39:09.
+- **`/sys/power/pm_test` levels** (`tools/phone/suspend-test.sh <level>`, run detached; the kernel waits 5 s at the test point, then resumes):
+
+  | Time | Level | Result |
+  |---|---|---|
+  | 18:39:25 | `freezer` | rc 0, USB stays configured |
+  | 18:39:56 | `devices` (normal suspend/resume callbacks) | rc 0, USB configured again 1 s after resume. One warning: `dwc3-qcom f92f8800.usb: port-1 HS-PHY not in L2`, then `gcc_usb30_master_clk status stuck at 'on'` (`clk_branch_toggle` from `dwc3_qcom_suspend`). USB came back anyway. |
+  | 18:40:23 | `platform` (adds the late and noirq phases) | **Hung.** No ping, the RNDIS adapter gone from the PC, and the script's 60 s USB check never ran, so the kernel stopped inside late/noirq suspend or resume. The desk camera was busy (another program), so no screen photo. |
+
+- ~19:42 the owner force-reset the phone (Volume Down + Power). It booted Linux by default and was up with uptime 1 min at 19:43:47.
+- **19:47:17 APSS watchdog test** (Live): `kill -9` the BusyBox feeder, so there is no magic close (`watchdog0: watchdog did not stop!` at 323 s uptime).
+  - The bark (`watchdog0: pretimeout event`, the `wdt_bark` IRQ's first count) came at 485.5 s, **162 s** after the last pet instead of 29 s.
+  - **There was no bite reset.** At 532 s the counter (`f901700c`) read `0x13B470`, past BITE_TIME `0xEFF88`, and the phone kept answering ping for 170 s after the kill.
+  - At idle the counter runs at about 5.0–5.6 k ticks/s, not the 32 768/s the driver assumes. It apparently pauses while CPUs are power collapsed.
+  - **So the APSS watchdog (`qcom_wdt`) protects nothing on this phone.** `qcom_wdt` also stops it in its *late* suspend callback. The feeder was restarted at 19:51.
+- 19:53 reading PM8994 registers through `/sys/kernel/debug/regmap/0-00/registers`: a `head -c 40` from register `0x0000` followed by per-register `dd` reads, and the phone reset by itself. It was up again at 19:54:13. Afterwards PON_REASON1 = `0x21` (hard reset) and POFF_REASON1 = `0x02` (PS_HOLD), i.e. a kernel panic → `panic=5` → PSCI reset, so **the panic-reboot path works**. Single-register `dd` reads in PON work fine; don't read this regmap from register 0.
+- **PM8994 PON, read only:**
+  - PMIC watchdog `0x854`–`0x857` = `14 05 04 00`: S1 20 s, S2 5 s, S2 action *shutdown*, disabled.
+  - PS_HOLD reset `0x85a`/`0x85b` = `07 80`: hard reset, enabled.
+- **Safety-net kernel:**
+  - `pm8916_wdt` as a module, DT node `pm8994_pon/watchdog` (`cityman-safety.dtsi`, no IRQ, 60 s). Patch 0013 adds `keep_in_suspend=1`: pet on suspend and resume instead of stop/start.
+  - Buddy hard-lockup detector. Panic on soft and hard lockups by default.
+  - pstore/ramoops (2 MiB at `0x50000000`, ECC 16), to test whether RAM survives this phone's resets. `EFI_VARS_PSTORE` is explicitly off: never write panic logs into UEFI variables.
+  - vmlinuz `b6304c08…`, dtb `3fe9aa9a…`, `pm8916_wdt.ko` `0baf04a8…`. `efiesp-cityman-safety.bin` `826ae298a938cc5a6ffce5f01cba0c44daf0d4ccd9175ad6ec5a50344dd2347f`.
+- **Safety-net kernel live:** written from Linux 20:00:05 and verified, up 20:01:04. ramoops registered at `0x50000000`.
+- **20:01:13 deliberate panic** (`echo c > /proc/sysrq-trigger`). It rebooted by itself and was up at 20:02:12, with POFF reason PS_HOLD again. **`/sys/fs/pstore` stayed empty**, and ramoops found no previous buffer: RAM does not survive this phone's (hard) resets, so pstore gives no log across a reset here.
+- **20:03:20 PMIC watchdog test** (Live): `insmod pm8916_wdt.ko` gives `/dev/watchdog1`. Probe set S2 to hard reset (`0x856` = `07`). Then `watchdog -T 30 -t 5 /dev/watchdog1` (`0x854` = `1e`, `0x857` = `80`), then `kill -9` of that feeder. **The phone reset 29 s later** and was up again 52 s after that. POFF_REASON1 = `0x04` (**PMIC_WD**). This is the first live-verified watchdog reset on this phone.
+- 20:06 `suspend-test.sh` now refuses `platform`/`s2idle` unless the PMIC watchdog is armed with `keep_in_suspend=1`. Every run sets `pm_async` 0, `pm_print_times` 1, `console_suspend` N and `panic_on_rcu_stall` 1. Armed with `insmod pm8916_wdt.ko keep_in_suspend=1` and `watchdog -T 60 -t 5 /dev/watchdog1`.
+  - 20:06:01 `devices`: rc 0, 342 callbacks in sequence, USB back after 1 s. The `gcc_usb30_master_clk` warning came again.
+  - **20:06:28 `platform`: hung again.** The phone dropped off at +1 s, and **it had not come back after 200 s**: no RNDIS adapter and no phone USB device on the PC. With a 60 s PMIC watchdog it should have been back by about +115 s. The camera was busy. I asked the owner to report the screen and force-reset.
+  - ~20:12 the owner's photo of the screen: the boot console of the 20:04 boot (initramfs USB diagnostics), its status line frozen at `[ 101s] configured U0`. That is uptime ≈ 101 s, during the `devices` run. **No reset had happened.** A PMIC hard reset power-cycles the panel and UEFI redraws it. The screen showed the normal VT1, which the kernel restores only after resume and thaw have finished (`pm_restore_console`); during suspend it shows its suspend console. PC side: no USB arrival from the 950 after the 20:06:28 removal (Kernel-PnP events), RNDIS adapters phantom.
+  - **Reading:** the `platform` suspend and resume most likely completed, but USB never came back. After 60 s the script's fallback `reboot -f` runs every driver's `.shutdown` first and probably got stuck in the wedged USB controller's. Meanwhile the still-running userspace feeder kept petting the PMIC watchdog. The same likely happened at 18:40. Prime suspect: genpd powers the `usb30` GDSC off in the noirq phase, which only the `platform` level reaches, and nothing on resume redoes the PHY bring-up the init does at boot (polarity ladder, rebind).
+  - `suspend-test.sh` fallback changed: kill the PMIC feeder first (a hard reset within 60 s whatever happens), save its log and dmesg to the SD card (`relumia/susp-*.txt`), then sysrq-b (no driver shutdown). It now logs to `/tmp/susp-<level>.log` itself, and runs at console loglevel 7.
