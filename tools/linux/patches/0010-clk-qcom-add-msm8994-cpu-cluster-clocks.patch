@@ -1,0 +1,296 @@
+diff -Naur a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
+--- a/drivers/clk/qcom/Kconfig	2026-12-15 15:26:35.649639481 +0000
++++ b/drivers/clk/qcom/Kconfig	2026-12-15 15:26:35.669564035 +0000
+@@ -98,6 +98,15 @@
+ 	  Say Y if you want to support CPU frequency scaling on devices
+ 	  such as msm8916.
+ 
++config QCOM_CLK_CPU_8994
++	tristate "MSM8994 CPU cluster clocks"
++	depends on ARM64 || COMPILE_TEST
++	help
++	  Clocks for the two MSM8994 CPU clusters (Cortex-A53 and Cortex-A57),
++	  for use with cpufreq-dt. This version switches only the cluster muxes
++	  and the PLL post-divider: each cluster offers its boot PLL rate and
++	  half and a quarter of it. Say M for bring-up testing.
++
+ config QCOM_CLK_APCC_MSM8996
+ 	tristate "MSM8996 CPU Clock Controller"
+ 	select QCOM_KRYO_L2_ACCESSORS
+diff -Naur a/drivers/clk/qcom/Makefile b/drivers/clk/qcom/Makefile
+--- a/drivers/clk/qcom/Makefile	2026-12-15 15:26:35.649639481 +0000
++++ b/drivers/clk/qcom/Makefile	2026-12-15 15:26:35.669564035 +0000
+@@ -62,6 +62,7 @@
+ obj-$(CONFIG_QCOM_A53PLL) += a53-pll.o
+ obj-$(CONFIG_QCOM_A7PLL) += a7-pll.o
+ obj-$(CONFIG_QCOM_CLK_APCS_MSM8916) += apcs-msm8916.o
++obj-$(CONFIG_QCOM_CLK_CPU_8994) += clk-cpu-8994.o
+ obj-$(CONFIG_QCOM_CLK_APCC_MSM8996) += apcs-msm8996.o clk-cpu-8996.o clk-cbf-8996.o
+ obj-$(CONFIG_QCOM_CLK_APCS_SDX55) += apcs-sdx55.o
+ obj-$(CONFIG_QCOM_CLK_RPM) += clk-rpm.o
+diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
+--- a/drivers/clk/qcom/clk-cpu-8994.c	1970-01-01 00:00:00.000000000 +0000
++++ b/drivers/clk/qcom/clk-cpu-8994.c	2026-12-15 15:26:35.679526313 +0000
+@@ -0,0 +1,262 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MSM8994 CPU cluster clocks: cluster 0 (Cortex-A53, CPU0-3) and cluster 1 (Cortex-A57, CPU4-7).
++ *
++ * Each cluster has its own PLL0. The cluster clock comes either straight from PLL0 through the
++ * HF mux, or from the PLL0 post-divider (/2, /4) through the LF mux and the HF mux. The muxes
++ * live in the cluster's L2 clock controller. Register layout from the downstream
++ * clock-cpu-8994.c (8994 v2 clock tree).
++ *
++ * This first version leaves the PLL itself as the boot firmware left it (locked, cityman: VCO
++ * 1536 MHz) and only moves the muxes and the post-divider, so each cluster offers VCO, VCO/2
++ * and VCO/4. The post-divider may only change while its output is not in use, so the LF mux
++ * is parked on XO around the change (downstream does the same). Probe refuses any hardware
++ * state it does not recognise instead of guessing.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/spinlock.h>
++
++#define PLL_MODE		0x00
++#define PLL_MODE_LOCK_DET	BIT(31)
++#define PLL_MODE_OUTCTRL	BIT(0)
++#define PLL_L_VAL		0x04
++#define PLL_ALPHA		0x08
++#define PLL_ALPHA_U		0x0c
++#define PLL_USER_CTL		0x10
++#define USER_CTL_POSTDIV	GENMASK(9, 8)
++#define USER_CTL_EARLY_EN	BIT(3)
++#define USER_CTL_MAIN_EN	BIT(0)
++
++#define L2CCC_MUX		0x54
++#define MUX_LF			GENMASK(2, 1)
++#define MUX_LF_XO		0
++#define MUX_LF_PLL0_DIV		2
++#define MUX_HF			GENMASK(4, 3)
++#define MUX_HF_LF		0
++#define MUX_HF_PLL0		3
++
++#define XO_RATE			19200000UL
++#define VCO_MIN			1209600000UL
++#define VCO_MAX			1996800000UL
++
++struct cpu8994_cluster {
++	struct clk_hw hw;
++	void __iomem *pll;
++	void __iomem *mux;
++};
++
++static DEFINE_SPINLOCK(cpu8994_lock);
++
++static inline struct cpu8994_cluster *to_cluster(struct clk_hw *hw)
++{
++	return container_of(hw, struct cpu8994_cluster, hw);
++}
++
++static unsigned long cluster_vco(struct cpu8994_cluster *c)
++{
++	return (readl(c->pll + PLL_L_VAL) & 0xff) * XO_RATE;
++}
++
++/* USER_CTL post-divider field: 0 = /1, 1 = /2, 3 = /4 */
++static unsigned int postdiv_to_div(u32 field)
++{
++	switch (field) {
++	case 0: return 1;
++	case 1: return 2;
++	case 3: return 4;
++	default: return 0;
++	}
++}
++
++static unsigned long cpu8994_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
++{
++	struct cpu8994_cluster *c = to_cluster(hw);
++	u32 mux = readl(c->mux + L2CCC_MUX);
++	unsigned int div;
++
++	switch (FIELD_GET(MUX_HF, mux)) {
++	case MUX_HF_PLL0:
++		return cluster_vco(c);
++	case MUX_HF_LF:
++		switch (FIELD_GET(MUX_LF, mux)) {
++		case MUX_LF_XO:
++			return XO_RATE;
++		case MUX_LF_PLL0_DIV:
++			div = postdiv_to_div(FIELD_GET(USER_CTL_POSTDIV, readl(c->pll + PLL_USER_CTL)));
++			return div ? cluster_vco(c) / div : 0;
++		}
++	}
++	return 0;
++}
++
++static int cpu8994_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	unsigned long vco = cluster_vco(to_cluster(hw));
++	unsigned long best = vco / 4;
++	unsigned int div;
++
++	/* the highest of VCO/4, VCO/2, VCO that does not exceed the request */
++	for (div = 4; div >= 1; div /= 2)
++		if (vco / div <= req->rate)
++			best = vco / div;
++	req->rate = best;
++	return 0;
++}
++
++static void mux_write(struct cpu8994_cluster *c, u32 val)
++{
++	writel(val, c->mux + L2CCC_MUX);
++	mb();
++	udelay(5);	/* downstream: hardware-mandated delay after a mux switch */
++}
++
++static int cpu8994_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate)
++{
++	struct cpu8994_cluster *c = to_cluster(hw);
++	unsigned long vco = cluster_vco(c), flags;
++	u32 mux, user, field;
++
++	if (rate == vco) {
++		field = 0;
++	} else if (rate == vco / 2) {
++		field = 1;
++	} else if (rate == vco / 4) {
++		field = 3;
++	} else {
++		return -EINVAL;
++	}
++
++	spin_lock_irqsave(&cpu8994_lock, flags);
++	mux = readl(c->mux + L2CCC_MUX);
++
++	if (!field) {
++		/* PLL0 direct; PLL0 and its post-divided output are both running */
++		mux_write(c, (mux & ~MUX_HF) | FIELD_PREP(MUX_HF, MUX_HF_PLL0));
++		goto out;
++	}
++
++	user = readl(c->pll + PLL_USER_CTL);
++	if (FIELD_GET(MUX_HF, mux) == MUX_HF_LF &&
++	    FIELD_GET(MUX_LF, mux) == MUX_LF_PLL0_DIV &&
++	    FIELD_GET(USER_CTL_POSTDIV, user) == field)
++		goto out;
++
++	/* park the LF mux on XO so the post-divider output is unused while it changes */
++	mux = (mux & ~MUX_LF) | FIELD_PREP(MUX_LF, MUX_LF_XO);
++	mux_write(c, mux);
++	writel((user & ~USER_CTL_POSTDIV) | FIELD_PREP(USER_CTL_POSTDIV, field), c->pll + PLL_USER_CTL);
++	mb();
++	udelay(5);
++	mux = (mux & ~MUX_LF) | FIELD_PREP(MUX_LF, MUX_LF_PLL0_DIV);
++	mux_write(c, mux);
++	/* then route the cluster through the LF mux (a no-op if it already was) */
++	mux_write(c, (mux & ~MUX_HF) | FIELD_PREP(MUX_HF, MUX_HF_LF));
++out:
++	spin_unlock_irqrestore(&cpu8994_lock, flags);
++	return 0;
++}
++
++static const struct clk_ops cpu8994_ops = {
++	.recalc_rate = cpu8994_recalc_rate,
++	.determine_rate = cpu8994_determine_rate,
++	.set_rate = cpu8994_set_rate,
++};
++
++static void __iomem *map(struct platform_device *pdev, const char *name)
++{
++	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
++
++	if (!res)
++		return IOMEM_ERR_PTR(-EINVAL);
++	/* not devm_ioremap_resource: the A53 L2CCC also sits inside the APCS mailbox node */
++	return devm_ioremap(&pdev->dev, res->start, resource_size(res)) ?: IOMEM_ERR_PTR(-ENOMEM);
++}
++
++static int cluster_check(struct device *dev, struct cpu8994_cluster *c, const char *name)
++{
++	u32 mode = readl(c->pll + PLL_MODE), user = readl(c->pll + PLL_USER_CTL);
++	u32 mux = readl(c->mux + L2CCC_MUX);
++	unsigned long vco = cluster_vco(c);
++
++	if ((mode & (PLL_MODE_LOCK_DET | PLL_MODE_OUTCTRL)) != (PLL_MODE_LOCK_DET | PLL_MODE_OUTCTRL) ||
++	    readl(c->pll + PLL_ALPHA) || readl(c->pll + PLL_ALPHA_U) ||
++	    (user & (USER_CTL_EARLY_EN | USER_CTL_MAIN_EN)) != (USER_CTL_EARLY_EN | USER_CTL_MAIN_EN) ||
++	    vco < VCO_MIN || vco > VCO_MAX ||
++	    !postdiv_to_div(FIELD_GET(USER_CTL_POSTDIV, user)) ||
++	    !(FIELD_GET(MUX_HF, mux) == MUX_HF_PLL0 ||
++	      (FIELD_GET(MUX_HF, mux) == MUX_HF_LF && FIELD_GET(MUX_LF, mux) == MUX_LF_PLL0_DIV))) {
++		dev_err(dev, "%s: unexpected state mode=%#x l=%#x user=%#x mux=%#x, not touching it\n",
++			name, mode, readl(c->pll + PLL_L_VAL), user, mux);
++		return -ENODEV;
++	}
++	dev_info(dev, "%s: PLL0 VCO %lu MHz, running %lu MHz\n", name, vco / 1000000,
++		 cpu8994_recalc_rate(&c->hw, 0) / 1000000);
++	return 0;
++}
++
++static int cpu8994_probe(struct platform_device *pdev)
++{
++	static const char * const names[] = { "a53_cluster", "a57_cluster" };
++	static const char * const pll_res[] = { "c0_pll", "c1_pll" };
++	static const char * const mux_res[] = { "c0_mux", "c1_mux" };
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *data;
++	int i, ret;
++
++	data = devm_kzalloc(dev, struct_size(data, hws, 2), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++	data->num = 2;
++
++	for (i = 0; i < 2; i++) {
++		struct clk_init_data init = {
++			.name = names[i],
++			.ops = &cpu8994_ops,
++			.flags = CLK_GET_RATE_NOCACHE | CLK_IS_CRITICAL,
++		};
++		struct cpu8994_cluster *c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++
++		if (!c)
++			return -ENOMEM;
++		c->pll = map(pdev, pll_res[i]);
++		c->mux = map(pdev, mux_res[i]);
++		if (IS_ERR(c->pll) || IS_ERR(c->mux))
++			return -EINVAL;
++		c->hw.init = &init;
++		ret = cluster_check(dev, c, names[i]);
++		if (ret)
++			return ret;
++		ret = devm_clk_hw_register(dev, &c->hw);
++		if (ret)
++			return ret;
++		data->hws[i] = &c->hw;
++	}
++
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
++}
++
++static const struct of_device_id cpu8994_match[] = {
++	{ .compatible = "qcom,msm8994-cpu-clk" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cpu8994_match);
++
++static struct platform_driver cpu8994_driver = {
++	.probe = cpu8994_probe,
++	.driver = {
++		.name = "clk-cpu-8994",
++		.of_match_table = cpu8994_match,
++		.suppress_bind_attrs = true,
++	},
++};
++module_platform_driver(cpu8994_driver);
++
++MODULE_DESCRIPTION("MSM8994 CPU cluster clock driver (mux/post-divider only)");
++MODULE_LICENSE("GPL");

@@ -115,6 +115,17 @@ shopt -u nullglob
 echo "=== 3. Compiling vmlinuz.efi + msm8994-msft-lumia-octagon-cityman.dtb (-j$JOBS) ==="
 make -C "$SRC" O="$BUILD/kbuild" -j"$JOBS" vmlinuz.efi qcom/msm8994-msft-lumia-octagon-cityman.dtb
 
+# Brand-new drivers are built as modules for their first RAM-only tests (CLAUDE.md rule 7):
+# the kernel boots without them, and they are pushed to the phone and insmod'ed by hand.
+rm -rf "$OUT/modules"
+if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
+	echo "=== 3b. Compiling modules ==="
+	make -C "$SRC" O="$BUILD/kbuild" -j"$JOBS" modules
+	mkdir -p "$OUT/modules"
+	find "$BUILD/kbuild" -name '*.ko' -exec cp {} "$OUT/modules/" \;
+	ls -l "$OUT/modules"
+fi
+
 echo "=== 4. Exporting artifacts to $OUT ==="
 cp "$BUILD/kbuild/arch/arm64/boot/vmlinuz.efi" "$OUT/vmlinuz.efi"
 cp "$BUILD/kbuild/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb" "$OUT/cityman.dtb"

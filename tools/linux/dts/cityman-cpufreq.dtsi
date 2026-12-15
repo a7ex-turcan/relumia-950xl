@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * cityman CPU rails (issue #19, CPU frequency scaling). EXPERIMENTAL.
+ * cityman CPU frequency scaling (issue #19). EXPERIMENTAL.
  *
  * APC0 (A53 cluster, CPU0-3) = PM8994 S8, APC1 (A57 cluster, CPU4-7) = PM8994 S11
  * (downstream msm8994-regulator.dtsi, ACPI CPR "/vdd/apc0" affinity 0x0F, "/vdd/apc1" 0xF0).
@@ -37,3 +37,83 @@
 		default-supply = <&cityman_apc1_vreg>;
 	};
 };
+
+/*
+ * Cluster clocks: driver clk-cpu-8994 (patch 0010), built as a module for bring-up, so
+ * nothing below does anything until it and cpufreq-dt are insmod'ed by hand.
+ * Rates are the UEFI PLL0 VCO (1536 MHz) and its /2 and /4 post-divider outputs.
+ * The A53 L2CCC (0xf900d000) is also inside the APCS mailbox node; the driver maps it
+ * without claiming it.
+ */
+&soc {
+	cityman_cpu_clk: clock-controller@f9015000 {
+		compatible = "qcom,msm8994-cpu-clk";
+		reg = <0xf9015000 0x100>, <0xf9016000 0x100>,
+		      <0xf900d000 0x100>, <0xf900f000 0x100>;
+		reg-names = "c0_pll", "c1_pll", "c0_mux", "c1_mux";
+		#clock-cells = <1>;
+	};
+};
+
+/*
+ * Voltages are the downstream per-corner ceilings (cpr-voltage-ceiling-override, angler v2)
+ * for each rate, open loop, the way UEFI runs them:
+ *   A53: 1536 MHz <= 1555.2 MHz corner 13: 1.180 V; 768 MHz corner 7: 1.000 V; 384 MHz is
+ *        kept at 1.000 V too, so the A53 never leaves fuse corners 3-4, whose mem-acc setting is
+ *        the same (mem-acc is TZ-only, Linux cannot change it).
+ *   A57: 1536 MHz corner 12: 1.160 V; 768 MHz corner 6: 1.000 V; 384 MHz corner 5: 0.900 V
+ *        (the UEFI hand-off point).
+ * All three points per cluster passed SHA-256 stress by hand on 15 Dec (docs/log.md).
+ */
+/ {
+	cityman_a53_opp: opp-table-a53 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <100000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <100000>;
+		};
+		opp-1536000000 {
+			opp-hz = /bits/ 64 <1536000000>;
+			opp-microvolt = <1180000>;
+			clock-latency-ns = <100000>;
+		};
+	};
+
+	cityman_a57_opp: opp-table-a57 {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-384000000 {
+			opp-hz = /bits/ 64 <384000000>;
+			opp-microvolt = <900000>;
+			clock-latency-ns = <100000>;
+		};
+		opp-768000000 {
+			opp-hz = /bits/ 64 <768000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <100000>;
+		};
+		opp-1536000000 {
+			opp-hz = /bits/ 64 <1536000000>;
+			opp-microvolt = <1160000>;
+			clock-latency-ns = <100000>;
+		};
+	};
+};
+
+&CPU0 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; };
+&CPU1 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; };
+&CPU2 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; };
+&CPU3 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; };
+&CPU4 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; };
+&CPU5 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; };
+&CPU6 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; };
+&CPU7 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; };
