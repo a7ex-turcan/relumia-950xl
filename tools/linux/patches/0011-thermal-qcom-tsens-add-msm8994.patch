@@ -1,0 +1,126 @@
+diff -Naur a/drivers/thermal/qcom/tsens-v1.c b/drivers/thermal/qcom/tsens-v1.c
+--- a/drivers/thermal/qcom/tsens-v1.c	2026-12-15 15:38:13.178802237 +0000
++++ b/drivers/thermal/qcom/tsens-v1.c	2026-12-15 15:38:13.198806555 +0000
+@@ -194,3 +194,98 @@
+ 	.feat		= &tsens_v1_feat,
+ 	.fields		= tsens_v1_regfields,
+ };
++
++/*
++ * MSM8994: the same SROT/TM layout as v1.x (SROT HW_VER reads 0x10020000, CTRL has TSENS_EN
++ * at bit 0 and SENSOR_EN from bit 3; TM Sn_STATUS at 0x44 with VALID at bit 14), but with
++ * 16 sensors. The upper/lower interrupt status layout for sensors 8-15 is not known, so the
++ * uplow interrupt is not wired in DT and zones are polled.
++ */
++static const struct reg_field tsens_8994_regfields[MAX_REGFIELDS] = {
++	/* ----- SROT ------ */
++	/* VERSION */
++	[VER_MAJOR] = REG_FIELD(SROT_HW_VER_OFF, 28, 31),
++	[VER_MINOR] = REG_FIELD(SROT_HW_VER_OFF, 16, 27),
++	[VER_STEP]  = REG_FIELD(SROT_HW_VER_OFF,  0, 15),
++	/* CTRL_OFFSET */
++	[TSENS_EN]     = REG_FIELD(SROT_CTRL_OFF, 0,  0),
++	[TSENS_SW_RST] = REG_FIELD(SROT_CTRL_OFF, 1,  1),
++	[SENSOR_EN]    = REG_FIELD(SROT_CTRL_OFF, 3, 18),
++
++	/* ----- TM ------ */
++	/* INTERRUPT ENABLE */
++	[INT_EN]     = REG_FIELD(TM_INT_EN_OFF, 0, 0),
++
++	/* UPPER/LOWER TEMPERATURE THRESHOLDS */
++	REG_FIELD_FOR_EACH_SENSOR16(LOW_THRESH,    TM_Sn_UPPER_LOWER_STATUS_CTRL_OFF,  0,  9),
++	REG_FIELD_FOR_EACH_SENSOR16(UP_THRESH,     TM_Sn_UPPER_LOWER_STATUS_CTRL_OFF, 10, 19),
++
++	/* UPPER/LOWER INTERRUPTS [CLEAR/STATUS] */
++	REG_FIELD_FOR_EACH_SENSOR16(LOW_INT_CLEAR, TM_Sn_UPPER_LOWER_STATUS_CTRL_OFF, 20, 20),
++	REG_FIELD_FOR_EACH_SENSOR16(UP_INT_CLEAR,  TM_Sn_UPPER_LOWER_STATUS_CTRL_OFF, 21, 21),
++	[LOW_INT_STATUS_0] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  0,  0),
++	[LOW_INT_STATUS_1] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  1,  1),
++	[LOW_INT_STATUS_2] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  2,  2),
++	[LOW_INT_STATUS_3] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  3,  3),
++	[LOW_INT_STATUS_4] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  4,  4),
++	[LOW_INT_STATUS_5] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  5,  5),
++	[LOW_INT_STATUS_6] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  6,  6),
++	[LOW_INT_STATUS_7] = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  7,  7),
++	[UP_INT_STATUS_0]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  8,  8),
++	[UP_INT_STATUS_1]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF,  9,  9),
++	[UP_INT_STATUS_2]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 10, 10),
++	[UP_INT_STATUS_3]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 11, 11),
++	[UP_INT_STATUS_4]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 12, 12),
++	[UP_INT_STATUS_5]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 13, 13),
++	[UP_INT_STATUS_6]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 14, 14),
++	[UP_INT_STATUS_7]  = REG_FIELD(TM_HIGH_LOW_INT_STATUS_OFF, 15, 15),
++
++	/* NO CRITICAL INTERRUPT SUPPORT on v1 */
++
++	/* Sn_STATUS */
++	REG_FIELD_FOR_EACH_SENSOR16(LAST_TEMP,    TM_Sn_STATUS_OFF,  0,  9),
++	REG_FIELD_FOR_EACH_SENSOR16(VALID,        TM_Sn_STATUS_OFF, 14, 14),
++	/* xxx_STATUS bits: 1 == threshold violated */
++	REG_FIELD_FOR_EACH_SENSOR16(MIN_STATUS,   TM_Sn_STATUS_OFF, 10, 10),
++	REG_FIELD_FOR_EACH_SENSOR16(LOWER_STATUS, TM_Sn_STATUS_OFF, 11, 11),
++	REG_FIELD_FOR_EACH_SENSOR16(UPPER_STATUS, TM_Sn_STATUS_OFF, 12, 12),
++	/* No CRITICAL field on v1.x */
++	REG_FIELD_FOR_EACH_SENSOR16(MAX_STATUS,   TM_Sn_STATUS_OFF, 13, 13),
++
++	/* TRDY: 1=ready, 0=in progress */
++	[TRDY] = REG_FIELD(TM_TRDY_OFF, 0, 0),
++};
++
++/*
++ * MSM8994 fuses (QFPROM corrected region + 0xd0, downstream tsens_calib_8994_sensors):
++ * base0 and base1 are the 30 C and 120 C codes, each sensor adds its own 4-bit offset to
++ * both, and the mode field is TWO_PT_CALIB (3). Unlike msm8976 the bases are not shifted.
++ */
++static int calibrate_8994(struct tsens_priv *priv)
++{
++	return tsens_calibrate_nvmem(priv, 0);
++}
++
++static struct tsens_features tsens_8994_feat = {
++	.ver_major	= VER_1_X,
++	.crit_int	= 0,
++	.combo_int	= 0,
++	.adc		= 1,
++	.srot_split	= 1,
++	.max_sensors	= 16,
++	.trip_min_temp	= -40000,
++	.trip_max_temp	= 120000,
++};
++
++static const struct tsens_ops ops_8994 = {
++	.init		= init_common,
++	.calibrate	= calibrate_8994,
++	.get_temp	= get_temp_tsens_valid,
++};
++
++struct tsens_plat_data data_8994 = {
++	.num_sensors	= 16,
++	.ops		= &ops_8994,
++	.feat		= &tsens_8994_feat,
++	.fields		= tsens_8994_regfields,
++};
+diff -Naur a/drivers/thermal/qcom/tsens.c b/drivers/thermal/qcom/tsens.c
+--- a/drivers/thermal/qcom/tsens.c	2026-12-15 15:38:13.188804396 +0000
++++ b/drivers/thermal/qcom/tsens.c	2026-12-15 15:38:13.198806555 +0000
+@@ -1181,6 +1181,9 @@
+ 		.compatible = "qcom,msm8976-tsens",
+ 		.data = &data_8976,
+ 	}, {
++		.compatible = "qcom,msm8994-tsens",
++		.data = &data_8994,
++	}, {
+ 		.compatible = "qcom,msm8996-tsens",
+ 		.data = &data_8996,
+ 	}, {
+diff -Naur a/drivers/thermal/qcom/tsens.h b/drivers/thermal/qcom/tsens.h
+--- a/drivers/thermal/qcom/tsens.h	2026-12-15 15:38:13.178802237 +0000
++++ b/drivers/thermal/qcom/tsens.h	2026-12-15 15:38:13.198806555 +0000
+@@ -649,6 +649,7 @@
+ 
+ /* TSENS v1 targets */
+ extern struct tsens_plat_data data_tsens_v1, data_8937, data_8976, data_8956;
++extern struct tsens_plat_data data_8994;
+ 
+ /* TSENS v2 targets */
+ extern struct tsens_plat_data data_8996, data_ipq8074, data_tsens_v2;

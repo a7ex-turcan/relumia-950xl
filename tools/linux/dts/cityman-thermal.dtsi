@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman thermal (issue #19): TSENS + CPU thermal zones with cpufreq cooling. EXPERIMENTAL.
+ *
+ * TSENS (patch 0011): SROT 0xfc4a8000, TM 0xfc4a9000, 16 sensors, mainline v1.x layout
+ * (Live 15 Dec: HW_VER 0x10020000, CTRL 0x6007fff9 = enabled with all 16 sensors on).
+ * Calibration from the QFPROM corrected region (downstream tsens_calib_8994_sensors, primary
+ * fuse region only: this unit's redundancy select does not point at the backup region):
+ *   +0xd0 bits  9:0  base0 (30 C code)     bits 19:10 base1 (120 C code)
+ *   +0xd0 bits 23:20 s0, 27:24 s1, 31:28 s2 offsets; +0xd4 s3..s10 (4 bits each);
+ *   +0xd8 s11..s15 (4 bits each), bits 22:20 calibration mode (3 = two point).
+ * Each sensor's offset is added to both bases, so it is listed as both sN_p1 and sN_p2.
+ * The uplow interrupt (GIC SPI 184) is not wired: the status layout for sensors 8-15 is
+ * unknown, so the zones are polled.
+ *
+ * Sensor placement (downstream msm8994.dtsi sensor-information aliases, consistent with which
+ * sensors heated in the 15 Dec load tests): s7..s10 = CPU0..CPU3 (A53), s13, s14, s15, s6 =
+ * CPU4..CPU7 (A57), s12 = GPU, s2 = PoP memory.
+ *
+ * Trips: passive 80 C (the clusters went 70 -> 95 C in about 2 s with all 8 cores at 1536 MHz),
+ * critical 110 C (orderly shutdown; ACPI's die-level zone uses 114.8 C). Passive polling 50 ms,
+ * idle polling 250 ms. With opp-shared each cluster has one cooling device, on CPU0 / CPU4.
+ */
+
+#include <dt-bindings/thermal/thermal.h>
+
+&soc {
+	cityman_qfprom: efuse@fc4bc000 {
+		compatible = "qcom,msm8994-qfprom", "qcom,qfprom";
+		reg = <0xfc4bc000 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		read-only;
+
+		tsens_base1: base1@d0 { reg = <0xd0 0x2>; bits = <0 10>; };
+		tsens_base2: base2@d1 { reg = <0xd1 0x2>; bits = <2 10>; };
+		tsens_s0: s0@d2 { reg = <0xd2 0x1>; bits = <4 4>; };
+		tsens_s1: s1@d3 { reg = <0xd3 0x1>; bits = <0 4>; };
+		tsens_s2: s2@d3 { reg = <0xd3 0x1>; bits = <4 4>; };
+		tsens_s3: s3@d4 { reg = <0xd4 0x1>; bits = <0 4>; };
+		tsens_s4: s4@d4 { reg = <0xd4 0x1>; bits = <4 4>; };
+		tsens_s5: s5@d5 { reg = <0xd5 0x1>; bits = <0 4>; };
+		tsens_s6: s6@d5 { reg = <0xd5 0x1>; bits = <4 4>; };
+		tsens_s7: s7@d6 { reg = <0xd6 0x1>; bits = <0 4>; };
+		tsens_s8: s8@d6 { reg = <0xd6 0x1>; bits = <4 4>; };
+		tsens_s9: s9@d7 { reg = <0xd7 0x1>; bits = <0 4>; };
+		tsens_s10: s10@d7 { reg = <0xd7 0x1>; bits = <4 4>; };
+		tsens_s11: s11@d8 { reg = <0xd8 0x1>; bits = <0 4>; };
+		tsens_s12: s12@d8 { reg = <0xd8 0x1>; bits = <4 4>; };
+		tsens_s13: s13@d9 { reg = <0xd9 0x1>; bits = <0 4>; };
+		tsens_s14: s14@d9 { reg = <0xd9 0x1>; bits = <4 4>; };
+		tsens_s15: s15@da { reg = <0xda 0x1>; bits = <0 4>; };
+		tsens_mode: mode@da { reg = <0xda 0x1>; bits = <4 3>; };
+	};
+
+	cityman_tsens: thermal-sensor@fc4a9000 {
+		compatible = "qcom,msm8994-tsens";
+		reg = <0xfc4a9000 0x1000>, /* TM */
+		      <0xfc4a8000 0x1000>; /* SROT */
+		nvmem-cells = <&tsens_mode>, <&tsens_base1>, <&tsens_base2>,
+			      <&tsens_s0>, <&tsens_s0>, <&tsens_s1>, <&tsens_s1>,
+			      <&tsens_s2>, <&tsens_s2>, <&tsens_s3>, <&tsens_s3>,
+			      <&tsens_s4>, <&tsens_s4>, <&tsens_s5>, <&tsens_s5>,
+			      <&tsens_s6>, <&tsens_s6>, <&tsens_s7>, <&tsens_s7>,
+			      <&tsens_s8>, <&tsens_s8>, <&tsens_s9>, <&tsens_s9>,
+			      <&tsens_s10>, <&tsens_s10>, <&tsens_s11>, <&tsens_s11>,
+			      <&tsens_s12>, <&tsens_s12>, <&tsens_s13>, <&tsens_s13>,
+			      <&tsens_s14>, <&tsens_s14>, <&tsens_s15>, <&tsens_s15>;
+		nvmem-cell-names = "mode", "base1", "base2",
+				   "s0_p1", "s0_p2", "s1_p1", "s1_p2",
+				   "s2_p1", "s2_p2", "s3_p1", "s3_p2",
+				   "s4_p1", "s4_p2", "s5_p1", "s5_p2",
+				   "s6_p1", "s6_p2", "s7_p1", "s7_p2",
+				   "s8_p1", "s8_p2", "s9_p1", "s9_p2",
+				   "s10_p1", "s10_p2", "s11_p1", "s11_p2",
+				   "s12_p1", "s12_p2", "s13_p1", "s13_p2",
+				   "s14_p1", "s14_p2", "s15_p1", "s15_p2";
+		#qcom,sensors = <16>;
+		#thermal-sensor-cells = <1>;
+	};
+};
+
+&CPU0 { #cooling-cells = <2>; };
+&CPU1 { #cooling-cells = <2>; };
+&CPU2 { #cooling-cells = <2>; };
+&CPU3 { #cooling-cells = <2>; };
+&CPU4 { #cooling-cells = <2>; };
+&CPU5 { #cooling-cells = <2>; };
+&CPU6 { #cooling-cells = <2>; };
+&CPU7 { #cooling-cells = <2>; };
+
+/ {
+	thermal-zones {
+		cpu0-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 7>;
+
+			trips {
+				cpu0_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu0_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu0_alert>;
+					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu1-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 8>;
+
+			trips {
+				cpu1_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu1_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu1_alert>;
+					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu2-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 9>;
+
+			trips {
+				cpu2_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu2_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu2_alert>;
+					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu3-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 10>;
+
+			trips {
+				cpu3_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu3_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu3_alert>;
+					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu4-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 13>;
+
+			trips {
+				cpu4_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu4_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu4_alert>;
+					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu5-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 14>;
+
+			trips {
+				cpu5_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu5_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu5_alert>;
+					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu6-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 15>;
+
+			trips {
+				cpu6_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu6_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu6_alert>;
+					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		cpu7-thermal {
+			polling-delay-passive = <50>;
+			polling-delay = <250>;
+			thermal-sensors = <&cityman_tsens 6>;
+
+			trips {
+				cpu7_alert: alert {
+					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu7_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu7_alert>;
+					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+
+		gpu-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <1000>;
+			thermal-sensors = <&cityman_tsens 12>;
+
+			trips {
+				gpu_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+		};
+
+		mem-thermal {
+			polling-delay-passive = <0>;
+			polling-delay = <1000>;
+			thermal-sensors = <&cityman_tsens 2>;
+
+			trips {
+				mem_crit: crit {
+					temperature = <110000>;
+					hysteresis = <1000>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
