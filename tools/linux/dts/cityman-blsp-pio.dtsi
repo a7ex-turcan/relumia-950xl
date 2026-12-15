@@ -11,7 +11,9 @@
  * get -EPROBE_DEFER from dma_request_chan() forever: all six I2C buses and the
  * UC120 SPI bus stay unprobed, and each retry prints "tx channel not
  * available". Without "dmas" both drivers fall back to FIFO/block mode, which
- * is plenty for these low-rate peripherals. Fixing BAM itself is a follow-up.
+ * is plenty for these low-rate peripherals. The root cause (wrong BAM register
+ * layout in the compatible) is fixed at the end of this file; with it both
+ * BAMs probe (Live), but DMA itself is not exercised yet, so the QUPs stay PIO.
  *
  * (msm8994.dtsi also points blsp1_i2c5 at <&blsp2_dma 20>, <&blsp2_dma 21>,
  * which looks like a copy of blsp2_i2c5's channels: BLSP1 QUP5 belongs to
@@ -53,3 +55,14 @@
  * also registers an lvs2, without constraints, so it never switches it off.)
  */
 &vreg_lvs2a_1p8 { regulator-always-on; };
+
+/*
+ * Root cause of the BAM probe failure (Live 15 Dec, devmem with the BLSP1 AHB
+ * clock awake): this BAM has the v1.4 register layout. At offset 0x0004,
+ * BAM_REVISION = 0x0083a417 (NUM_EES = 4) and at 0x003c NUM_PIPES = 0x18 (24),
+ * matching the DT; the v1.7 offsets 0x1000/0x1008 read 0. So the msm8994.dtsi
+ * compatible "qcom,bam-v1.7.0" is wrong for the BLSP BAMs. With v1.4.0 they
+ * should probe; the QUPs above stay in PIO until DMA itself is tested.
+ */
+&blsp1_dma { compatible = "qcom,bam-v1.4.0"; };
+&blsp2_dma { compatible = "qcom,bam-v1.4.0"; };
