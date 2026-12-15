@@ -2,10 +2,10 @@
 /*
  * Lumia 950 XL (cityman): safety nets for unattended bring-up.
  *
- * PMIC watchdog. The APSS watchdog (qcom_wdt, f9017000) does not reset this phone (Live,
- * 15 Dec): with its feeder killed, the counter ran past BITE_TIME and nothing happened. It also
- * counts at about 5.5 k ticks/s instead of 32 768/s, apparently pausing while the CPUs are power
- * collapsed. The PM8994 PON block has its own watchdog, on the PMIC's clock, whose S2 action
+ * PMIC watchdog. The APSS watchdog (qcom_wdt, f9017000) is a weak net here (Live, 15 Dec): it
+ * does reset the phone, but its counter slows down while the CPUs are power collapsed, so its
+ * 30 s timeout took about 4 minutes on an idle phone, and qcom_wdt stops it from the late suspend
+ * phase on. The PM8994 PON block has its own watchdog, on the PMIC's clock, whose S2 action
  * is a PMIC hard reset (the same reset as holding Volume Down + Power). Mainline drives it
  * with pm8916_wdt. Firmware leaves it disabled (S2_CTL2 = 0) with S2_CTL = shutdown. The
  * driver sets hard reset at probe. No interrupt: the bark (pretimeout) is not used.

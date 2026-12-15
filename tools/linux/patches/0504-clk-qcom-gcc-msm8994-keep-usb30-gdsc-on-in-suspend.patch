@@ -1,0 +1,33 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0504] clk: qcom: gcc-msm8994: keep the USB30 GDSC on through system suspend
+
+With .pwrsts = PWRSTS_OFF_ON, genpd collapses the USB30 GDSC in the noirq
+phase of system suspend. That resets the dwc3-qcom QSCRATCH block, which
+holds settings the glue driver writes only at probe: the VBUS valid and
+SS lane power-present overrides (HS_PHY_CTRL UTMI_OTG_VBUS_VALID,
+SS_PHY_CTRL LANE0_PWR_PRESENT) and the HS PHY setup. The dwc3 core is
+re-initialised on resume but the glue is not, so in peripheral mode the
+controller sees no VBUS and the link never comes back.
+
+Live 16 Dec 2026 on cityman, pm_test "platform": QSCRATCH read back at
+its power-on values after resume (HS_PHY_CTRL 1f3279b2 -> 1f2259b2,
+SS_PHY_CTRL 71210002 -> 70210002, PARAMETER_OVERRIDE_X and
+HS_PHY_CTRL_COMMON back to defaults) and USB stayed dead. Writing the old
+values back and reconnecting the gadget brought it back at once.
+
+Do what gcc-sm8250 and others do for their USB GDSCs: PWRSTS_RET_ON, which
+gdsc_disable() leaves on (the hardware enters retention only when its parent
+domain goes to a low-power state).
+
+diff -ur a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -2442,7 +2442,7 @@
+ 		.pd = {
+ 			.name = "usb30",
+ 		},
+-		.pwrsts = PWRSTS_OFF_ON,
++		.pwrsts = PWRSTS_RET_ON,
+ };
+
+ static struct gdsc ufs_gdsc = {
