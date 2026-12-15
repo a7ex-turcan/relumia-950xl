@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman CPU rails (issue #19, CPU frequency scaling). EXPERIMENTAL.
+ *
+ * APC0 (A53 cluster, CPU0-3) = PM8994 S8, APC1 (A57 cluster, CPU4-7) = PM8994 S11
+ * (downstream msm8994-regulator.dtsi, ACPI CPR "/vdd/apc0" affinity 0x0F, "/vdd/apc1" 0xF0).
+ * Live 15 Dec at the UEFI hand-off: S8 = 1.000 V with A53 at 768 MHz, S11 = 0.900 V with
+ * A57 at 384 MHz: both the downstream per-corner ceiling voltage for that frequency.
+ *
+ * Upstream lists both rails with no constraints, so Linux cannot change them. These ranges
+ * include the hand-off voltage (no change at boot) and stop at the downstream ceilings
+ * (A53 1.180 V, A57 1.225 V); always-on so late cleanup never touches them.
+ */
+&pm8994_spmi_regulators {
+	cityman_apc0_vreg: s8 {
+		regulator-min-microvolt = <1000000>;
+		regulator-max-microvolt = <1180000>;
+		regulator-always-on;
+	};
+
+	cityman_apc1_vreg: s11 {
+		regulator-min-microvolt = <900000>;
+		regulator-max-microvolt = <1225000>;
+		regulator-always-on;
+	};
+};
+
+/ {
+	/* Bring-up only: sysfs min/max_microvolts handles to test the rails by hand. */
+	apc0-vreg-test {
+		compatible = "regulator-virtual-consumer";
+		default-supply = <&cityman_apc0_vreg>;
+	};
+
+	apc1-vreg-test {
+		compatible = "regulator-virtual-consumer";
+		default-supply = <&cityman_apc1_vreg>;
+	};
+};

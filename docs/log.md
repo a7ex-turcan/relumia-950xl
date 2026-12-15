@@ -575,3 +575,29 @@ PLL status reads **all-zero** (block looks unpowered/unclocked, not merely unloc
 - Config: `CONFIG_RMI4_CORE/I2C/F11/F12=y`; **F34 (firmware flashing) and F54 left out on purpose**. `vmlinuz.efi` `ccb4f74a7c1cee1614b1ce9b32f823d0d90d6cda2349a38f7af742ca557428e3` (dtb unchanged `41ae5024…`) → `efiesp-cityman-touch.bin` `5a638bff84ca229a4b46956335ac6884d6fca503084be9925b5133e124d8a7e9` (from the live hall image; 154 entries identical, policy present). 17:03:10 written from Linux and verified, 17:04:06 up.
 - **Live:** `rmi4_f01: found RMI device, manufacturer: Synaptics, product: S3708AR, fw id: 2097354` → input "Synaptics S3708AR" (`event0`), IRQ TLMM77 (edge falling), F01 + F12. `vdd`/`vio` supplies are not in the DT (dummy regulators); the controller runs on what UEFI left on (ACPI `TSC1` votes LDO22 3.0 V, reset TLMM38 high).
 - **Owner touch test (17:06, uptime seconds):** taps top-left (106,141), top-right (1315,86), bottom-right (1306,2442), bottom-left (75,2471); a swipe from y 2559 to 1058 (62 reports in 0.85 s). Five contacts with tracking IDs 0–4, `BTN_TOUCH` down/up, plus pressure, touch major/minor and orientation. **Axes match the portrait panel (0–1440 × 0–2560, origin top-left); no swap or inversion needed.** Raw events in `dumps/audit/touch-1706.txt` (gitignored).
+
+## 15 Dec 2026 (evening): CPU clocks and voltages (#19)
+
+All register access is `devmem` from the Linux shell; register maps from the downstream angler 3.10 kernel (`clock-cpu-8994.c`, `msm8994-regulator.dtsi`, `msm8974-tsens.c`, AOSP `kernel/msm`, kept in gitignored `vendor/ref-msm8994/`).
+
+- **UEFI hand-off (Live, read-only, `tools/phone/cpuclk-read.sh`):**
+  - The PLL0s are locked with L = 80, giving a VCO of 1536 MHz. The CCI PLL has L = 28.
+  - **A53** cluster: L2CCC mux `0xf900d054` = `0x80000004` (hf mux to lf mux, lf mux to PLL0 post-divider), `USER_CTL` post-div ÷2. That is **768 MHz**, with **S8 = 1.000 V**.
+  - **A57** cluster: same mux setting, post-div ÷4. That is **384 MHz**, with **S11 = 0.900 V**.
+  - Both voltages equal the downstream per-corner ceiling for that frequency: A53 768 MHz is corner 7 (1.000 V), A57 384 MHz is corner 5 (0.900 V). So UEFI runs open loop at the ceiling. All 8 cores are up through PSCI 1.0.
+- **TSENS (Live, `tools/phone/tsens.sh`, read-only):** 16 sensors with this unit's 2-point fuse calibration. Idle reads 49–54 °C at 768/384 MHz (no cpuidle, so WFI only).
+- **Post-divider test (17:17):** run pinned to CPU4: A53 lf mux to XO, `USER_CTL` ÷2 to ÷4, lf mux back. A53 halved (shell loop 2.41 s to 4.85 s per 100k), then restored. No crash.
+- **Kernel with `cityman-cpufreq.dtsi`** (S8/S11 constraints, `regulator-virtual-consumer` test handles): vmlinuz `007a6b12…`, dtb `ba846e3a…`, `efiesp-cityman-vreg.bin` `b592e9da78d93c1b9e01adfc6df71711e293bdbe9a1a0b0f2cb84c1d80700358`. Written from Linux 17:19:45, up 17:20:40. Rails unchanged at boot (S8 1.000 V, S11 0.900 V).
+- **A53 to 1536 MHz (17:21):**
+  - S8 set to 1.100 V, then 1.180 V (read back from the PMIC). The A53 hf mux set to PLL0 direct (`0x8000001C`).
+  - The shell loop took exactly half the time.
+  - 4-core stress (`stress.sh`: 4 rounds of SHA-256 of 32 MB per core) passed, all hashes identical. **TSENS max reached 76 °C within seconds.**
+- **A57 to 768 MHz (17:22):** S11 set to 1.000 V, post-div ÷4 to ÷2. 4-core stress passed.
+- **A57 to 1536 MHz (17:22):** S11 set to 1.100 V, then 1.160 V, hf mux to PLL0 direct. A single-core run passed; TSENS max 73 °C.
+- **Measured clocks (`tools/phone/src/mhz.c`**, a dependent-add chain timed with the arch timer): A53 1534 MHz on all four cores, A57 1491–1529 MHz. **Both clusters ran at 1536 MHz on Linux.**
+- **17:23 restored to 768 MHz on both clusters** (frequency first, then S8 = S11 = 1.000 V). Measured 767 MHz on CPU0 and CPU4. TSENS max 58 °C.
+- **Conclusions:**
+  - HLOS can write S8 and S11 directly over SPMI.
+  - The mux and post-divider semantics match downstream.
+  - The A57 mem-acc registers read 0 from non-secure (downstream writes them with `scm_io_write`), so their real state is unknown; the stress tests passed anyway.
+  - **No thermal throttling exists yet, so nothing may run at 1.5 GHz unattended** until TSENS and a cooling device are in place.
