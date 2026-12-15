@@ -2,9 +2,11 @@
 # Thermal throttling check (issue #19): SHA-256 stress on all 8 CPUs with the given cpufreq
 # governor, logging once per second: uptime, hottest CPU zone, both policies' frequency and
 # both cooling states. Backstop independent of the kernel: above LIMIT C both policies are
-# forced to powersave and the run ends. Usage: sh thermal-test.sh <seconds> [governor] [limit_C]
+# forced to powersave and the run ends. The previous governor is restored afterwards.
+# Run it detached (setsid ... > log 2>&1 < /dev/null &): it outlives a dropped telnet session. Usage: sh thermal-test.sh <seconds> [governor] [limit_C]
 d=$(dirname "$0"); dur=${1:-60}; gov=${2:-performance}; limit=${3:-95}
 C=/sys/devices/system/cpu/cpufreq
+prev=$(cat $C/policy0/scaling_governor)
 for p in 0 4; do echo $gov > $C/policy$p/scaling_governor; done
 sh "$d/stress.sh" "0 1 2 3 4 5 6 7" 100000 > /tmp/thermal.stress &
 sp=$!
@@ -22,4 +24,4 @@ done
 for p in 0 4; do echo powersave > $C/policy$p/scaling_governor; done
 touch /tmp/stress.stop; wait $sp; rm -f /tmp/stress.stop
 echo "$(tail -1 /tmp/thermal.stress | sed 's/ tmax=.*//') gov=$gov tmax=$tmax backstop=$backstop"
-for p in 0 4; do echo userspace > $C/policy$p/scaling_governor; echo 768000 > $C/policy$p/scaling_setspeed; done
+for p in 0 4; do echo $prev > $C/policy$p/scaling_governor; done

@@ -37,6 +37,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | NFC | not started | Verify chip/bus from ACPI/W10M |
 | Cameras (20 MP PureView + front + triple-LED flash) | not started | CCI / CAMSS / flash controller |
 | Modem & GPS (MSM8994 MSS) | not started | Verify firmware/MBN from MainOS |
+| CPU frequency scaling & thermal | **done (Linux)** | Both clusters 384/768/1536 MHz with schedutil (own cluster clock driver, patch 0010) and TSENS throttling (MSM8994 added to mainline TSENS, patch 0011); full 8-core load holds 80–85 °C. Higher clocks need PLL reprogramming (#19) |
 | Suspend (`s2idle`) | not started | Test under plain Linux first, then Android |
 
 ---

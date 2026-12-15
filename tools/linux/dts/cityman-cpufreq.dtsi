@@ -25,22 +25,10 @@
 	};
 };
 
-/ {
-	/* Bring-up only: sysfs min/max_microvolts handles to test the rails by hand. */
-	apc0-vreg-test {
-		compatible = "regulator-virtual-consumer";
-		default-supply = <&cityman_apc0_vreg>;
-	};
-
-	apc1-vreg-test {
-		compatible = "regulator-virtual-consumer";
-		default-supply = <&cityman_apc1_vreg>;
-	};
-};
 
 /*
- * Cluster clocks: driver clk-cpu-8994 (patch 0010), built as a module for bring-up, so
- * nothing below does anything until it and cpufreq-dt are insmod'ed by hand.
+ * Cluster clocks: driver clk-cpu-8994 (patch 0010), with cpufreq-dt. Both were tested as
+ * modules first and are built in since 15 Dec evening.
  * Rates are the UEFI PLL0 VCO (1536 MHz) and its /2 and /4 post-divider outputs.
  * The A53 L2CCC (0xf900d000) is also inside the APCS mailbox node; the driver maps it
  * without claiming it.

@@ -615,3 +615,7 @@ All register access is `devmem` from the Linux shell; register maps from the dow
   - The A57 dropped to 384/768 MHz first, then both clusters settled at 768 MHz (cooling state 1/1).
   - **284 hashes, all correct.** The 95 °C backstop never fired.
   - Next steps: 100 ms idle polling (or the uplow IRQ) against the first-second overshoot; build the drivers in; default governor schedutil.
+- **Built in** (`CPUFREQ_DT`, `QCOM_CLK_CPU_8994`, `QCOM_TSENS`, `NVMEM_QCOM_QFPROM` = y; default governor schedutil; the `regulator-virtual-consumer` test handles removed, so cpufreq-dt is the only user of S8/S11; idle polling 100 ms): vmlinuz `ef9c1a84…`, dtb `b6c234a2…`. `efiesp-cityman-dvfs.bin` `595ef650e6b447abefe2066497a616b2aa3b736b5db37d55d8a49a0b784d2d75`, written from Linux 17:48:05 and verified (battery register `0xd0`, about 81 %), up 17:49:01.
+  - At boot: `clk-cpu-8994` probes at 0.43 s, TSENS at 0.66 s, and both policies come up under schedutil.
+  - In the first ~55 s both clusters spent 94 % of the time at 384 MHz. `mhz` under load: CPU0 1534 MHz, CPU4 1534 MHz.
+- **17:49:46 schedutil + throttling, 60 s, all 8 CPUs under SHA-256 stress:** 65 → 75 → 80 → 87 °C in the first 3 s, then 80–85 °C (A57 mostly 384 MHz, A53 768–1536 MHz). **281 hashes, all correct**, no backstop, schedutil restored afterwards.
