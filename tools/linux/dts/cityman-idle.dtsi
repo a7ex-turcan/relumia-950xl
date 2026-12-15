@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman (Lumia 950 XL, MSM8994): CPU idle states through PSCI (#19).
+ *
+ * PSCI here is the Qualcomm EL2 hypervisor (ACPI FADT: "Must use HVC for PSCI"; the
+ * Windows 10 Mobile PEP does not use it). Its Psci_CpuSuspend (read from the HYP partition
+ * of this unit's backup) accepts, in the original StateID format:
+ *   0x00000002  StateID 2, standby:     core SAW mode 1, which is the downstream
+ *                                        "retention" SPM sequence (read back live from
+ *                                        SAW index 0 on CPU0-3)
+ *   0x00010003  StateID 3, power down:  core SAW mode 2 (downstream "pc" sequence), then
+ *                                        TZ TERMINATE_PC with flag = bits 15:8 = 0,
+ *                                        i.e. L2 stays on (downstream "standalone_pc")
+ * and refuses anything else with INVALID_PARAMETERS. There is no cluster level: the L2 and
+ * CCI SAWs read back unconfigured (CFG = CTL = 0), so L2 never collapses with these.
+ *
+ * Latencies are the downstream angler msm8994-v2-pm.dtsi values (latency-us split into
+ * entry/exit); min-residency is the break-even of its energy model against the next
+ * shallower state:
+ *   A53: retention vs WFI 0.3 ms, standalone PC vs retention 31 ms
+ *   A57: retention vs WFI 0.54 ms, standalone PC vs retention 4.5 ms
+ * Downstream uses the broadcast timer for all three, hence local-timer-stop (the
+ * broadcast device is arch_mem_timer at f9020000).
+ *
+ * Tested switched off first (linux,bringup-disabled, patch 0012) and enabled per CPU by hand,
+ * then under a bursty SHA-256 load (36,657 entries in 60 s, no bad hash): on by default since
+ * 15 Dec. Give any new, untried state linux,bringup-disabled first.
+ */
+
+/ {
+	cpus {
+		idle-states {
+			entry-method = "psci";
+
+			cityman_a53_ret: cpu-ret-a53 {
+				compatible = "arm,idle-state";
+				idle-state-name = "retention";
+				arm,psci-suspend-param = <0x00000002>;
+				entry-latency-us = <40>;
+				exit-latency-us = <60>;
+				min-residency-us = <300>;
+				local-timer-stop;
+			};
+
+			cityman_a53_spc: cpu-spc-a53 {
+				compatible = "arm,idle-state";
+				idle-state-name = "standalone-power-collapse";
+				arm,psci-suspend-param = <0x00010003>;
+				entry-latency-us = <150>;
+				exit-latency-us = <250>;
+				min-residency-us = <31000>;
+				local-timer-stop;
+			};
+
+			cityman_a57_ret: cpu-ret-a57 {
+				compatible = "arm,idle-state";
+				idle-state-name = "retention";
+				arm,psci-suspend-param = <0x00000002>;
+				entry-latency-us = <50>;
+				exit-latency-us = <70>;
+				min-residency-us = <540>;
+				local-timer-stop;
+			};
+
+			cityman_a57_spc: cpu-spc-a57 {
+				compatible = "arm,idle-state";
+				idle-state-name = "standalone-power-collapse";
+				arm,psci-suspend-param = <0x00010003>;
+				entry-latency-us = <175>;
+				exit-latency-us = <300>;
+				min-residency-us = <4500>;
+				local-timer-stop;
+			};
+		};
+	};
+};
+
+&CPU0 { cpu-idle-states = <&cityman_a53_ret &cityman_a53_spc>; };
+&CPU1 { cpu-idle-states = <&cityman_a53_ret &cityman_a53_spc>; };
+&CPU2 { cpu-idle-states = <&cityman_a53_ret &cityman_a53_spc>; };
+&CPU3 { cpu-idle-states = <&cityman_a53_ret &cityman_a53_spc>; };
+&CPU4 { cpu-idle-states = <&cityman_a57_ret &cityman_a57_spc>; };
+&CPU5 { cpu-idle-states = <&cityman_a57_ret &cityman_a57_spc>; };
+&CPU6 { cpu-idle-states = <&cityman_a57_ret &cityman_a57_spc>; };
+&CPU7 { cpu-idle-states = <&cityman_a57_ret &cityman_a57_spc>; };

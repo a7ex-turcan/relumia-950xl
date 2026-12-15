@@ -619,3 +619,39 @@ All register access is `devmem` from the Linux shell; register maps from the dow
   - At boot: `clk-cpu-8994` probes at 0.43 s, TSENS at 0.66 s, and both policies come up under schedutil.
   - In the first ~55 s both clusters spent 94 % of the time at 384 MHz. `mhz` under load: CPU0 1534 MHz, CPU4 1534 MHz.
 - **17:49:46 schedutil + throttling, 60 s, all 8 CPUs under SHA-256 stress:** 65 → 75 → 80 → 87 °C in the first 3 s, then 80–85 °C (A57 mostly 384 MHz, A53 768–1536 MHz). **281 hashes, all correct**, no backstop, schedutil restored afterwards.
+
+### 15 Dec — CPU idle through the hypervisor's PSCI (#19)
+
+- **What Windows does** (Windows; `QCpep8994.sys` and `hal.dll` taken from MainOS in the eMMC backup, read only): the PEP's idle table (`NIDL`) has core C1/C2D/C3, L2 D2D/D3, CCI E1/E3 and a platform XO mode. The PEP programs the SAWs itself (strings `cpu_vdd0.retention`, `power_collapse`, `l2_cache_0.dormant` …) and enters with the legacy TZ call `SCM_SVC_BOOT`/`TERMINATE_PC` (r0 = `0x402000`, its only SMC besides one generic wrapper). It never uses PSCI for idle.
+- **Who implements PSCI for Linux** (ACPI + backup): FADT says "PSCI compliant, must use HVC", and mainline's `msm8994.dtsi` uses `method = "hvc"`. So PSCI is the Qualcomm EL2 hypervisor (HYP partition, ELF64 AArch64, with debug strings such as `Psci_CpuSuspend`, `Calling SPM lib to set CPU%u to powerState:%u`). Its CPU_SUSPEND, disassembled:
+  - `power_state & 0xff` is the StateID and bit 16 the type. **StateID 2 with standby type** sets core SAW mode 1, enables it and returns. It is gated on a register at `0xfd4a8000` not reading `0x000b0100`.
+  - **StateID 3 or 4 with power-down type** saves the entry point, sets core SAW mode 2, then calls TZ `TERMINATE_PC` (legacy `0x402000` or SMCCC `0x02000102`) with flag = `power_state` bits 15:8. A fall-through returns.
+  - Anything else gets INVALID_PARAMETERS. There is no affinity level and no cluster coordination. CPU_OFF uses SAW mode 3 the same way.
+- **SAW state read live** (`devmem`, read only):
+  - Every SAW is v3.0 (`0x30000000`).
+  - The A53 L2 SAW (`f9012000`), A57 L2 SAW (`f9013000`) and CCI SAW (`f9065000`) all read CFG = CTL = 0, i.e. unconfigured, so L2 cannot collapse.
+  - The per-core SAWs hold, byte for byte, the downstream angler `msm8994-v2-pm.dtsi` sequences, loaded by the hypervisor. A53 cores: `cmd-ret` at index 0, `cmd-pc` at 31, then a PC variant; their SAWs are disabled (WFI). A57 cores: the SAW is enabled at index 0 (a WFI sequence).
+  - So `0x00000002` is downstream "retention" and `0x00010003` is downstream "standalone_pc" (TZ flag 0 = L2 on).
+- **Kernel:**
+  - Patch 0012 (bring-up only): an idle state with `linux,bringup-disabled` registers with `CPUIDLE_FLAG_OFF`.
+  - `cityman-idle.dtsi`: retention and standalone power collapse for both clusters. Latencies come from downstream; min-residency is the break-even in downstream's energy model (A53 0.3 ms / 31 ms, A57 0.54 ms / 4.5 ms). Every state has `local-timer-stop`; the broadcast device is `arch_mem_timer`.
+  - Config: `CPU_IDLE`, menu + TEO, `ARM_PSCI_CPUIDLE`, `HOTPLUG_CPU`, soft-lockup and hung-task detectors.
+  - Images: vmlinuz `eeb67a61…`, dtb `0b193541…`. `efiesp-cityman-idle.bin` `8260dd2b608e5756a639b51b9f08959bdff59a0aee48f7e02ad5bf5183814ffa`, written from Linux 18:09:25 and verified (battery register `0xca`, about 79 %), up 18:10:21. `psci_idle` registered with the menu governor, with both new states off on every CPU.
+- 18:10:34 soft-lockup, RCU-stall and hung-task panics armed (`tools/phone/idle-test.sh panics`). **CPU hotplug:** CPU7 off and on ("psci: CPU7 killed (polled 0 ms)", booted again, `mhz` 1534 MHz), then 20 off/on cycles each on CPU7, CPU3 and CPU5. All clean.
+- **Idle states, enabled step by step** (`idle-test.sh on`; 10 s each):
+
+  | Time | Step | Result |
+  |---|---|---|
+  | 18:11:05 | Retention on CPU3 | 176 entries, 0 rejected, 9987 ms resident |
+  | 18:11:23 | Retention on CPU0–2, then CPU4–7 | 200–360 entries per CPU, 0 rejected |
+  | 18:11:49 | Power collapse on CPU3 | 44 entries, 0 rejected, 8.7 s resident, about 200 ms per sleep |
+  | 18:12:06 | Power collapse on CPU0–2 | CPU0 had 2 of 67 rejected (interrupts arriving during entry; the hypervisor returns and Linux carries on) |
+  | 18:12:22 | Power collapse on CPU4–7 | 28–55 entries per CPU, 0 rejected |
+
+  A rejected count of 0 means every entry resumed through `cpu_resume`, i.e. a real context loss. Linux turns a power collapse that falls through into an error.
+- **18:12:55 bursty integrity load** (`tools/phone/burst.sh 60 15000`: one worker per CPU, SHA-256 of 1 MiB then sleep 15 ms, under schedutil): **36,657 retention or power-collapse entries in 60 s, 7,754 hashes, 0 bad.** Thousands of cpufreq transitions ran alongside. Peak 68 °C.
+- **18:14:13 idle A/B** (detached, nothing else running, screen on): 60 s settling then 120 s sampled per phase, as the mean of the 8 CPU zones. **Idle states on: 51.2 °C mean (52.0 → 50.7, still cooling from the burst test). WFI only: 52.6 °C (52.5 → 52.5).** That is about 1.4 °C lower at idle. The gain is modest because L2/CCI never collapse (no cluster level in the hypervisor's PSCI), the A57 cores already clock-gate through their SAW in WFI, and the lit screen dominates.
+- **On by default** (the `linux,bringup-disabled` flags removed from the DT; patch 0012 stays for future states): vmlinuz `ff0d7ce9…`, dtb `c6a28783…`. `efiesp-cityman-idle-on.bin` `a2719fff3881beb23aea06be9e829f57a9e5975ddaa8b4b08df318550d839631`, written from Linux 18:21:24 and verified, up 18:22:19.
+  - At boot USB, touch, the cluster clocks and schedutil all come up as before, with no lockup or stall messages.
+  - In the first ~30 s each CPU spent 19–25 s in power collapse. CPU0, which takes most interrupts, had 75 of 353 power-collapse entries refused (fall-throughs).
+  - **18:22:37 `burst.sh 60 15000` again: 36,793 idle entries, 7,795 hashes, 0 bad**, peak 67 °C, battery register `0xc4`.

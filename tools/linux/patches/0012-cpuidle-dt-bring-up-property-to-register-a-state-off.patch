@@ -1,0 +1,16 @@
+--- a/drivers/cpuidle/dt_idle_states.c	2026-12-15 16:03:39.378669227 +0000
++++ b/drivers/cpuidle/dt_idle_states.c	2026-12-15 16:03:39.398745872 +0000
+@@ -80,6 +80,13 @@
+ 	if (of_property_read_bool(state_node, "local-timer-stop"))
+ 		idle_state->flags |= CPUIDLE_FLAG_TIMER_STOP;
+ 	/*
++	 * Bring-up aid (cityman, not for upstream): a state marked "linux,bringup-disabled"
++	 * registers switched off (CPUIDLE_FLAG_OFF), so a firmware idle state that was never
++	 * tried on this board is entered only after "echo 0 > .../cpuidle/stateN/disable".
++	 */
++	if (of_property_read_bool(state_node, "linux,bringup-disabled"))
++		idle_state->flags |= CPUIDLE_FLAG_OFF;
++	/*
+ 	 * TODO:
+ 	 *	replace with kstrdup and pointer assignment when name
+ 	 *	and desc become string pointers
