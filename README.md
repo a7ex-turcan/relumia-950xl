@@ -21,14 +21,15 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | Subsystem | Status | Notes |
 |---|---|---|
 | Bootloader unlock (Spec-B) | **done** | Verified live 10 Dec 2026 (`UEFI Secure Boot: Disabled`, 41-partition GPT, `VID_045E`-pinned WPinternals 3.0) |
-| Full eMMC backup (32 GB) | next | Step 4 — mandatory before any write to `MainOS`/`Data` |
+| Full eMMC backup (32 GB) | **done** | Step 4, 15 Dec 2026: raw `mmcblk1` + boot0/1 over Linux RNDIS, SHA-256 matched on phone, stream and readback; ACPI + W10M firmware extracted (`docs/board.md`) |
+| Hardware bus audit | in progress | Step 7 ([#7](https://github.com/a7ex-turcan/relumia-950xl/issues/7)): SPMI map (216 PMIC peripherals), I2C/SPI brought up in PIO mode (BAM DMA probe fails), 7 upstream DT problems listed in `docs/board.md` |
 | Second-stage bootloader / fastboot | in progress | Dual-boot `EFIESP` flashed (default W10M verified live; Vol Up BootShim/`lk2nd`, Vol Down Developer Menu) |
 | Mainline Linux (`arm64`) + USB RNDIS shell | **done** | Step 6, verified live 15 Dec 2026: 6.12 RAM-only boot from `EFIESP` (BootShim), efifb console, 8 CPUs; RNDIS at **SuperSpeed** (USB 2.0 D+/D- path dead on this unit) via MSM8994 QMP USB3 PHY + HD3SS460 lane switch (`172.16.43.1/24`, 56 MB/s) |
 | Display (1440×2560 AMOLED, MDP5/DSI) | not started | `simpledrm` first, real DSI/AMOLED later |
-| Touch | not started | Verify IC & startup delay from ACPI/W10M |
-| Keys & vibration | not started | Power, Vol Up/Down, two-stage camera key, haptics |
+| Touch | not started | Synaptics RMI4 answers on I2C1 `0x4B` (Live 15 Dec), no driver yet |
+| Keys & vibration | in progress | All five keys mapped as input devices (overlay `cityman-keys.dtsi` fixes a stuck volume-up, the focus keycode and the missing volume down); press test pending; haptics peripheral present |
 | GPU (Adreno 430, Freedreno/Mesa) | not started | 64-bit `arm64`, 3 GB RAM |
-| Wi-Fi & Bluetooth | not started | Verify chip (QCA6174 / WCN) from ACPI/W10M |
+| Wi-Fi & Bluetooth | not started | QCA6174: Wi-Fi on PCIe, BT on UART8 (ACPI); firmware extracted from MainOS |
 | USB-C & charging (PMI8994) | not started | **Safety gate:** no charger writes without owner OK |
 | Fuel gauge / battery level | not started | Read-only BMS / FG first |
 | Audio (SLIMbus / WCD9330) | not started | Verify codec & routing from ACPI/W10M |

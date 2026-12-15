@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: hardware keys (issue #7 audit, Live 15 Dec 2026).
+ *
+ * ACPI BTNS (ACPI0011) on this unit maps the keys as: power = PON KPDPWR,
+ * volume down = PON RESIN, volume up = PM8994 GPIO3, camera shutter = GPIO4,
+ * camera auto-focus = GPIO5, all three GPIOs with pull-ups (Windows pin
+ * 0x600 + 8 * (n - 1): 0x610 / 0x618 / 0x620).
+ *
+ * Upstream octagon DT problems seen live:
+ *  - gpio-keys has no pinctrl, so the pins keep the firmware's setup: GPIO3/4
+ *    have a 30 uA pull-up, but GPIO5 has a 10 uA pull-down, reads low, and the
+ *    active-low "Camera Focus" key is held down from boot (auto-repeating).
+ *  - "Camera Focus" is mapped to KEY_VOLUMEUP, so that stuck key is an endless
+ *    volume-up.
+ *  - pm8994_resin (volume down) stays status = "disabled": the octagon dtsi
+ *    fills in the node but never enables it.
+ */
+
+/ {
+	gpio-keys {
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_key_pins>;
+
+		camfocus-key {
+			linux,code = <KEY_CAMERA_FOCUS>;
+		};
+	};
+};
+
+&pm8994_gpios {
+	cityman_key_pins: cityman-keys-state {
+		pinconf {
+			pins = "gpio3", "gpio4", "gpio5";
+			function = PMIC_GPIO_FUNC_NORMAL;
+			input-enable;
+			bias-pull-up;
+			qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_30>;
+			power-source = <PM8994_GPIO_S4>;
+		};
+	};
+};
+
+&pm8994_resin {
+	status = "okay";
+};

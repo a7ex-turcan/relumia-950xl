@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: run the BLSP QUP I2C/SPI controllers in FIFO (PIO) mode.
+ *
+ * Live 15 Dec 2026 (issue #7 audit): both BLSP BAM DMA engines fail to probe
+ * ("bam-dma-engine f9904000.dma-controller: probe with driver bam-dma-engine
+ * failed with error -22", same for f9944000). msm8994.dtsi gives them a
+ * bam_clk, so bam_dma ignores the DT's qcom,num-ees = <4> and reads NUM_EES
+ * from BAM_REVISION instead, which comes back 0 -> bam_init() -EINVAL. Every
+ * QUP I2C/SPI node references these engines in "dmas", so i2c-qup and spi-qup
+ * get -EPROBE_DEFER from dma_request_chan() forever: all six I2C buses and the
+ * UC120 SPI bus stay unprobed, and each retry prints "tx channel not
+ * available". Without "dmas" both drivers fall back to FIFO/block mode, which
+ * is plenty for these low-rate peripherals. Fixing BAM itself is a follow-up.
+ *
+ * (msm8994.dtsi also points blsp1_i2c5 at <&blsp2_dma 20>, <&blsp2_dma 21>,
+ * which looks like a copy of blsp2_i2c5's channels: BLSP1 QUP5 belongs to
+ * blsp1_dma. Moot while DMA is off.)
+ */
+
+&blsp1_i2c1 { /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp1_i2c2 { /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp1_i2c6 { /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp2_i2c1 { /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp2_i2c5 { /delete-property/ dmas; /delete-property/ dma-names; };
+&blsp2_spi4 { /delete-property/ dmas; /delete-property/ dma-names; };
+
+/*
+ * BLSP1 QUP5 (sensor bus: AK09912, ZPA2326, MPU6500) is the one QUP that the
+ * Windows ACPI does not hand to the HLOS: W10M reaches these sensors through
+ * SEN1 (QCOM2495), most likely via the sensor DSP, which would then own this
+ * QUP behind an XPU. An apps-side access at boot could abort and crash-loop
+ * the phone, so it stays off until it is tested on its own.
+ */
+&blsp1_i2c5 { status = "disabled"; };
+
+/*
+ * FAN53526 at IC11 0x6c is the LPDDR 1.1 V supply. CONFIG_REGULATOR_FAN53555
+ * is built in, and once the bus probes its driver would bind and apply the
+ * node's constraints (voltage/ramp writes on the RAM rail). Keep it unbound
+ * during bring-up; its ID registers can still be read through i2c-dev.
+ */
+&vreg_lpddr_1p1 { status = "disabled"; };

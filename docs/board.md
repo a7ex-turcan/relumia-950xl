@@ -14,10 +14,30 @@ No proprietary Windows/Qualcomm/OEM binaries or device identifiers go into this 
 
 ## Buses
 
-ACPI = live `PLAT` `DSDT` (byte-identical to the stock FFU's, verified 15 Dec). Mainline = `msm8994-msft-lumia-octagon-cityman` in 6.12 (+ our overlays). Live = RAM-only 6.12 boot, 15 Dec.
+ACPI = live `PLAT` `DSDT`/`SSDT` (byte-identical to the stock FFU's, verified 15 Dec). Mainline = `msm8994-msft-lumia-octagon-cityman` in 6.12 (+ our overlays in `tools/linux/dts/`). Live = RAM-only 6.12 boot, 15 Dec (`docs/log.md`, issue #7; raw output in gitignored `dumps/audit/`).
 
 | Bus | MMIO (ACPI) | ACPI device | Mainline node | Live (15 Dec) | Devices on bus |
 |---|---|---|---|---|---|
+| BLSP1/BLSP2 BAM DMA | — | — | `dma-controller@f9904000`, `@f9944000` | **probe fails `-22`**: with `bam_clk` present the driver ignores `qcom,num-ees` and reads `NUM_EES` = 0 from `BAM_REVISION`. Upstream, this leaves every QUP I2C/SPI deferred forever | — |
+| I2C1 (BLSP1 QUP1) | `0xF9923000` | `I2C1` QCOM240E | `i2c@f9923000` | **up in PIO mode** (overlay `cityman-blsp-pio`), `i2c-0`; lines idle OK | touch `0x4B` **answers** (RMI4 PDT readable, F34 at top); nothing else on the bus |
+| I2C2 (BLSP1 QUP2) | `0xF9924000` | `I2C2` QCOM240E | `i2c@f9924000` | up (PIO), `i2c-1`; **SDA/SCL (TLMM 6/7) held low**: pull-up rail unpowered, nothing answers | audio amp `0x40` (ACPI `VISA` MSHW1019; DT `ti,tas2552`) |
+| BLSP1 QUP5 | — (**not in ACPI**) | — | `i2c@f9927000` | **kept disabled** (overlay): the one QUP Windows does not own, probably the sensor DSP's, so an apps access could hit an XPU at boot | magnetometer `0x0C` (AK09912), barometer `0x5C` (ZPA2326), accel/gyro `0x68` (MPU6500); Windows reaches them through `SEN1` (QCOM2495) |
+| I2C6 (BLSP1 QUP6) | `0xF9928000` | `I2C6` QCOM240E | `i2c@f9928000` | up (PIO), `i2c-2`; lines idle high, nothing answers | NFC `0x28` (PN547, NAK: needs VEN) |
+| I2C7 (BLSP2 QUP1) | `0xF9963000` | `I2C7` QCOM240E | `i2c@f9963000` | up (PIO), `i2c-3`; **SDA/SCL (TLMM 43/44) held low**: every transfer times out | cap-touch side keys `0x2C` (AD7147), prox/ALS `0x39` (ACPI `APS1` MSHW1016) |
+| IC11 (BLSP2 QUP5) | `0xF9967000` | `IC11` QCOM240E | `i2c@f9967000` | up (PIO), `i2c-4`; lines idle high. **`0x60` answers**; `0x6C` and `0x11` do not | **LPDDR buck FAN53526 at `0x60`** (ID1 `0x81`, ID2 `0x08`, 1.15625 V; the DT says `@6c`, 1.100 V). FM `0x11` (Si4705, held in reset by TLMM93). ACPI `EGP0` MSHW1008 at `0x6C` (unpowered; purpose unknown). ACPI `HDDP` MSHW1007 at `0x38/0x39/0x3D/0x3F/0x40` (SlimPort/DP bridge, unpowered) |
+| SPI10 (BLSP2 QUP4) | `0xF9966000` | `SP10` QCOM240C | `spi@f9966000` | **up (PIO)**: `spi0.0` instantiated, no driver | UC120 = Lattice iCE5LP (ACPI `LICE` MSHW1006) |
+| UART2 (BLSP1) | `0xF991E000` | `UAR2` QCOM2424 | `serial@f991e000` (ttyMSM0) | probed | debug UART |
+| UART8 (BLSP2) | `0xF995E000` | `UAR8` QCOM2424 | `serial@f995e000` (ttyMSM1) | probed (without DMA) | Bluetooth (ACPI `BTH0` → `uart@UAR8`) |
+| SPMI (PMIC arbiter v2) | `0xFC4C0000` | `SPMI` QCOM2404 | `spmi@fc4cf000` | works: **216 peripherals** read across SIDs 0–3 (`dumps/audit/spmi-ids.txt`). **Reading SID 0 peripheral `0x00` resets the SoC**: start sweeps at `0x01`. SID 2 `0xF9`/`0xFA` return `transaction denied` | PM8994 (`PM01`, SIDs 0/1), PMI8994 (`PM02`, SIDs 2/3) |
+| SLIMbus | `0xFE12F000`, `0xFE1AF000` | `SLM1`, `SLM2` | TBD | TBD | WCD9330 codec (Windows `qcslimbus8994`) |
+| PCIe | `0xF8A00000` | `PCI0` PNP0A08 | TBD | TBD | **Wi-Fi QCA6174 is on PCIe** (ACPI), Windows `qcwlan8994.sys` |
+| CCI / CAMSS | `0xFDA0C000`, `0xFDA00000` | `CAMP` QCOM245E | TBD | TBD | rear (`CAMS`), front (`CAMF`), tertiary/iris (`CAMT`) sensors |
+| SDC1 | `0xF9824900` | `SDC1` QCOM24BF | `mmc@f9824900` | **eMMC HS200 (192 MHz actual), 8-bit, 1.8 V, `HBG4a` 29.1 GiB, 40 GPT partitions** | eMMC |
+| SDC2 | `0xF98A4900` | `SDC2` QCOM2466 | `mmc@f98a4900` | microSD UHS DDR50, 4-bit, 1.8 V; card detect PM8994 GPIO7 | microSD |
+| USB3 (DWC3) | `0xF9200000` | `URS0` QCOM24B6 | `usb@f9200000` | **gadget at SuperSpeed** (QMP PHY patch 0502 + HD3SS460 lanes); USB 2.0 path dead on this unit | RNDIS `1D6B:0104` |
+| USB2 HS controller | `0xF9A55000` | `UFN1` QCOM01C0 | TBD | TBD | second (HS-only) controller |
+
+---|---|---|---|---|---|
 | I2C1 (BLSP1 QUP1) | `0xF9923000` | `I2C1` QCOM240E | `i2c@f9923000` okay | probed (no BAM DMA: "tx channel not available") | touch `0x4B` (ACPI `TSC1` + DT `syna,rmi4-i2c`) |
 | I2C2 (BLSP1 QUP2) | `0xF9924000` | `I2C2` QCOM240E | `i2c@f9924000` okay | probed | audio amp `0x40` (ACPI `AUDD`; DT `ti,tas2552`) |
 | BLSP1 QUP5 | — (**not in ACPI**) | — | `i2c@f9927000` okay | probed | magnetometer `0x0C` (AK09912), barometer `0x5C` (ZPA2326), accel/gyro `0x68` (MPU6500). Windows reaches the sensors through `SEN1` (QCOM2495), not this bus |
@@ -43,26 +63,43 @@ ACPI = live `PLAT` `DSDT` (byte-identical to the stock FFU's, verified 15 Dec). 
 
 | Block | Chip | ACPI | Windows 10 Mobile driver / firmware | Linux mainline driver | Upstream DT | Live on this phone |
 |---|---|---|---|---|---|---|
-| SoC | Qualcomm **MSM8994** (4× A57 + 4× A53) | `PEP0` QCOM2425 (power), `TREE` | `QCpep8994.sys`, `QcTree8994.sys` | `msm8994` | `qcom,msm8994` | **8 CPUs online** (`0-7`), no cpufreq yet (single-thread SHA-256 ~16 MB/s) |
-| PMICs | PM8994 + PMI8994 | `PMIC` QCOM2455, `PM01`/`PM02` QCOM2458 | `qcpmic8994.sys`, `qcpmicgpio8994.sys`, `qcpmicapps8994.sys`, `qcspmi8994.sys` | `spmi-pmic-arb`, `qcom-spmi-*` | yes | regmaps readable (debugfs) |
-| Charger | PMI8994 SMBCHG (**owner OK required before any write**) | `PMBT` QCOM2453 (IRQ map) | `qcbattmngr8994.sys`, `qcbattminiclass8994.sys` | none (by design) | no | VBUS seen (USBIN_SRC_DET=1, APSD=SDP); this PC port charges only in W10M |
-| Fuel gauge / battery ID | PMI8994 FG + BIF battery | `BIFA` MSHW1002 | `qcbifbattdrv8994.sys`, `QcBifBattAuth8994.sys`, `qcmipibif8994.sys`; profile `PLAT:/PROVISION/BATTERY.PROVISION` | TBD (read-only first) | no | TBD |
-| Display panel | 1440×2560 AMOLED | `DISP` MSHW1004 (TE TLMM10, reset TLMM78) | `oempanel.sys`, `ColorData.bin` | `simpledrm`/efifb → `msm` MDP5/DSI | **gap** | efifb 1080×1920 console (UEFI GOP) |
+| SoC | Qualcomm **MSM8994** (4× A57 + 4× A53) | `PEP0` QCOM2425 (power), `TREE` | `QCpep8994.sys`, `QcTree8994.sys` | `msm8994` | `qcom,msm8994` | **8 CPUs online** (`0-7`), no cpufreq or cpuidle yet (single-thread SHA-256 ~16 MB/s). Watchdog `qcom_wdt` bound; the `panic=5` reboot came back into Linux on its own 3 times on 15 Dec |
+| PMICs | PM8994 + PMI8994 | `PMIC` QCOM2455, `PM01`/`PM02` QCOM2458 | `qcpmic8994.sys`, `qcpmicgpio8994.sys`, `qcpmicapps8994.sys`, `qcspmi8994.sys` | `spmi-pmic-arb`, `qcom-spmi-*` | yes | **PM8994 v2.0 and PMI8994 v2.0** (REVID). 216 peripherals: PM8994 has 22 GPIOs, 8 MPPs, RTC, PON, VADC, clocks; PMI8994 has 10 GPIOs, 4 MPPs, SMBCHG, FG, haptics `0xC000`, RGB LED `0xD000`, flash `0xD300`, WLED `0xD800/0xD900`, IBB `0xDC00`, LAB `0xDE00` (SID 3). Late regulator cleanup switches off **PMI8994 S2** at ~32 s each boot |
+| Charger | PMI8994 SMBCHG (**owner OK required before any write**) | `PMBT` QCOM2453 (IRQ map) | `qcbattmngr8994.sys`, `qcbattminiclass8994.sys` | none (by design) | no | SMBCHG peripherals present at SID 2 `0x1000`–`0x1600` (ID registers only). VBUS seen (USBIN_SRC_DET=1, APSD=SDP). This PC port charges only in W10M |
+| Fuel gauge / battery ID | PMI8994 FG + BIF battery | `BIFA` MSHW1002 | `qcbifbattdrv8994.sys`, `QcBifBattAuth8994.sys`, `qcmipibif8994.sys`; profile `PLAT:/PROVISION/BATTERY.PROVISION` | TBD (read-only first) | no | FG peripherals present at SID 2 `0x4000`–`0x4400` (ID registers only); no `power_supply` class yet |
+| Display panel | 1440×2560 AMOLED | `DISP` MSHW1004 (TE TLMM10, reset TLMM78) | `oempanel.sys`, `ColorData.bin` | `simpledrm`/efifb → `msm` MDP5/DSI | **gap** | efifb 1080×1920 console (UEFI GOP); LAB/IBB present on PMI8994; WLED present |
 | GPU | Adreno 430 | `GPU0` QCOM246F | `qcdxkm8994.sys`, `qcdx11compiler8994.dll` (no separate microcode file) | `msm` + Mesa `freedreno` | TBD | TBD |
-| Touch | Synaptics RMI4 | `TSC1` MSHW1003, I2C1 `0x4B`, IRQ TLMM77, reset TLMM38 | `SynapticsTouch.sys`, `touch_power.sys` | `rmi4-i2c` | yes | TBD |
-| Keys | power, vol ±, camera; cap-touch side keys | `BTNS` ACPI0011 | `MSGPIOWinPhone.sys`, `HidMessageBroker_*` | `pm8941-pwrkey`/`resin`, `gpio-keys`, `ad7147` | yes | TBD |
-| Hall sensors | cover detection | — | `hall_kmd.sys` | `gpio-hall-sensor` | yes | TBD |
-| Vibration / notification LED | PMI8994 haptics / LED | `HWN0` QCOM24A3, `HWN1` QCOM24A4 | `qchwnhaptics8994.sys`, `qchwnled8994.sys`, `mshwnclx.sys` | TBD | gap | TBD |
-| Sensors | AK09912, ZPA2326, MPU6500, APDS9930 | `SEN1` QCOM2495 (sensor class, no I2C in ACPI) | `wpsensorsclx.sys` | per-chip IIO drivers | yes | TBD |
-| NFC | PN547 | — | (in `MainOS` service stack) | `pn544-i2c` | yes | TBD |
-| FM radio | Si4705 | `FMSL` QCOM24B1, IC11 `0x11`, IRQ TLMM9 | `qcfmsltransport8994.sys` | `si470x` | yes | TBD |
+| Touch | Synaptics RMI4 | `TSC1` MSHW1003, I2C1 `0x4B`, IRQ TLMM77, reset TLMM38 | `SynapticsTouch.sys`, `touch_power.sys` | `rmi4-i2c` | yes | I2C1 `0x4B` **answers**: RMI4 page 0, PDT top = F34 (no driver bound yet) |
+| Keys | power, vol ±, camera; cap-touch side keys | `BTNS` ACPI0011 | `MSGPIOWinPhone.sys`, `HidMessageBroker_*` | `pm8941-pwrkey`/`resin`, `gpio-keys`, `ad7147` | yes | **all five keys mapped; fixed by `cityman-keys.dtsi`** (stuck `KEY_VOLUMEUP` from boot gone, volume down now exists, GPIO3/4/5 pulled up). Press test pending |
+| Hall sensors | cover detection | — | `hall_kmd.sys` | `gpio-hall-sensor` | yes | both report **closed** (TLMM 42/75 read high; DT `ACTIVE_HIGH`, ACPI `HALL` MSHW1015 uses pull-ups → polarity suspect, pending a cover check) |
+| Vibration / notification LED | PMI8994 haptics / LED | `HWN0` QCOM24A3, `HWN1` QCOM24A4 | `qchwnhaptics8994.sys`, `qchwnled8994.sys`, `mshwnclx.sys` | TBD | gap | haptics (PMI8994 SID 3 `0xC000`) and RGB LED (`0xD000`) present |
+| Sensors | AK09912, ZPA2326, MPU6500, APDS9930 | `SEN1` QCOM2495 (sensor class, no I2C in ACPI) | `wpsensorsclx.sys` | per-chip IIO drivers | yes | bus kept disabled (probably DSP-owned; not in ACPI) |
+| NFC | PN547 | — | (in `MainOS` service stack) | `pn544-i2c` | yes | `0x28` does not answer (VEN off) |
+| FM radio | Si4705 | `FMSL` QCOM24B1, IC11 `0x11`, IRQ TLMM9 | `qcfmsltransport8994.sys` | `si470x` | yes | `0x11` does not answer (reset TLMM93 held low) |
 | Wi-Fi | **QCA6174 on PCIe** | `PCI0` | `qcwlan8994.sys`; `qwlan30.bin` (`QCAWPM`), `bdwlan30.bin` | `ath10k_pci` (needs linux-firmware QCA6174 hw3.0 + this unit's board data) | TBD | TBD |
 | Bluetooth | QCA6174 BT over UART8 | `BTH0` QCOM24B2 → `UAR8` | `qcbtuart8994.sys`; `rampatch_tlv_3.0/3.2.tlv`, `nvm_tlv_3.0/3.2.bin` | `hci_uart` + `btqca` | yes (`qcom,qca6174-bt`) | TBD |
-| Audio | WCD9330 over SLIMbus + TAS2552 amp | `ADSP` QCOM242B, `SLM1`/`SLM2`, `AUDD` | `qcaud8994.sys`, `qcauddev8994.sys`, `qcslimbus8994.sys`; `qcadsp8994.mbn`, `qccpe8994.mbn`, 9 × `*_cal_8994.acdb` | `qcom_q6v5_pas` (ADSP), `wcd9335`-family? (verify), `tas2552` | partial | TBD |
+| Audio | WCD9330 over SLIMbus + TAS2552 amp | `ADSP` QCOM242B, `SLM1`/`SLM2`, `AUDD` | `qcaud8994.sys`, `qcauddev8994.sys`, `qcslimbus8994.sys`; `qcadsp8994.mbn`, `qccpe8994.mbn`, 9 × `*_cal_8994.acdb` | `qcom_q6v5_pas` (ADSP), `wcd9335`-family? (verify), `tas2552` | partial | I2C2 lines held low (amp rail off) |
 | Modem & GPS | MSM8994 MSS | `AMSS` QCOM242C, `PILC` QCOM2429, `RPEN` | `qcpil8994.sys`, `qcsubsys8994.sys`, `qcipa8994.sys`, `qcsmd8994.sys`; `qcdsp1v28994.mbn` (MBA), `qcdsp28994.mbn` (modem) | `qcom_q6v5_mss` | TBD | `MODEM_FS1/FS2/FSG/FSC` backed up (unit-unique) |
 | Video codec | Venus | — | `qcvss8994.mbn` | `venus` | TBD | TBD |
 | Cameras | rear 20 MP, front 5 MP, iris IR (tertiary) | `CAMP`, `CAMS`, `CAMF`, `CAMT`, `VFE0`, `JPGE` | `qccam*8994.sys` (core/ISP/platform/sensors/JPEG), `icaros_cam_esp*.sys` | `qcom-camss`, `i2c-qcom-cci` | gap | TBD |
-| Camera flash | rear triple LED (+ tertiary/iris) | `FLHT` QCOM244C (PM02) | `qccamflash8994.sys`, `qccamflashtertiary8994.sys` | TBD | gap | TBD |
-| USB-C | DWC3 + HD3SS460 lane switch + UC120 (Lattice iCE5LP FPGA) | `URS0`, `UFN1` | `qcusbfnss8994.sys`, `QcUsbFnSsFilter8994.sys`, `QcXhciFilter8994.sys`, `typecmux.sys`, `ice5lp_2k.sys` | `dwc3-qcom` + our **0502 QMP USB3 PHY**; UC120 CC driver TBD | partial (+ our overlays) | **SuperSpeed gadget works**; HD3SS460 POL = PMI GPIO8 (high for current orientation), AMSEL = GPIO9 low, EN = GPIO10 high |
-| eMMC | `HBG4a` 32 GB (29.1 GiB) | `SDC1` | `storufs`/`sdport` stack | `sdhci-msm` | yes | HS200, read-only dump at 15.9 MB/s (phone-hash-bound) |
+| Camera flash | rear triple LED (+ tertiary/iris) | `FLHT` QCOM244C (PM02) | `qccamflash8994.sys`, `qccamflashtertiary8994.sys` | TBD | gap | flash LED peripheral present (PMI8994 SID 3 `0xD300`) |
+| USB-C | DWC3 + HD3SS460 lane switch + UC120 (Lattice iCE5LP FPGA) | `URS0`, `UFN1` | `qcusbfnss8994.sys`, `QcUsbFnSsFilter8994.sys`, `QcXhciFilter8994.sys`, `typecmux.sys`, `ice5lp_2k.sys` | `dwc3-qcom` + our **0502 QMP USB3 PHY**; UC120 CC driver TBD | partial (+ our overlays) | **SuperSpeed gadget works**; HD3SS460 POL = PMI GPIO8 (high for current orientation), AMSEL = GPIO9 low, EN = GPIO10 high. UC120 on SPI10 (`spi0.0`, bus up, no driver) |
+| eMMC | `HBG4a` 32 GB (29.1 GiB) | `SDC1` | `storufs`/`sdport` stack | `sdhci-msm` | yes | HS200 (200 MHz requested, 192 MHz actual), 8-bit, 1.8 V; read-only dump at 15.9 MB/s (phone-hash-bound) |
 | microSD | slot | `SDC2` | — | `sdhci-msm` | yes | DDR50 30 GB card, FAT mount for logs |
+
+---
+
+## Upstream DT problems found live (15 Dec, issue #7)
+
+Each one was seen on this phone (Live) and cross-checked against ACPI where possible. Our overlays in `tools/linux/dts/` work around them for bring-up; they are candidates for upstream fixes.
+
+1. **BLSP BAM DMA engines never probe** (`msm8994.dtsi`). They have `bam_clk` + `qcom,controlled-remotely` + `qcom,num-ees`, but with a clock present `bam_dma` skips the DT values and reads `NUM_EES` from `BAM_REVISION`, which is 0 here → `-EINVAL`. Every QUP I2C/SPI node lists them in `dmas`, so **no I2C or SPI bus comes up at all** (endless `-EPROBE_DEFER`, "tx channel not available"). Workaround: `cityman-blsp-pio.dtsi` drops `dmas` (FIFO mode).
+2. `blsp1_i2c5` (BLSP1 QUP5) points its `dmas` at `blsp2_dma` 20/21 (msm8994.dtsi); it belongs to `blsp1_dma`.
+3. **LPDDR buck**: the octagon DT has `fan53526a@6c` fixed at 1.100 V. The chip answers at **`0x60`** (FAN53526, rev 08), and the firmware runs it at **1.15625 V**. With the address fixed, the built-in driver would cut the RAM rail by 56 mV. The `0x6C` address is a different ACPI device (`EGP0`). Kept disabled.
+4. **Camera focus key** (PM8994 GPIO5) is mapped to `KEY_VOLUMEUP`, and `gpio-keys` has no pinctrl, so GPIO5 keeps a firmware pull-down, reads low, and the key is **held from boot** (endless volume-up). ACPI `BTNS` specifies pull-ups on GPIO3/4/5. Fixed in `cityman-keys.dtsi`.
+5. **Volume down** (`pm8994_resin`) is filled in by the octagon dtsi but left `status = "disabled"`. Enabled in `cityman-keys.dtsi`.
+6. **Hall sensors** are `GPIO_ACTIVE_HIGH` with no pull, while ACPI `HALL` puts both on pull-ups; both read "closed". Probably inverted (pending a check with and without a cover).
+7. The pm8994/pmi8994 SPMI regulator nodes and the RPM-SMD regulators both register the same rails (two drivers able to drive one rail). Regulator late cleanup switches off PMI8994 S2 (GFX) at ~32 s.
+
+Not bugs, but traps on this unit: reading SPMI SID 0 peripheral `0x00` resets the SoC; the cityman DT has no `gpio-reserved-ranges`, yet reading all 146 TLMM pins is safe here.
+
