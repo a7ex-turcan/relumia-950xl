@@ -923,3 +923,20 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - 09:52:46–09:52:49 written from Linux with `write_efiesp.py --expect-current 7916aaa9…`, read back and verified. Battery soc 214 (84 %), 53 °C.
   - 09:52:55 `reboot -f`; up on **#43** at 09:53:52. At boot: `cpu-spc-a53` enabled and `cpu-spc-a57` disabled.
 - **09:54:02–09:56:42 stress on #43 defaults** (ping alongside): 32 rounds of 16 MB plus small-file bursts, **no hang**. The A53 cores entered power collapse about 11,000 times, the A57 cores 0 times. 58 °C.
+
+## 16 Dec — Light sensor verified; power-key wake (#13, #19)
+
+**Light sensor (APDS-9930), kernel #43:** 09:57:26, recorded every 0.5 s with 0.2 s integration while the owner covered the sensor, then lit it.
+- **Ambient (uptime 236–261):** 23 lux (ch0 154, ch1 34), proximity ~85.
+- **Covered (261–275):** 0 lux (ch0 1), **proximity 1023 (saturated)**.
+- **Flashlight (280–291):** **up to 2,027 lux** (ch0 13,398, ch1 3,022), proximity ~100.
+- **Afterwards:** back to 23 lux.
+
+**Both the light and proximity channels work** with `tsl2772` (apds9930). The earlier flat recordings were timing, as suspected. Not done yet: calibration (the lux scale is the driver's default `apds9930` table) and the interrupt (TLMM 40).
+
+**Power-key wake from s2idle, kernel #43** (sensor modules unloaded; only `pm8916_wdt` loaded with `keep_in_suspend=Y`; the PC pinging throughout):
+- 10:00:15 check: `suspend-test.sh s2idle 15`. It resumed at the alarm (RTC 2013 against 2012) with `wakeup_irq` 26 (`pm8xxx_rtc_alarm`), USB alive after 1 s, feeder restarted. It also works with the A57 cluster in retention instead of power collapse.
+- 10:00:52 `tools/phone/pwrkey-wake-test.sh 25 40` (new): repeated 40 s s2idle cycles that stop at the first resume whose wakeup IRQ is the power key's (IRQ 36, `pm8941_pwrkey`).
+  - Cycles 1 and 2: resumed 1 s after the alarm, `wakeup_irq` 26.
+  - **Cycle 3: the owner pressed the power key ~10:02:24. It resumed 38 s before the alarm, `wakeup_irq` 36, two `pm8941_pwrkey` interrupts (press and release), USB alive after 1 s.**
+- **The power key wakes the phone from s2idle.** Not done yet: the measured power draw in s2idle, and sleeping longer than the PMIC watchdog's 60 s.
