@@ -1200,3 +1200,48 @@ Goal: drop the `mdss_hold` stopgap. Experiments ran with the kernel log streamed
   - **15 blank/unblank cycles** (5, then 10). All 15 came back On. `MDSS_GDSC` was **off** while blanked in 8 samples; the rest were taken before msm's autosuspend ran.
   - No "failed to enable", no secure-config failure, no underrun or timeout.
 - **14:15 — cold boot, official path:** `tools/session-up.sh`, then `tools/display-up.sh`, with no `mdss_hold` anywhere → `card0-DSI-1: connected, 1440x2560`, fbcon on the whole panel, 0 errors.
+
+## 16 Dec — GPU (#9), first try: kernel #56 left the phone without USB
+
+- **Plan.** The Adreno 430, starting from the Lumia 830's GPU route (headless test first, the VRAM carveout, linux-firmware microcode, an Alpine chroot with Mesa). New pieces:
+  - `cityman-gpu.dtsi`:
+    - The GPU node.
+    - `VDD_GFX` for the GX power domain from the RPM's PMI8994 `s2` regulator, as downstream (`pmi8994_s2_corner`) and Windows (`/clk/oxili`) let the RPM run the rail.
+    - The directly controlled SPMI `s2` disabled.
+  - Patch 0025: the RPM `ocmemgx` clock for msm8994.
+  - Patch 0026: a timeout on the A430's SP/TP power-on poll.
+  - `CONFIG_QCOM_OCMEM=m`.
+- **Found while reading the live state (kernel #55):** mainline's `msm8994-msft-lumia-octagon.dtsi` registers PMI8994 S2 (`VDD_GFX`) as a directly controlled SPMI regulator with no consumer. So at every boot Linux wrote it (`s2: Bringing 760000uV into 980000-980000uV`), and at 32 s switched it off as unused (`s2: disabling`), behind the RPM's back. It reads `disabled` at 1105 mV afterwards.
+- Kernel **#56** (vmlinuz `7bec2bf5…`, dtb `1b8dca73…`) → `efiesp-cityman-gpu1.bin` (sha256 `47e27737…`, from `display2`: only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` present). Battery 94 %. **14:37:42–14:37:44 written** with `--expect-current d1e8fabb…`, read back and verified. 14:37:54 reboot.
+- **14:38:00 the phone dropped off USB and never came back** (no RNDIS after 7 min). Desk camera: the init's status page (about 30 lines) on efifb, too small to read at this distance. So userspace probably runs, without a USB link.
+- **Cause** (the owner's photo of the status page: `qcom_rpm_smd_regulator …regulators-0: l13: devm_regulator_register() failed, ret=-517`, dwc3 and the QMP PHY "deferred probe pending", `rndis: setup failed`):
+  - 980 mV cannot be set on the RPM driver's `pmi8994_hfsmps` ranges (350 mV + 12.5 mV steps up to 1350 mV, then 25 mV steps). So `s2` failed to register. With it the whole PMI8994 RPM regulator device failed, including `s1` and the boost-bypass that PM8994's regulators hang off.
+  - PM8994's regulators (`l13` …) then deferred for ever: no supplies for the USB PHYs and the SD card. No SD log was written for #56.
+- **Recovery:** the owner force-reset the phone (Volume Down + Power) three times; the first two times the boot menu's default (Linux) ran again. On the third, Windows Loader: W10M up at 15:01:54, the watcher (`flash-femto-when-ready.ps1 -Image efiesp-cityman-display2.bin`) wrote `display2` with WPinternals from 15:02:41 to 15:03:29 (exit 0), Linux #55 up at 15:04:22.
+- **The rail by hand on #55** (`tools/phone/kmod/rpm_probe`, new: raw RPM requests for PMI8994 S2 (`smpb` 2) and the GPU/OCMEM RPM clocks):
+  - **A voltage request (`uv`) for S2 resets the whole phone at once**, even a valid 975 mV (15:05:17, and 15:06:25 alone). The RPM runs S2 by corner; Linux must never send it a voltage. So kernel #57 (an RPM `s2` regulator at 975 mV, built, never flashed) would have reset-looped.
+  - Accepted (return 0, phone fine): corner (`corn`) 1, 3, 4, 5; enable (`swen`) 0 and 1; the RPM GPU clock (`gfx3d`, clk2 id 1) at 150 and 27 MHz; the RPM `ocmemgx` clock (clk2 id 2) at `INT_MAX`, patch 0025's boot handoff value (15:09:34).
+  - The SPMI read-back of S2 never changes (`disabled`, 1105 mV), whatever the RPM was asked. It does not show the RPM's control.
+
+## 16 Dec — GPU (#9): GMEM from OCMEM, the GPU powers up; its first memory fetch resets the phone
+
+- **Kernel #58** (vmlinuz `7f363d20…`, dtb `13b0e447…`): `cityman-gpu.dtsi` without any S2 regulator (Linux leaves the rail to the RPM), the SPMI `s2` still disabled, the GPU at 150 MHz at most. → `efiesp-cityman-gpu3.bin` (sha256 `1f699e3b…`, from `display2`, only `vmlinuz.efi` and `cityman.dtb` differ). 15:17:47 written with `--expect-current d1e8fabb…`, verified; up at 15:18:50. No more `s2: disabling`.
+- **15:19 `display-up.sh`** (now also loads `ocmem.ko`; msm with `allow_vram_carveout=1`): the panel comes up and msm binds the GPU (`4.3.0.2: no IOMMU, fallback to VRAM carveout!`), but `Cannot look up sram phandle`. `a4xx_gpu_init()` looks for OCMEM on the DRM device (the display controller), not on the GPU: **patch 0027** (a3xx already does it right).
+- **15:21:40 reset** right after `msm_gpu_init`, with 0027's `msm.ko`: OCMEM's first allocation. Mainline's `OCMEM_REG_PSGSC_CTL(i)` steps 1 byte instead of 4 (downstream: `0x3c + 4 * i`), so region 1's power state went to `0x3d`, an unaligned 32-bit write to device memory, which faults on arm64: **patch 0028**.
+- **15:25 with 0028:** `ocmem: could not lock: -5`; msm then fails the whole bind, display included.
+  - `tools/phone/kmod/ocmem_lock` (new): TrustZone answers **every** OCMEM lock with its generic error: the GPU's 1.5 MB in either mode, 512 KB, 2 MB, the video client, unlock first. `restore_sec_cfg(OCMEM = 5)` returns 0.
+  - `tools/phone/kmod/ocmem_regs` (new): after `ocmem.ko`'s probe, OCMEM reads `HW_VERSION 0x10060000`, regions 0–2 `CORE_ON` (`0x2222`), region 3 off, `REGION_MODE_CTL` 0, graphics MPU 0–0. **15:28:57 a write of the graphics MPU window reset the phone.** 15:30, without `ocmem.ko` (so no `restore_sec_cfg`), **even a read of OCMEM's registers reset it**.
+  - **Windows' `qcocmem8994.sys`** (from the backup's MainOS, disassembled, kept in `dumps/`) makes no TrustZone call. It reads the ACPI `OMEM.MEMI` package (4 regions, base `0xFEC00000`, graphics MPU 0 to `0x180` pages, and a last field, 1 here). With that field set it never writes `REGION_MODE_CTL` or the graphics MPU. The firmware sets them up at boot; the OS only powers the macros.
+  - **Patch 0029:** a DT property `qcom,static-config` for such firmware: keep the probe's `restore_sec_cfg`, power the macros, no lock call, no MPU or region mode writes. `&ocmem { qcom,static-config; }` in `cityman-gpu.dtsi`.
+- **Kernel #61** (the module-only builds count too) → `efiesp-cityman-gpu4.bin` (sha256 `66ccf176…`, from `display2`, same two files differ, 156 files, `SbcpFlightPolicy.p7b` present). 15:33:53 written with `--expect-current 1f699e3b…`, verified; up at 15:34:55. **15:35 `display-up.sh`: display up, the GPU bound, its 1.5 MB GMEM allocated from OCMEM**, no TrustZone call.
+- **15:35:55 first GPU power-up** (rail voted by hand, `rpm_probe s2_corn=4 s2_en=1`; `tools/gpu-up.sh NOGL=1` pushes the microcode and opens the render node): **reset about 1 s after `loaded qcom/a420_pm4.fw`**, nothing more in the log.
+- **15:38–15:44 msm's power-up by hand, one step at a time** (`tools/phone/kmod/gpu_probe`, new, a 300 ms pause after each printed step so the log stream gets it out):
+  - The OXILI CX and GX power domains read on (`GDSCR 0xa0282000`); all four clocks enable.
+  - **The RPM clock trap:** an RPM clock ignores `set_rate` while it is off, and its starting rate is `INT_MAX`. msm sets the OPP rate *before* enabling its clocks, so it really asks the RPM for its highest GPU clock. Set after the enable, 150 MHz sticks. Still to fix.
+  - At 150 MHz and at the RPM's maximum alike: `RBBM_HW_VERSION 0x00010011`, `POWER_CNTL_IP 0x00778001`; writing `0x778000` (msm's `a4xx_pm_resume`) powers SP/TP on at once (`POWER_STATUS 0x00140003`).
+- **15:47 a trace build of `msm.ko`** (temporary, a print and 300 ms pause at each stage; built by `tools/gpu/trace-msm/`): every stage of `a4xx_hw_init` passes (VBIF, RBBM, GMEM base, clock gating, CP protection, interrupt mask, ring buffer, PM4 and PFP microcode, ME start). **The reset comes in `a4xx_me_init`: the first time the GPU itself reads memory**, its ring buffer in the DDR carveout (`0xd4e00000`). 15:56 the same with `panic_on_oops` 0: a hard reset with no oops, so no CPU fault.
+- **The GPU's SMMU** (ACPI `MMU3` at `0xFDB10000`, 3 context banks, `XPUE` 1; downstream's `kgsl_iommu`, secure ID 18) with all the GPU clocks on:
+  - A read of its global `CR0` reset the phone (15:48:59, 15:51:58). `restore_sec_cfg(18)` returns -22 (unknown to this TrustZone); a read after it reset too (15:50:07). Context bank 0's `SCTLR` (`0xfdb18000`) also reset it (15:53:36).
+  - **15:54:44 with `panic_on_oops` 0: `synchronous external abort` (ESR `0x96000010`), and the phone survives.** So every register of this SMMU is closed to the OS. The Lumia 830's same-family SMMU was open (its global space read `CR0 1`, bypass).
+  - Windows' `qcsmmu8994.sys` makes no SMC or HVC call: MMIO only. It reads the ACPI methods `PTCA`, `AGPA`, `XPUE`, `VRTO`, `CTXI`, `OFFI` and `S2CB`. With `XPUE` set and a flagged bank (MMU3's `CTXI` flags bank 2) it takes a mode of its own (not yet read). The power engine `QCpep8994.sys` makes no `restore_sec_cfg` call.
+- **State:** the display path with the GPU bound is safe (`display-up.sh`). **Do not put the A420 microcode in the firmware path** (`tools/gpu-up.sh`): msm then powers the GPU up at the next open of a DRM file, and its first fetch resets the phone. Next: how Windows gets MMU3 working (the `XPUE` mode of `qcsmmu8994.sys`), then the GPU rail through `rpmpd` and the RPM clock order.

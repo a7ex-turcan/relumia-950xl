@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): the Adreno 430 GPU (#9). msm8994.dtsi has no GPU node.
+ *
+ * Power: the RPM owns the GPU's rail (VDD_GFX, PMI8994 S2+S3, corner-managed) and its core
+ * clock (gfx3d_clk_src, an RPM clock), as downstream and Windows (/clk/oxili) show. Linux
+ * leaves S2 to it entirely (16 Dec, kernel #55, by hand with tools/phone/kmod/rpm_probe):
+ *  - a voltage ("uv") request for S2 makes the RPM reset the whole phone at once, so no RPM
+ *    voltage regulator for it (kernel #56 also lost USB to an invalid 980 mV there, which
+ *    took down the PMI8994 RPM regulator device and the boost-bypass PM8994's LDOs use);
+ *  - corner ("corn") and enable ("swen") requests are accepted, the rpmpd way.
+ * msm8994-msft-lumia-octagon.dtsi has S2 as a directly controlled SPMI regulator ("vdd_gfx")
+ * with no consumer: Linux set it to 980 mV at boot and switched it off as unused 32 s later,
+ * behind the RPM's back. Disabled here: S2 stays as UEFI and the RPM leave it (on at boot).
+ *
+ * GMEM is 1.5 MB of OCMEM (msm8994.dtsi's gmu_sram, OCMEM's "graphics" partition
+ * downstream); OCMEM's RPM clock needs patch 0025 (the RPM accepts its requests, checked
+ * by hand first). TrustZone here refuses OCMEM lock calls and guards the graphics MPU
+ * window, which it set up at boot, as Windows' driver expects (ACPI OMEM.MEMI): Linux only
+ * powers the macros (qcom,static-config, patch 0029).
+ *
+ * No IOMMU: msm needs allow_vram_carveout=1 (display-up.sh), and without it the GPU fails to
+ * bind and takes the display down with it. The GPU powers up and its registers answer, but
+ * its first memory fetch resets the phone: its SMMU (ACPI MMU3, 0xfdb10000) is closed to the
+ * OS on this firmware (every register access is an external abort), so never give msm the
+ * A420 microcode until that is solved (tools/gpu-up.sh refuses). Nothing votes VDD_GFX yet
+ * (bring-up: tools/phone/kmod/rpm_probe s2_corn=4 s2_en=1). Clocks and levels from the
+ * downstream msm8994(-v2) GPU DT (27-600 MHz); 150 MHz at most until the rail's voltage at
+ * each clock is known.
+ */
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&pmi8994_spmi_regulators {
+	status = "disabled";
+};
+
+&ocmem {
+	qcom,static-config;
+};
+
+&soc {
+	gpu: gpu@fdb00000 {
+		compatible = "qcom,adreno-430.2", "qcom,adreno";
+		reg = <0xfdb00000 0x40000>;
+		reg-names = "kgsl_3d0_reg_memory";
+
+		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "kgsl_3d0_irq";
+
+		clocks = <&mmcc OXILI_GFX3D_CLK>,
+			 <&mmcc OXILICX_AHB_CLK>,
+			 <&mmcc OXILI_RBBMTIMER_CLK>,
+			 <&mmcc MMSS_S0_AXI_CLK>;
+		clock-names = "core", "iface", "rbbmtimer", "mem_iface";
+
+		sram = <&gmu_sram>;
+		/* GX's parent domain is OXILI_CX: both power up together */
+		power-domains = <&mmcc OXILI_GX_GDSC>;
+		operating-points-v2 = <&gpu_opp_table>;
+		#cooling-cells = <2>;
+
+		gpu_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-150000000 {
+				opp-hz = /bits/ 64 <150000000>;
+			};
+
+			opp-27000000 {
+				opp-hz = /bits/ 64 <27000000>;
+			};
+		};
+	};
+};

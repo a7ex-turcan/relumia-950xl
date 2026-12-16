@@ -1,0 +1,33 @@
+From: relumia-950xl
+Subject: [PATCH 0026] drm/msm/a4xx: give up on an A430 whose SP/TP do not power on
+
+a4xx_pm_resume() polls RBBM_POWER_STATUS until SP/TP report power on,
+with no limit: a GPU whose GX rail or power domain did not come up keeps
+a CPU spinning in the resume forever. Wait 10 ms, then report the status,
+undo the resume and fail it.
+---
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+@@ -579,12 +579,21 @@
+ 
+ 	if (adreno_is_a430(adreno_gpu)) {
+ 		unsigned int reg;
++		int tries = 2000;	/* 10 ms */
++
+ 		/* Set the default register values; set SW_COLLAPSE to 0 */
+ 		gpu_write(gpu, REG_A4XX_RBBM_POWER_CNTL_IP, 0x778000);
+ 		do {
+ 			udelay(5);
+ 			reg = gpu_read(gpu, REG_A4XX_RBBM_POWER_STATUS);
+-		} while (!(reg & A4XX_RBBM_POWER_CNTL_IP_SP_TP_PWR_ON));
++		} while (!(reg & A4XX_RBBM_POWER_CNTL_IP_SP_TP_PWR_ON) && --tries);
++
++		if (!tries) {
++			DRM_DEV_ERROR(gpu->dev->dev,
++				      "SP/TP did not power on: RBBM_POWER_STATUS %08x\n", reg);
++			msm_gpu_pm_suspend(gpu);
++			return -ETIMEDOUT;
++		}
+ 	}
+ 	return 0;
+ }

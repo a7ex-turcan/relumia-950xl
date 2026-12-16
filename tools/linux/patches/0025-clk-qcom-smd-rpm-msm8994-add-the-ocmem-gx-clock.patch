@@ -1,0 +1,21 @@
+From: relumia-950xl
+Subject: [PATCH 0025] clk: qcom: smd-rpm: msm8994: add the OCMEM GX clock
+
+msm8994.dtsi's OCMEM node takes its core clock from RPM_SMD_OCMEMGX_CLK,
+but the msm8994 RPM clock table has no such entry, so the clock lookup
+fails and OCMEM cannot probe; the Adreno 430 takes its 1.5 MB of GMEM
+from OCMEM. The downstream 8994 kernel has it (clock-rpm-8994.c:
+ocmemgx_clk, RPM_MEM_CLK_TYPE id 2), as clk-smd-rpm.c's ocmemgx
+definition already is.
+---
+--- a/drivers/clk/qcom/clk-smd-rpm.c
++++ b/drivers/clk/qcom/clk-smd-rpm.c
+@@ -828,6 +828,8 @@
+ 	[RPM_SMD_XO_A_CLK_SRC] = &clk_smd_rpm_branch_bi_tcxo_a,
+ 	[RPM_SMD_GFX3D_CLK_SRC] = &clk_smd_rpm_gfx3d_clk_src,
+ 	[RPM_SMD_GFX3D_A_CLK_SRC] = &clk_smd_rpm_gfx3d_a_clk_src,
++	[RPM_SMD_OCMEMGX_CLK] = &clk_smd_rpm_ocmemgx_clk,
++	[RPM_SMD_OCMEMGX_A_CLK] = &clk_smd_rpm_ocmemgx_a_clk,
+ 	[RPM_SMD_BB_CLK1] = &clk_smd_rpm_bb_clk1,
+ 	[RPM_SMD_BB_CLK1_A] = &clk_smd_rpm_bb_clk1_a,
+ 	[RPM_SMD_BB_CLK1_PIN] = &clk_smd_rpm_bb_clk1_pin,

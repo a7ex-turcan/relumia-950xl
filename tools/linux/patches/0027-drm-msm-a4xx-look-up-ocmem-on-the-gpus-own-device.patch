@@ -1,0 +1,21 @@
+From: relumia-950xl
+Subject: [PATCH 0027] drm/msm/a4xx: look up OCMEM on the GPU's own device
+
+a4xx_gpu_init() passes the DRM device to adreno_gpu_ocmem_init(), which
+looks for the "sram" phandle in that device's node. The DRM device is the
+display controller (here MDP5), whose node has no such property, so the
+lookup fails ("Cannot look up sram phandle", -ENODEV) and is taken as "no
+OCMEM": the A420/A430 runs without GMEM. a3xx_gpu_init() passes the GPU's
+platform device, where the GPU DT node puts "sram"; do the same.
+---
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+@@ -697,7 +697,7 @@
+ 							     a4xx_registers;
+ 
+ 	/* if needed, allocate gmem: */
+-	ret = adreno_gpu_ocmem_init(dev->dev, adreno_gpu,
++	ret = adreno_gpu_ocmem_init(&pdev->dev, adreno_gpu,
+ 				    &a4xx_gpu->ocmem);
+ 	if (ret)
+ 		goto fail;

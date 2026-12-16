@@ -1,0 +1,21 @@
+From: relumia-950xl
+Subject: [PATCH 0028] soc: qcom: ocmem: PSGSC_CTL registers are 4 bytes apart
+
+Each OCMEM region has its own 32-bit PSGSC_CTL register, the macros'
+power states: 0x3c, 0x40, 0x44, ... (the downstream ocmem_core.c's
+PSCGC_CTL_n(x) = OC_PSGSC_CTL + x * 4). OCMEM_REG_PSGSC_CTL() stepped
+1 byte, so update_ocmem() wrote region 1's state with a 32-bit writel
+to 0x3d. On the Lumia 950 XL (MSM8994) the first allocation, the Adreno
+430's GMEM, took an alignment fault there and the phone reset.
+---
+--- a/drivers/soc/qcom/ocmem.c
++++ b/drivers/soc/qcom/ocmem.c
+@@ -92,7 +92,7 @@
+ #define OCMEM_REG_GEN_STATUS			0x0000000c
+ 
+ #define OCMEM_REG_PSGSC_STATUS			0x00000038
+-#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 0x1*(i0))
++#define OCMEM_REG_PSGSC_CTL(i0)			(0x0000003c + 0x4*(i0))
+ 
+ #define OCMEM_PSGSC_CTL_MACRO0_MODE(val)	FIELD_PREP(0x00000007, (val))
+ #define OCMEM_PSGSC_CTL_MACRO1_MODE(val)	FIELD_PREP(0x00000070, (val))

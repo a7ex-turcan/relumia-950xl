@@ -6,7 +6,7 @@ Reusable PC-side helpers for bringing up mainline Linux and LineageOS on the Lum
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install comtypes opencv-python-headless
+.venv\Scripts\python -m pip install comtypes opencv-python-headless capstone pefile
 ```
 
 ## Scripts

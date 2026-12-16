@@ -2,8 +2,11 @@
 # Take the display over from UEFI with mainline msm DRM (#9), BusyBox sh. Safe to run again.
 # Order matters:
 #  1. drm + helpers
-#  2. msm (MDP5 + bonded DSI + 20nm DSI PLL), VRAM carveout from CMA (no IOMMU driver); its
-#     runtime PM really powers MDSS down and up (patches 0023/0024 make that safe here)
+#  2. ocmem (the GPU's GMEM; msm waits for it), then msm (MDP5 + bonded DSI + 20nm DSI PLL +
+#     the Adreno 430), VRAM carveout from CMA (no IOMMU driver); its runtime PM really powers
+#     MDSS down and up (patches 0023/0024 make that safe here). allow_vram_carveout=1: without
+#     an IOMMU the GPU refuses to bind, and msm with it (bring-up only: the GPU can reach all
+#     of RAM). The GPU powers up only once its microcode can be found: tools/phone/gpu-up.sh.
 #  3. panel-microsoft-cityman: binds msm; fbcon moves from efifb to the msm framebuffer
 # Expects the modules in /tmp/t/mod (tools/display-up.sh pushes them). DRM_DEBUG=0x06 for logs.
 M=/tmp/t/mod
@@ -14,7 +17,8 @@ for m in drm drm_kms_helper drm_display_helper drm_exec gpu-sched mdt_loader drm
 	if [ $m = drm ]; then insmod $M/drm.ko debug=${DRM_DEBUG:-0} || exit 1
 	else insmod $M/$m.ko || exit 1; fi
 done
-grep -q '^msm ' /proc/modules || insmod $M/msm.ko vram=${VRAM:-64M} || exit 1
+grep -q '^ocmem ' /proc/modules || insmod $M/ocmem.ko || exit 1
+grep -q '^msm ' /proc/modules || insmod $M/msm.ko vram=${VRAM:-64M} allow_vram_carveout=1 || exit 1
 insmod $M/panel-microsoft-cityman.ko || exit 1
 sleep 2
 for c in /sys/class/drm/card*-DSI-*; do echo "$(basename $c): $(cat $c/status), $(cat $c/modes)"; done
