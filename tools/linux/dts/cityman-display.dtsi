@@ -56,6 +56,36 @@
 		#size-cells = <1>;
 		ranges;
 
+		/*
+		 * The display's SMMU (ACPI MMU0, 0xfd9cc000-0xfd9d6fff), which TrustZone owns like
+		 * the GPU's (cityman-gpu.dtsi, patch 0035): the OS gets non-secure bank 0 only,
+		 * banks 1-2 are secure. No reg: the global space (0xfd9cc000-0xfd9d3fff) is
+		 * TrustZone's. Its restore is MDSS's (secure id 1, patch 0024). Under MDSS so that
+		 * it probes with msm and every resume of it resumes MDSS (and its restore) first.
+		 * The MDP's fetches are privileged and the DSI hosts' command DMA is not, and this
+		 * SMMU keeps the two apart by AP[1]: patch 0036 maps accordingly.
+		 */
+		mdp_iommu: iommu@fd9d4000 {
+			compatible = "qcom,msm8994-iommu", "qcom,msm-iommu-v1";
+			ranges = <0 0xfd9d4000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			#iommu-cells = <1>;
+
+			clocks = <&mmcc MDSS_AHB_CLK>, <&mmcc MDSS_AXI_CLK>;
+			clock-names = "iface", "bus";
+			power-domains = <&mmcc MDSS_GDSC>;
+			qcom,iommu-secure-id = <1>;
+
+			/* mdp_0 (ACPI: GSI 79) */
+			iommu-ctx@0 {
+				compatible = "qcom,msm-iommu-v1-ns";
+				reg = <0x0 0x1000>;
+				interrupt-parent = <&intc>;
+				interrupts = <GIC_SPI 47 IRQ_TYPE_EDGE_RISING>;
+			};
+		};
+
 		mdss_mdp: display-controller@fd901000 {
 			compatible = "qcom,mdp5";
 			reg = <0xfd901000 0x8f000>;
@@ -69,6 +99,9 @@
 				 <&mmcc MDSS_MDP_CLK>,
 				 <&mmcc MDSS_VSYNC_CLK>;
 			clock-names = "iface", "bus", "core", "vsync";
+
+			/* msm maps the DSI hosts' command buffers here too */
+			iommus = <&mdp_iommu 0>;
 
 			ports {
 				#address-cells = <1>;

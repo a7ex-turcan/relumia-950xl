@@ -25,15 +25,15 @@
  * GPU's first memory fetch resets the phone. TrustZone takes that restore only after it got
  * its secure IOMMU page-table pool. The OS owns context banks 0 (gfx3d_user) and 1
  * (gfx3d_priv); bank 2 is TrustZone's. qcom_iommu runs them with patch 0035
- * ("qcom,msm8994-iommu"): the pool at probe, the restore and the banks again after every
- * power-up. Without the SMMU, patch 0031 (qcom,iommu-secure-id on the GPU node) does pool
- * and restore from msm, bank 0 has translation off, and msm runs the GPU from its VRAM
- * carveout (allow_vram_carveout=1). Like downstream, the SMMU sits in the GPU's GX domain
- * (under OXILI_CX) and is clocked by gfx3d and the CX AHB clock. TrustZone gets its pool at
- * msm's first SMMU attach, the GPU's bind (patch 0035), after msm first powered the display
- * up: given at boot, the phone reset at that display power-up in 26 of 33 bring-ups
- * (kernels #65-#75). Patch 0030 keeps msm's register dump out of the SMMU. Nothing in the
- * kernel votes VDD_GFX yet (on at boot;
+ * ("qcom,msm8994-iommu"): the restore and the banks again after every power-up. Without the
+ * SMMU, patch 0031 (qcom,iommu-secure-id on the GPU node) does pool and restore from msm,
+ * bank 0 has translation off, and msm runs the GPU from a VRAM carveout
+ * (allow_vram_carveout=1). Like downstream, the SMMU sits in the GPU's GX domain (under
+ * OXILI_CX) and is clocked by gfx3d and the CX AHB clock. TrustZone gets its pool (one, for
+ * both SMMUs: this and the display's, cityman-display.dtsi) at msm's first SMMU attach, the
+ * GPU's bind (patch 0035), after msm first powered the display up: given at boot, the phone
+ * reset at that display power-up in 26 of 33 bring-ups (kernels #65-#75). Patch 0030 keeps
+ * msm's register dump out of the SMMU. Nothing in the kernel votes VDD_GFX yet (on at boot;
  * display-up.sh and gpu-up.sh vote it by hand, rpm_probe s2_corn=4 s2_en=1). Clocks and
  * levels from the downstream msm8994(-v2) GPU DT (27-600 MHz); 150 MHz at most until the
  * rail's voltage at each clock is known.

@@ -1,0 +1,94 @@
+From: relumia-950xl
+Subject: [PATCH 0036] drm/msm: msm8994: map display buffers privileged
+
+On msm8994 (Lumia 950 XL) the display has an SMMU of its own (MMU0, run
+by qcom_iommu, patch 0035). Through it every MDP fetch took a permission
+fault (FSR 0x8), and the panel stayed black. The fault syndrome marks
+the fetches privileged (FSYNR0.PNU), and that SMMU refuses privileged
+accesses to a page unprivileged ones may reach. Hardware translations of
+one page (ATS1PR/ATS1UR) under each AP value: AP 00 and 10 let only
+privileged reads through, AP 01 and 11 only user reads. Every mapping
+without IOMMU_PRIV has AP[1] set. The DSI hosts' command DMA, through
+the same context bank, reads unprivileged (FSYNR0.PNU clear when it
+faulted on IOMMU_PRIV pages). The GPU's reads, through its own SMMU,
+are unprivileged too.
+
+So an address space gets a protection ORed into every mapping (prot),
+IOMMU_PRIV for msm8994's display address space, and a kernel-internal
+BO flag, MSM_BO_MAP_UNPRIV, keeps it off the DSI command buffers. The
+GPU's mappings of shared buffers are unchanged.
+---
+--- a/drivers/gpu/drm/msm/msm_gem.h
++++ b/drivers/gpu/drm/msm/msm_gem.h
+@@ -21,6 +21,7 @@
+ /* Additional internal-use only BO flags: */
+ #define MSM_BO_STOLEN        0x10000000    /* try to use stolen/splash memory */
+ #define MSM_BO_MAP_PRIV      0x20000000    /* use IOMMU_PRIV when mapping */
++#define MSM_BO_MAP_UNPRIV    0x40000000    /* without the address space's prot */
+ 
+ struct msm_gem_address_space {
+ 	const char *name;
+@@ -45,6 +46,12 @@
+ 
+ 	/** @va_size: the size of the address space (in bytes) */
+ 	uint64_t va_size;
++
++	/**
++	 * @prot: IOMMU_* flags ORed into every mapping, but for MSM_BO_MAP_UNPRIV
++	 * objects (msm8994's display: IOMMU_PRIV, see msm_kms_init_aspace())
++	 */
++	int prot;
+ };
+ 
+ struct msm_gem_address_space *
+--- a/drivers/gpu/drm/msm/msm_gem.c
++++ b/drivers/gpu/drm/msm/msm_gem.c
+@@ -522,6 +522,9 @@
+ 	if (msm_obj->flags & MSM_BO_CACHED_COHERENT)
+ 		prot |= IOMMU_CACHE;
+ 
++	if (!(msm_obj->flags & MSM_BO_MAP_UNPRIV))
++		prot |= vma->aspace->prot;
++
+ 	msm_gem_assert_locked(obj);
+ 
+ 	pages = msm_gem_get_pages_locked(obj, MSM_MADV_WILLNEED);
+--- a/drivers/gpu/drm/msm/msm_kms.c
++++ b/drivers/gpu/drm/msm/msm_kms.c
+@@ -5,7 +5,9 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ 
++#include <linux/iommu.h>
+ #include <linux/kthread.h>
++#include <linux/of.h>
+ #include <linux/sched/mm.h>
+ #include <uapi/linux/sched/types.h>
+ 
+@@ -195,6 +197,14 @@
+ 	if (IS_ERR(aspace)) {
+ 		dev_err(mdp_dev, "aspace create, error %pe\n", aspace);
+ 		mmu->funcs->destroy(mmu);
++	} else if (of_device_is_compatible(mdss_dev->of_node, "qcom,msm8994-mdss")) {
++		/*
++		 * msm8994: the display's SMMU refuses privileged accesses to
++		 * pages unprivileged ones may reach (AP[1] set, as without
++		 * IOMMU_PRIV), and the MDP's fetches are privileged. The DSI
++		 * hosts' command DMA is not: its buffers opt out.
++		 */
++		aspace->prot = IOMMU_PRIV;
+ 	}
+ 
+ 	return aspace;
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -1199,7 +1199,8 @@
+ 
+ 	msm_host->aspace = msm_gem_address_space_get(priv->kms->aspace);
+ 
+-	data = msm_gem_kernel_new(dev, size, MSM_BO_WC,
++	/* the DSI's command DMA reads unprivileged (msm8994, msm_kms_init_aspace()) */
++	data = msm_gem_kernel_new(dev, size, MSM_BO_WC | MSM_BO_MAP_UNPRIV,
+ 					msm_host->aspace,
+ 					&msm_host->tx_gem_obj, &iova);
+ 

@@ -1337,7 +1337,7 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - 19:06 (new boot), the same with a 1 MB block (`0xd4e00000`): restore -22 again. display-up: **the MDSS stage passed**; the GPU bind failed, since the pool can only be given once.
   - **19:09:02 `gpu13`** (#70, `398a41a4…`), boot-time pool in its own 1 MB block (`0xd4e00000` each boot): **4 of 4 reset**, so alignment is not it.
   - **19:17:11 `gpu14`** (#71, `99d327a4…`), zeroed pool: 3 of 4 reset (19:19 OK, gltest 120 frames/s).
-  - 19:26 and 19:28, debug `msm.ko` (#72 build, prints around patch 0024's MDSS restore): both reset **before** the first print, so the reset comes before msm's MDSS restore.
+  - 19:26 and 19:28, debug `msm.ko` (#72 build, prints around patch 0024's MDSS restore): both reset with none of the prints on the PC. So the reset came before or just after msm's first MDSS restore; a print made a moment before a reset may never get out over USB.
   - **19:31:24 `gpu15`** (#73, `3f360446…`), pool in a `no-map` reserved 2 MB block (`0xbfe00000`, never mapped by Linux): 3 of 4 reset, so where the pool sits is not it.
   - **19:39:55 `gpu16`** (#74, `658b4ada…`), pool at the first attach, the GPU node with GX again, no bank writes after a failed resume: **display-up 4 of 4 OK**, but the GPU bind failed with -22. The driver core resumes the SMMU at boot for the banks' probe; that resume's restore, without a pool, was refused, and runtime PM stayed in error.
   - **19:47:04 `gpu17`** (#75, `b4fce493…`), pool in the resume: given at boot by that same driver-core resume: **4 of 4 reset.**
@@ -1351,3 +1351,57 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
 - **Still open:**
   - msm still takes every buffer from its 64 MB VRAM carveout. Escaping it needs the display's SMMU (MMU0, secure id 1).
   - Its TrustZone restore must come before the pool, as above.
+
+## 16 Dec — Display (#9): the display behind its own SMMU (patch 0036), no more VRAM carveout
+
+- **20:05–20:12, #76: the pool rule only concerns msm's first MDSS power-up.**
+  - With the pool given, 5 blank/unblank cycles, MDSS_GDSC off within 1 s each time, so `restore_sec_cfg(1)` ran with the pool present.
+  - The console came back each time (camera), and gltest was DRAWN CORRECTLY afterwards.
+  - ~5 `pp done time out` per blank, logged while blanked only. They came before the display SMMU too.
+- **The display's SMMU** is ACPI MMU0: `0xfd9cc000`, length `0xB000`, the global space plus banks at `0xfd9d4000`/`5000`/`6000`. Bank 0's IRQ is GSI 79 (SPI 47), edge. This matches downstream's `mdp_iommu`: secure id 1 (MDSS), bank 0 non-secure, banks 1–2 secure, clocks MDSS AXI + AHB, MDSS GDSC.
+  - `cityman-display.dtsi` gets a qcom_iommu node for bank 0 under the MDSS node, so it probes with msm, with `iommus` on the MDP.
+  - The identity attach in 0035 no longer writes a bank whose SMMU did not resume.
+- **20:14:00 `write_efiesp.py efiesp-cityman-gpu19.bin`** (#77, sha256 `5c71b726…`, `--expect-current 5d82ea2d…`), verified.
+  - 20:15 cycle: display-up OK, gltest DRAWN CORRECTLY.
+  - msm now allocates through the IOMMU: no VRAM carveout, and `stolenfb` (14.7 MB) at display IOVA `0x3000`.
+  - **The panel stayed black:** every MDP fetch (IOVA `0x3000`–`0xc4c200`) took a permission fault, FSR `0x40000008`, FSYNR0 `0x1a3`. That FSYNR0 has PNU set: privileged reads. The GPU's were `0x583`, unprivileged.
+- **20:19–20:21, `mdp_ats` (`tools/phone/kmod/mdp_ats`):** hardware translations of IOVA `0x3000` through bank 0. The leaf was ordinary: AP 01, AF 1, nG 1, SH 2.
+  - SCTLR as programmed (`0x10ef`, with AFFD): the privileged read faults (PF), the user read gives the page.
+  - Without AFFD both reads take an access flag fault, as on the GPU.
+  - The leaf's AP rewritten by hand:
+
+    | AP | Privileged read | User read |
+    |---|---|---|
+    | 00 | OK | PF |
+    | 10 | OK | PF |
+    | 01 | PF | OK |
+    | 11 | PF | OK |
+
+  - So this SMMU keeps privileged and unprivileged accesses apart by AP[1]. Every mapping without `IOMMU_PRIV` has AP[1] set.
+- **Patch 0036, first try (`msm.ko` only, on #77, 20:23):** everything in msm's display address space mapped `IOMMU_PRIV`.
+  - **The console showed through the SMMU.**
+  - The DSI command buffer at `0x2000` faulted instead, FSYNR0 `0x183`, PNU clear: the DSI hosts' command DMA reads unprivileged.
+- **Patch 0036 as kept (20:27):**
+  - An address space gets a `prot` ORed into its mappings: `IOMMU_PRIV` for msm8994's display address space.
+  - A kernel-internal BO flag, `MSM_BO_MAP_UNPRIV`, keeps it off the DSI command buffers.
+  - Results: **0 faults, 0 DSI errors**, DCS brightness works, and the console shows (camera).
+- **20:28, both SMMUs at once:**
+  - kmscube: 1080 frames in 18.07 s = **59.76 frames/s** on the panel (camera).
+  - 5 blank/unblank cycles (MDSS collapse, banks reprogrammed): console back each time, 0 faults.
+- **20:31:01 `efiesp-cityman-gpu20.bin`** (#79, sha256 `b95397d2eb8d0e2f7e0698dcc9c1e98f258f19d4254aa72adbbc1d69ec161d5c`, `--expect-current 5c71b726…`), verified.
+  - display-up no longer passes `vram=`/`allow_vram_carveout=1`.
+  - **4 of 4 boot cycles clean** (20:32–20:37): gltest DRAWN CORRECTLY at 120 frames/s, 0 SMMU faults, 0 DSI errors, no VRAM carveout.
+  - Battery 94 %.
+- **~20:38, s2idle with the display on and both SMMUs live** (`suspend-test.sh s2idle 15`, PMIC watchdog kept in suspend):
+  - Woken by the RTC (`wakeup_irq` 26). USB alive after 1 s, feeder restarted.
+  - The console came back (camera, DPMS On), 0 faults. gltest after resume: DRAWN CORRECTLY, 120 frames/s.
+  - Warnings on resume:
+    - the known `gcc_usb30_master_clk status stuck at 'on'` (USB);
+    - `mdp5_ctl_set_cursor: unsupported configuration`;
+    - `panel …: reading ID1 (da) failed: 0`.
+  - These last two are display-resume quirks, not SMMU faults.
+- **Still open:**
+  - The two resume messages above.
+  - The `pp done` timeouts while blanked.
+  - An in-kernel VDD_GFX vote.
+  - GPU devfreq/thermal limits.
