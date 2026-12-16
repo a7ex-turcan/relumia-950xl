@@ -1,0 +1,32 @@
+From: relumia-950xl
+Subject: [PATCH 0040] drm/msm/mdp5: do not wait for pp_done or vblank on an inactive CRTC
+
+DPMS off (e.g. fbdev blanking) keeps the CRTC enabled but inactive. Its
+CTL stays allocated, so mdp5_crtc_atomic_flush() still flushes it and
+re-arms the pp_done completion, and mdp5_wait_flush() then waited for a
+pp_done that cannot come: nothing scans out, and atomic_disable() has
+unregistered the interrupt. On the Lumia 950 XL (command-mode panel)
+every blank cost several 50 ms timeouts:
+
+  msm_mdp fd901000.display-controller: pp done time out, lm=2
+
+Skip the wait while the CRTC is disabled.
+---
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+@@ -1312,6 +1312,15 @@
+ void mdp5_crtc_wait_for_commit_done(struct drm_crtc *crtc)
+ {
+ 	struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(crtc->state);
++	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
++
++	/*
++	 * An inactive CRTC (DPMS off) keeps its CTL, so atomic_flush still
++	 * flushes it, but nothing scans out: no pp_done or vblank will come,
++	 * and atomic_disable has unregistered their interrupts.
++	 */
++	if (!mdp5_crtc->enabled)
++		return;
+ 
+ 	if (mdp5_cstate->cmd_mode)
+ 		mdp5_crtc_wait_for_pp_done(crtc);

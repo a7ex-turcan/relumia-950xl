@@ -1526,3 +1526,9 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - fb0 blank/unblank OK.
   - s2idle rc=0, console back (camera).
   - Still there: `pp done time out, lm=2` around blanking (#24), and the USB clock WARN at suspend (#26).
+
+## 16 Dec — Display (#24): no more 'pp done time out' (patch 0040)
+
+- **Cause:** DPMS off keeps the CRTC enabled but inactive. Its CTL stays allocated, so `mdp5_crtc_atomic_flush()` still flushes it and re-arms the pp_done completion. Then `mdp5_wait_flush()` waited 50 ms for a pp_done that cannot come: nothing scans out, and `atomic_disable()` had unregistered the interrupt.
+- **Fix, patch 0040:** `mdp5_crtc_wait_for_commit_done()` returns at once while the CRTC is disabled.
+- **22:53, kernel #86's modules on the running #84 kernel:** 0 timeouts at display-up (the one at the display take-over is gone too), at blank, at unblank, over 3 more blank cycles, through kmscube and through s2idle. kmscube still paces at 59.77 frames/s. Console back after resume (camera).
