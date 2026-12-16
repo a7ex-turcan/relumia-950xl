@@ -1,0 +1,343 @@
+From: relumia-950xl
+Subject: [PATCH 0035] iommu/qcom: msm8994: reprogram the context banks after a power collapse, AFFD
+
+On msm8994 TrustZone owns the multimedia SMMUs: the GPU's (secure id 18)
+and the display's (secure id 1). The OS may program only the non-secure
+context banks. Their registers live in the SMMU's power domain and read
+back as zero after every collapse, the same as the secure configuration
+that restore_sec_cfg brings back. qcom_iommu programs a bank only when a
+domain is first attached. After the first runtime suspend, translation
+silently went off.
+
+For "qcom,msm8994-iommu":
+ - give TrustZone its secure page-table pool at the first attach, just
+   before that attach's resume, even with no secure context listed.
+   TrustZone refuses restore_sec_cfg (-EINVAL) until it has the pool.
+   Not at probe: with the pool given before msm's first power-up of the
+   display (MDSS, the other TrustZone-owned SMMU), the phone reset there,
+   before msm's own restore_sec_cfg for it, in 26 of 33 display
+   bring-ups (Lumia 950 XL). Given at the GPU's attach, after it, in 12
+   of 12 it did not. Where the pool sits (CMA, 1 MB aligned, zeroed, a
+   no-map reserved block) made no difference.
+ - skip the restore in resumes before that (the driver core resumes the
+   SMMU for the context banks' probe): TrustZone would refuse it, and
+   the failed resume left runtime PM in error, which failed the attach.
+ - do not program the banks when the SMMU fails to resume (a failed
+   secure restore), and skip the TLB sync then: an attach that went on
+   to program them after a refused restore reset the phone, 4 of 4.
+ - the secure banks stay TrustZone's and are not listed, since probing
+   them would touch their registers.
+ - do not power the SMMU up to clear the fault status at context probe.
+   The banks hold nothing across a collapse anyway.
+ - at runtime resume, after the secure restore, program every attached
+   non-secure bank again from its domain's page-table config.
+ - set SCTLR.AFFD. These SMMUs raise an access flag fault on every page
+   whose AF bit is set: checked with address translation operations
+   on a scratch table, AF=1 faulted under every SCTLR setting tried,
+   AF=0 did not. io-pgtable sets AF on every page, so the GPU's first
+   fetch faulted. With AFFD, unprivileged reads and writes (the GPU's,
+   by its fault syndrome) translate.
+---
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -34,6 +34,9 @@
+ 
+ #define SMMU_INTR_SEL_NS     0x2000
+ 
++/* Access Flag Fault Disable, not in arm-smmu.h */
++#define QCOM_SMMU_SCTLR_AFFD	BIT(3)
++
+ enum qcom_iommu_clk {
+ 	CLK_IFACE,
+ 	CLK_BUS,
+@@ -51,6 +54,11 @@
+ 	void __iomem		*local_base;
+ 	u32			 sec_id;
+ 	u8			 max_asid;
++	/*
++	 * msm8994: the context banks lose their state whenever the SMMU's
++	 * power domain collapses, so reprogram them at every resume.
++	 */
++	bool			 ctx_restore;
+ 	struct qcom_iommu_ctx	*ctxs[];   /* indexed by asid */
+ };
+ 
+@@ -213,6 +221,57 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++static void qcom_iommu_ctx_program(struct qcom_iommu_dev *qcom_iommu,
++				   struct qcom_iommu_ctx *ctx,
++				   const struct io_pgtable_cfg *pgtbl_cfg)
++{
++	u32 reg;
++
++	/* Disable context bank before programming */
++	iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
++
++	/* Clear context bank fault address fault status registers */
++	iommu_writel(ctx, ARM_SMMU_CB_FAR, 0);
++	iommu_writel(ctx, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
++
++	/* TTBRs */
++	iommu_writeq(ctx, ARM_SMMU_CB_TTBR0,
++			pgtbl_cfg->arm_lpae_s1_cfg.ttbr |
++			FIELD_PREP(ARM_SMMU_TTBRn_ASID, ctx->asid));
++	iommu_writeq(ctx, ARM_SMMU_CB_TTBR1, 0);
++
++	/* TCR */
++	iommu_writel(ctx, ARM_SMMU_CB_TCR2,
++			arm_smmu_lpae_tcr2(pgtbl_cfg));
++	iommu_writel(ctx, ARM_SMMU_CB_TCR,
++		     arm_smmu_lpae_tcr(pgtbl_cfg) | ARM_SMMU_TCR_EAE);
++
++	/* MAIRs (stage-1 only) */
++	iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR0,
++			pgtbl_cfg->arm_lpae_s1_cfg.mair);
++	iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR1,
++			pgtbl_cfg->arm_lpae_s1_cfg.mair >> 32);
++
++	/* SCTLR */
++	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
++	      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
++	      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
++	      ARM_SMMU_SCTLR_CFCFG;
++
++	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
++		reg |= ARM_SMMU_SCTLR_E;
++
++	/*
++	 * msm8994's multimedia SMMUs raise an access flag fault on every page
++	 * whose AF is set, which io-pgtable sets on all of them. With AFFD
++	 * nothing faults on the AF at all.
++	 */
++	if (qcom_iommu->ctx_restore)
++		reg |= QCOM_SMMU_SCTLR_AFFD;
++
++	iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
++}
++
+ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 				  struct qcom_iommu_dev *qcom_iommu,
+ 				  struct device *dev)
+@@ -222,7 +281,6 @@
+ 	struct io_pgtable_ops *pgtbl_ops;
+ 	struct io_pgtable_cfg pgtbl_cfg;
+ 	int i, ret = 0;
+-	u32 reg;
+ 
+ 	mutex_lock(&qcom_domain->init_mutex);
+ 	if (qcom_domain->iommu)
+@@ -269,41 +327,7 @@
+ 			continue;
+ 		}
+ 
+-		/* Disable context bank before programming */
+-		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, 0);
+-
+-		/* Clear context bank fault address fault status registers */
+-		iommu_writel(ctx, ARM_SMMU_CB_FAR, 0);
+-		iommu_writel(ctx, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+-
+-		/* TTBRs */
+-		iommu_writeq(ctx, ARM_SMMU_CB_TTBR0,
+-				pgtbl_cfg.arm_lpae_s1_cfg.ttbr |
+-				FIELD_PREP(ARM_SMMU_TTBRn_ASID, ctx->asid));
+-		iommu_writeq(ctx, ARM_SMMU_CB_TTBR1, 0);
+-
+-		/* TCR */
+-		iommu_writel(ctx, ARM_SMMU_CB_TCR2,
+-				arm_smmu_lpae_tcr2(&pgtbl_cfg));
+-		iommu_writel(ctx, ARM_SMMU_CB_TCR,
+-			     arm_smmu_lpae_tcr(&pgtbl_cfg) | ARM_SMMU_TCR_EAE);
+-
+-		/* MAIRs (stage-1 only) */
+-		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR0,
+-				pgtbl_cfg.arm_lpae_s1_cfg.mair);
+-		iommu_writel(ctx, ARM_SMMU_CB_S1_MAIR1,
+-				pgtbl_cfg.arm_lpae_s1_cfg.mair >> 32);
+-
+-		/* SCTLR */
+-		reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE |
+-		      ARM_SMMU_SCTLR_AFE | ARM_SMMU_SCTLR_TRE |
+-		      ARM_SMMU_SCTLR_M | ARM_SMMU_SCTLR_S1_ASIDPNE |
+-		      ARM_SMMU_SCTLR_CFCFG;
+-
+-		if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
+-			reg |= ARM_SMMU_SCTLR_E;
+-
+-		iommu_writel(ctx, ARM_SMMU_CB_SCTLR, reg);
++		qcom_iommu_ctx_program(qcom_iommu, ctx, &pgtbl_cfg);
+ 
+ 		ctx->domain = domain;
+ 	}
+@@ -359,6 +383,11 @@
+ 	kfree(qcom_domain);
+ }
+ 
++/* TrustZone has its secure page-table pool */
++static bool qcom_iommu_sec_ptbl_done;
++
++static int qcom_iommu_sec_ptbl_init(struct device *dev);
++
+ static int qcom_iommu_attach_dev(struct iommu_domain *domain, struct device *dev)
+ {
+ 	struct qcom_iommu_dev *qcom_iommu = dev_iommu_priv_get(dev);
+@@ -370,8 +399,21 @@
+ 		return -ENXIO;
+ 	}
+ 
+-	/* Ensure that the domain is finalized */
+-	pm_runtime_get_sync(qcom_iommu->dev);
++	/* msm8994: TrustZone's pool first, see qcom_iommu_device_probe() */
++	if (qcom_iommu->ctx_restore) {
++		ret = qcom_iommu_sec_ptbl_init(qcom_iommu->dev);
++		if (ret)
++			return ret;
++	}
++
++	/*
++	 * Ensure that the domain is finalized. Not if the SMMU did not resume:
++	 * on msm8994 a failed resume is a failed secure restore, and the
++	 * banks of an SMMU TrustZone has not restored must not be touched.
++	 */
++	ret = pm_runtime_resume_and_get(qcom_iommu->dev);
++	if (ret < 0)
++		return ret;
+ 	ret = qcom_iommu_init_domain(domain, qcom_iommu, dev);
+ 	pm_runtime_put_sync(qcom_iommu->dev);
+ 	if (ret < 0)
+@@ -477,7 +519,8 @@
+ 	if (!qcom_domain->pgtbl_ops)
+ 		return;
+ 
+-	pm_runtime_get_sync(qcom_domain->iommu->dev);
++	if (pm_runtime_resume_and_get(qcom_domain->iommu->dev) < 0)
++		return;
+ 	qcom_iommu_tlb_sync(pgtable->cookie);
+ 	pm_runtime_put_sync(qcom_domain->iommu->dev);
+ }
+@@ -614,10 +657,9 @@
+ 	void *cpu_addr;
+ 	dma_addr_t paddr;
+ 	unsigned long attrs;
+-	static bool allocated = false;
+ 	int ret;
+ 
+-	if (allocated)
++	if (qcom_iommu_sec_ptbl_done)
+ 		return 0;
+ 
+ 	ret = qcom_scm_iommu_secure_ptbl_size(spare, &psize);
+@@ -627,8 +669,6 @@
+ 		return ret;
+ 	}
+ 
+-	dev_info(dev, "iommu sec: pgtable size: %zu\n", psize);
+-
+ 	attrs = DMA_ATTR_NO_KERNEL_MAPPING;
+ 
+ 	cpu_addr = dma_alloc_attrs(dev, psize, &paddr, GFP_KERNEL, attrs);
+@@ -638,13 +678,15 @@
+ 		return -ENOMEM;
+ 	}
+ 
++	dev_info(dev, "iommu sec: pgtable size: %zu, at %pad\n", psize, &paddr);
++
+ 	ret = qcom_scm_iommu_secure_ptbl_init(paddr, psize, spare);
+ 	if (ret) {
+ 		dev_err(dev, "failed to init iommu pgtable (%d)\n", ret);
+ 		goto free_mem;
+ 	}
+ 
+-	allocated = true;
++	qcom_iommu_sec_ptbl_done = true;
+ 	return 0;
+ 
+ free_mem:
+@@ -704,7 +746,11 @@
+ 	/* clear IRQs before registering fault handler, just in case the
+ 	 * boot-loader left us a surprise:
+ 	 */
+-	if (!ctx->secured_ctx) {
++	/*
++	 * msm8994's banks hold nothing across a power collapse, and powering
++	 * the SMMU up here may need a rail that is not up yet: skip it there.
++	 */
++	if (!ctx->secured_ctx && !qcom_iommu->ctx_restore) {
+ 		ret = pm_runtime_resume_and_get(dev->parent);
+ 		if (ret)
+ 			return ret;
+@@ -835,6 +881,19 @@
+ 		return -ENODEV;
+ 	}
+ 
++	/*
++	 * On msm8994 TrustZone wants its page-table pool before any
++	 * restore_sec_cfg, secure context listed or not, but not at probe:
++	 * with the pool given, the first power-up of a TrustZone-owned SMMU's
++	 * domain that had not been up since the pool (the display's, at msm's
++	 * first MDSS power-up) reset the phone in most boots. It is given at
++	 * the first attach (qcom_iommu_attach_dev()), by when the masters'
++	 * domains have been up; resumes before it (the driver core's, for the
++	 * context banks' probe) skip the restore, which TrustZone would refuse.
++	 */
++	qcom_iommu->ctx_restore = of_device_is_compatible(dev->of_node,
++							  "qcom,msm8994-iommu");
++
+ 	if (qcom_iommu_has_secure_context(qcom_iommu)) {
+ 		ret = qcom_iommu_sec_ptbl_init(dev);
+ 		if (ret) {
+@@ -896,6 +955,28 @@
+ 	iommu_device_unregister(&qcom_iommu->iommu);
+ }
+ 
++/* Program the banks of attached domains again after a power collapse */
++static void qcom_iommu_ctx_restore(struct qcom_iommu_dev *qcom_iommu)
++{
++	unsigned int asid;
++
++	for (asid = 0; asid <= qcom_iommu->max_asid; asid++) {
++		struct qcom_iommu_ctx *ctx = qcom_iommu->ctxs[asid];
++		struct qcom_iommu_domain *qcom_domain;
++		struct io_pgtable *iop;
++
++		if (!ctx || ctx->secured_ctx || !ctx->domain)
++			continue;
++
++		qcom_domain = to_qcom_iommu_domain(ctx->domain);
++		if (!qcom_domain->pgtbl_ops)
++			continue;
++
++		iop = io_pgtable_ops_to_pgtable(qcom_domain->pgtbl_ops);
++		qcom_iommu_ctx_program(qcom_iommu, ctx, &iop->cfg);
++	}
++}
++
+ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ {
+ 	struct qcom_iommu_dev *qcom_iommu = dev_get_drvdata(dev);
+@@ -905,10 +986,20 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	if (dev->pm_domain)
+-		return qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
++	/* msm8994: no restore before TrustZone has its pool (it refuses it) */
++	if (dev->pm_domain &&
++	    (!qcom_iommu->ctx_restore || qcom_iommu_sec_ptbl_done)) {
++		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
++		if (ret) {
++			clk_bulk_disable_unprepare(CLK_NUM, qcom_iommu->clks);
++			return ret;
++		}
++	}
+ 
+-	return ret;
++	if (qcom_iommu->ctx_restore)
++		qcom_iommu_ctx_restore(qcom_iommu);
++
++	return 0;
+ }
+ 
+ static int __maybe_unused qcom_iommu_suspend(struct device *dev)

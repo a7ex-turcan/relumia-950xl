@@ -1310,3 +1310,44 @@ Goal: drop the `mdss_hold` stopgap. Experiments ran with the kernel log streamed
   - session-up, display-up, then `ALP=1 tools/gpu-up.sh FRAMES=300`: GMEM `DRAWN CORRECTLY`, 120 frames/s.
   - 3 s later, with the GPU idle: `mmss_s0_axi_clk` enable count 1. **A console write shows on the panel** (camera). No `pp done` timeout beyond the usual one at boot.
   - kmscube: 599 frames in 10.0 s (59.8 frames/s). **After it exits, the console is back** and takes new text (camera).
+
+## 16 Dec — GPU (#9): the GPU behind its SMMU (qcom_iommu, patch 0035), and why display-up reset the phone
+
+Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default domain; an SMMU node for the OS's context banks 0/1 at `0xfdb18000` (`qcom,msm8994-iommu`, secure id 18, no global `reg`); `iommus` on the GPU node. Patch 0035 makes qcom_iommu program the banks again after every power collapse (verified: the attach programs both banks, `SCTLR 10e7 TCR 80802020`; after a put/resume TTBR0 is back). Debug module: `tools/phone/kmod/smmu_probe`.
+
+- **17:38:25 `write_efiesp.py efiesp-cityman-gpu8.bin`** (#65, sha256 `c7c21307…`, `--expect-current d2887ec3…`), verified; up 17:39:36.
+- **The GPU's first fetch through the SMMU faulted** (iova `0x1001000`, the ring buffer; FSYNR0 `0x583`, an unprivileged access). The CPU's walk of the tables was right. smmu_probe's address-translation matrix on a scratch table: every leaf with AF=1 gives an access flag fault, whatever SCTLR says, unless SCTLR.AFFD (bit 3) is set. **Patch 0035 sets AFFD.**
+- msm's crash dump after that hang read register `0x1000` (the VMIDMT): synchronous external abort. **Patch 0030 now also skips the VMIDMT (`0x1000`–`0x13ff`) and the XPU (`0x2c00`–`0x2cff`).**
+- **18:02:31 reading a bank's ACTLR, TCR2 or CONTEXTIDR gave an SError and reset the phone.** Never read those three. SCTLR/TCR/TTBR0/FSR/FSYNR0/FAR/PAR/ATSR/TLBSTATUS read fine after the restore. 18:06 another matrix run reset mid-run (after writing TCR2 = 0).
+- **18:08:43 `efiesp-cityman-gpu9.bin`** (#66, `88bd3f03…`, `--expect-current c7c21307…`), verified; up 18:09:56.
+- **18:18:44 display-up reset the phone** (as 2 of 3 did on #65). PON afterwards: **POFF_REASON1 `0x02` (PS_HOLD), not `0x04`**: with `bite_on_panic` a Linux panic shows `0x04`, so the SoC was reset from outside Linux (TrustZone).
+- **18:24, #66, a display-up that got through:**
+  - gltest through the SMMU: **DRAWN CORRECTLY, 120 frames/s, no faults.**
+  - After the GPU and SMMU suspended (GX GDSC off), a second gltest: DRAWN CORRECTLY, so the banks come back after a collapse.
+  - kmscube on the panel: 59.76 frames/s (camera).
+  - 18:28–18:29: S2 (VDD_GFX) off and on right before a GPU power-up, or before an MDSS unblank, was fine.
+- **18:30:58 `gpu10`** (#67, `3df7c992…`): `assigned-clock-rates` 27 MHz for gfx3d on the GPU node (on the SMMU node it was lost: the RPM clock is not registered yet at the SMMU's probe). Verified 27 MHz after msm's probe. It did not change the resets: #66 had reset at 27 MHz set by hand.
+- **Bisecting the display-up resets.** Stability cycle = `reboot -f`, session-up, display-up, gpu-up (`out/iommu/cycle.sh`, not tracked). Every reset came at the same point: after `adreno …: Adding to iommu group 0` and the MDSS's first `Fixed dependency cycle(s)`, before the DSI PHYs' probe.
+  - #67: 18:32 OK; 18:34 and 18:35 reset (vote 2 s ahead); 18:41 and 18:42 reset with `VOTE=0`: **the VDD_GFX vote is not it.**
+  - 18:38, smmu_probe `gxfirst=1`: GX on for 3 s without the SMMU restore, twice: fine.
+  - 18:44, GX on plus an MDSS `restore_sec_cfg(1)` from smmu_probe: reset. Confounded: MDSS was unclocked without msm.
+  - **18:46:31 `gpu11`** (#68, `82af83ca…`), GPU node without `power-domains`: 18:47 and 18:49 reset, 18:50 OK.
+  - **18:54:08 `gpu12`** (#69, `71a267b5…`), pool given at the first attach: **the MDSS stage passed 4 of 4**, but the phone reset 4 of 4 at the GPU's bind, right after `iommu sec: pgtable size`.
+  - 19:03 (#69), smmu_probe `pool=1`, the pool handed over by hand at `0xd4d80000`: `ptbl_init` 0, then **the SMMU's `restore_sec_cfg(18)` → -22**, again 17 s later. display-up right after: **reset at the MDSS stage.**
+  - 19:06 (new boot), the same with a 1 MB block (`0xd4e00000`): restore -22 again. display-up: **the MDSS stage passed**; the GPU bind failed, since the pool can only be given once.
+  - **19:09:02 `gpu13`** (#70, `398a41a4…`), boot-time pool in its own 1 MB block (`0xd4e00000` each boot): **4 of 4 reset**, so alignment is not it.
+  - **19:17:11 `gpu14`** (#71, `99d327a4…`), zeroed pool: 3 of 4 reset (19:19 OK, gltest 120 frames/s).
+  - 19:26 and 19:28, debug `msm.ko` (#72 build, prints around patch 0024's MDSS restore): both reset **before** the first print, so the reset comes before msm's MDSS restore.
+  - **19:31:24 `gpu15`** (#73, `3f360446…`), pool in a `no-map` reserved 2 MB block (`0xbfe00000`, never mapped by Linux): 3 of 4 reset, so where the pool sits is not it.
+  - **19:39:55 `gpu16`** (#74, `658b4ada…`), pool at the first attach, the GPU node with GX again, no bank writes after a failed resume: **display-up 4 of 4 OK**, but the GPU bind failed with -22. The driver core resumes the SMMU at boot for the banks' probe; that resume's restore, without a pool, was refused, and runtime PM stayed in error.
+  - **19:47:04 `gpu17`** (#75, `b4fce493…`), pool in the resume: given at boot by that same driver-core resume: **4 of 4 reset.**
+- **The rule:** with the pool given before msm's first MDSS power-up, display-up reset the phone in 26 of 33 tries (#65–#75). Given after it (#69, #74, #76): 12 of 12 passed that point. Where the pool sat made no difference (CMA, 1 MB aligned, zeroed, no-map). #64 (patch 0031) gave the pool at the GPU's bind, also at `0xd4d80000`, and never reset.
+- **Fix, patch 0035:**
+  - TrustZone's pool at the first attach, just before that attach's resume.
+  - Resumes before the pool skip the restore.
+  - No bank writes (attach) or TLB sync after a failed resume.
+- **19:55 `gpu18`** (#76, `5d82ea2d…`, `--expect-current b4fce493…`), verified. **4 of 4 cycles clean** (19:56–20:01): display-up; `iommu sec: pgtable size: 151552, at 0x…d4d80000` at the GPU's bind; `bound fdb00000.gpu`; gltest DRAWN CORRECTLY at 120 frames/s; 0 faults.
+- **20:02, #76:** with the SMMU and GPU suspended (GX off), gltest again: DRAWN CORRECTLY, 120.7 frames/s. kmscube 59.76 frames/s on the panel (camera), 0 faults.
+- **Still open:**
+  - msm still takes every buffer from its 64 MB VRAM carveout. Escaping it needs the display's SMMU (MMU0, secure id 1).
+  - Its TrustZone restore must come before the pool, as above.
