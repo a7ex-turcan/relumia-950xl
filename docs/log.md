@@ -1532,3 +1532,13 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
 - **Cause:** DPMS off keeps the CRTC enabled but inactive. Its CTL stays allocated, so `mdp5_crtc_atomic_flush()` still flushes it and re-arms the pp_done completion. Then `mdp5_wait_flush()` waited 50 ms for a pp_done that cannot come: nothing scans out, and `atomic_disable()` had unregistered the interrupt.
 - **Fix, patch 0040:** `mdp5_crtc_wait_for_commit_done()` returns at once while the CRTC is disabled.
 - **22:53, kernel #86's modules on the running #84 kernel:** 0 timeouts at display-up (the one at the display take-over is gone too), at blank, at unblank, over 3 more blank cycles, through kmscube and through s2idle. kmscube still paces at 59.77 frames/s. Console back after resume (camera).
+
+## 16 Dec 2026 — Android kernel config (#8, #22, #29): built on the PC, nothing written to the phone
+
+- #22 decided: LineageOS 24.0 on `device/mainline/qcom-common` (`docs/lineageos-version.md`).
+- `tools/linux/android.config` = AOSP `kernel/configs` `c/android-6.12/android-base.config` (Android 17) + LineageOS's mainline fragments. It is merged after `cityman_day1.config` only with `ANDROID=1 bash tools/linux/docker-build.sh`.
+- 23:15 build #87 and 23:18 build #88 (`ANDROID=1`, with the dependency fixes): LineageOS's `validate_kernel_config.py` finds no mismatch; the only missing option is `NETFILTER_XTABLES_LEGACY`, absent in 6.12.
+  - `vmlinuz.efi` 6,644,224 B, Image 16.7 MB.
+  - EFIESP has 995,840 B free next to the 4,952,576 B kernel, so it does not fit. Filed #29: Android's kernel and ramdisk go on an XBOOTLDR partition (systemd-boot 257 on EFIESP supports it).
+  - Kept in `out/android-88/`.
+- 23:24 build #89 without `ANDROID`: its `.config` is identical to #86's and `vmlinuz.efi` is again 4,952,576 B, so `out/day1-efi/modules` match the live #84 kernel again. EFIESP unchanged (gpu24).

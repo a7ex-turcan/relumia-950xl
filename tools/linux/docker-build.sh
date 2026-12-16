@@ -18,6 +18,7 @@ MSYS_NO_PATHCONV=1 docker run --rm --cpus=2 --memory=2g \
   -v relumia-950xl-ksrc:/src \
   -v relumia-950xl-kbuild:/build \
   -v "${REPO_WIN}:/repo" \
+  -e ANDROID="${ANDROID:-0}" \
   relumia-950xl-builder:latest bash -c '
     # The current builder image is missing hexdump (its bsdextrautils never installed),
     # which arch/arm64 Makefile.zboot needs to pad vmlinux.bin. Ensure it, or abort

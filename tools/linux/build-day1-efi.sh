@@ -81,6 +81,12 @@ export CROSS_COMPILE=aarch64-linux-gnu-
 
 make -C "$SRC" O="$BUILD/kbuild" allnoconfig
 cp "$REPO/tools/linux/cityman_day1.config" "$BUILD/kbuild/day1.fragment"
+# ANDROID=1: Android's kernel requirements (#8), after ours so that theirs win where both set a
+# symbol. Off by default: that kernel is ~6.5 MB, more than EFIESP holds next to Windows' files (#29).
+if [ "${ANDROID:-0}" = 1 ]; then
+	echo "=== + tools/linux/android.config (ANDROID=1) ==="
+	cat "$REPO/tools/linux/android.config" >> "$BUILD/kbuild/day1.fragment"
+fi
 sed -i 's/\r$//' "$BUILD/kbuild/day1.fragment"
 echo "CONFIG_INITRAMFS_SOURCE=\"$BUILD/initramfs.cpio\"" >> "$BUILD/kbuild/day1.fragment"
 

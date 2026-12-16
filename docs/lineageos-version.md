@@ -80,10 +80,27 @@ apply here.
 
 ## What 24.0 needs from our kernel
 
-- Our `cityman_day1.config` has none of Android's base options yet: binder/binderfs, the Android network BPF options, SELinux, DMA-BUF heaps and the rest.
-- `kernel/mainline/configs/fragments/android-base-pre/{common,arm64}.config` plus the `android-base-conditional` fragments are the list. They become `tools/linux/android.config`, checked with the tree's `utilities/validate_kernel_config.py` (#8).
-- The network BPF loader: Android 16/17 refuse 32-bit kernels and 32-bit userspace on new kernels (see `../relumia/docs/lineageos-version.md`). We are 64-bit on 64-bit, so we are not affected. To be confirmed by reading the 24.0 loader once synced.
+- **Done (16 Dec, kernel #88):** `tools/linux/android.config` comes from AOSP's `kernel/configs`
+  `c/android-6.12/android-base.config` (Android 17), plus LineageOS's fragments
+  (`kernel/mainline/configs/fragments/android-base-pre/common.config`). It covers binder/binderfs,
+  SELinux, audit, BPF, cgroups, netfilter, xfrm, fs-verity/fscrypt, dm-verity, FUSE, PSI and the rest.
+  - It is built with `ANDROID=1 bash tools/linux/docker-build.sh`.
+  - LineageOS's `utilities/validate_kernel_config.py` finds **no mismatch** and one missing option:
+    `NETFILTER_XTABLES_LEGACY`, which 6.12 does not have.
+  - Left out:
+    - the Android-common-kernel-only `CPU_FREQ_TIMES`, `DM_DEFAULT_KEY`, `UID_SYS_STATS`, `QUOTA2`;
+    - `ASHMEM` (memfd instead);
+    - the clang markers: we build with GCC.
+  - Kept on for the bring-up, though Android wants them off: `DEVMEM`, `SYSVIPC`, `FHANDLE`, `FW_CACHE`.
+- **That kernel is 6.64 MB, more than `EFIESP` holds** next to Windows' files (#29). Android's kernel and
+  ramdisk go on an XBOOTLDR partition that systemd-boot reads; the default bring-up kernel stays
+  without `android.config`.
+- The network BPF loader: Android 16/17 refuse 32-bit kernels and 32-bit userspace on new kernels
+  (see `../relumia/docs/lineageos-version.md`). We are 64-bit on 64-bit, so we are not affected. To be
+  confirmed by reading the 24.0 loader once synced.
 - SELinux starts permissive, as the common tree does (`androidboot.selinux=permissive`).
+- `CONFIG_STATIC_USERMODEHELPER=y`: Android runs no kernel usermode helpers. Our Linux initramfs
+  uses none (no hotplug helper, no mdev), so it still works with this kernel.
 
 ## The cost, and what blocks #8
 
