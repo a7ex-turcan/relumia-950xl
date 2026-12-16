@@ -1289,3 +1289,24 @@ Goal: drop the `mdss_hold` stopgap. Experiments ran with the kernel log streamed
   - **`gltest` through GMEM: `centre 255,0,0 corner 0,0,255: DRAWN CORRECTLY`**, 300 frames of 3 full-screen blended layers (1440×2560) in 2.49 s (120 frames/s).
   - Temperatures were unchanged (GPU zone 48 °C).
 - **16:33, `kmscube -D /dev/dri/card0 -c 1500`** (Alpine's kmscube, run in the chroot; its stdin must stay open, or it reads EOF as a key press and stops): **the spinning cube is on the panel** (desk camera), 1499 frames in 25.1 s = **59.8 frames/s** (vsync). The GPU renders and msm scans it out. No GPU fault, hang, recovery or underrun in the log; GPU zone 46 °C afterwards.
+
+## 16 Dec — Display (#9): the console goes black after the GPU's first power-up (fixed: patch 0034)
+
+- **~16:47, kernel #63:** the owner reported the screen black. The phone was alive: DPMS On, backlight 128, fbcon's framebuffer (`stolenfb`) on plane 0. Each console write logged `pp done time out, lm=2` and drew nothing; blank/unblank didn't help.
+- **Repeated step by step after a reboot (16:50–17:12), each step checked on the desk camera:**
+  - **16:53** display-up: the console shows.
+  - gpu-up + gltest: black from then on. Noise written to `/dev/fb0`: black.
+  - kmscube: the cube shows (59.8 frames/s).
+  - Console writes still raise MDP and DSI interrupts (+17 / +6), so frames go out. Reading `/dev/fb0` back gives what was written.
+  - **16:56 (new boot):** display-up shows the console. Then **`gpu_probe step=2 sec_id=18` alone** (GPU clocks on, `restore_sec_cfg(18)`, clocks off, no GPU run): black.
+- **Wrong leads, ruled out:**
+  - A TrustZone protection around the page-table pool. A debug `msm.ko` logged the pool at `0xd4d80000`, just below VRAM (`0xd4e00000`). 17:06: the pool moved 16 MB into a 32 MB block above VRAM (`0xd9e00000`): still black.
+  - A fixed range at the start of VRAM. 17:09: a 16 MB VRAM spacer moved `stolenfb` to `0xd5e0b000`: still black. On an earlier boot, kmscube's buffer at `0xd5c34000` showed fine.
+- **Cause:** `mmss_s0_axi_clk` (`clk_summary`: 0, off). It is the GPU's `mem_iface` clock and the MMSS NoC's AXI port to DDR, which every multimedia master uses, the MDP included. Mainline marks it only `CLK_IGNORE_UNUSED`. The bootloader's "on" lasts until the GPU's runtime suspend disables it. After that the MDP fetches black, except while the GPU is busy (kmscube).
+- **17:12 `insmod s0hold.ko`** (a scratch module that just holds that clock on, `out/gpu/kmod_src/s0hold`): **the console is back at once.**
+- **Patch 0034** makes `mmss_s0_axi_clk` `CLK_IS_CRITICAL`, like its sibling `mmss_mmssnoc_axi_clk`. Kernel #64.
+- **17:12:31 `write_efiesp.py efiesp-cityman-gpu7.bin`** (sha256 `d2887ec3…`, from `display2`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept), `--expect-current 391e3f2b…`, read back and verified. Reboot 17:12:39; **kernel #64** up at 17:13:37 (vmlinuz `d3617703…`, dtb unchanged `807a5d86…`). The stock `msm.ko` is back: the debug builds' strings are gone.
+- **17:15, #64:**
+  - session-up, display-up, then `ALP=1 tools/gpu-up.sh FRAMES=300`: GMEM `DRAWN CORRECTLY`, 120 frames/s.
+  - 3 s later, with the GPU idle: `mmss_s0_axi_clk` enable count 1. **A console write shows on the panel** (camera). No `pp done` timeout beyond the usual one at boot.
+  - kmscube: 599 frames in 10.0 s (59.8 frames/s). **After it exits, the console is back** and takes new text (camera).

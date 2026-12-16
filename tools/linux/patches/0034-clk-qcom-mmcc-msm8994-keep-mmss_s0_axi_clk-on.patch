@@ -1,0 +1,27 @@
+From: relumia-950xl
+Subject: [PATCH 0034] clk: qcom: mmcc-msm8994: keep mmss_s0_axi_clk on
+
+mmss_s0_axi_clk clocks the MMSS NoC's AXI port to DDR: every
+multimedia master's memory traffic (MDP, GPU, video) goes through it.
+It was only CLK_IGNORE_UNUSED, which keeps the bootloader's "on" through
+boot but not past the first user. The Adreno takes it as its
+"mem_iface" clock, so the GPU's first runtime suspend switched it off,
+and from then on the MDP fetched black: on the Lumia 950 XL the console
+went black, every console update timed out waiting for "pp done", and
+only frames drawn while the GPU was busy (kmscube) showed. Holding the
+clock on brings the console back at once (verified on the phone).
+
+Make it critical, as its sibling mmss_mmssnoc_axi_clk already is;
+downstream kept it on through the MMSS NoC bus votes.
+---
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -2082,7 +2082,7 @@
+ 			.name = "mmss_s0_axi_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &axi_clk_src.clkr.hw, },
+ 			.num_parents = 1,
+-			.flags = CLK_SET_RATE_PARENT | CLK_IGNORE_UNUSED,
++			.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},
