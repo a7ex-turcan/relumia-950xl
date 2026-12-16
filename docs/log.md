@@ -1069,3 +1069,19 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - Probe: `charger: usb online, input limit 500 mA, status 1 (charging), charge type 3 (fast)`.
   - `battery.sh`: `88% 4224 mV (OCV 4241 mV) -43 mA 40.0 C Charging (Fast), health Good` / `usb online=1 type CDP input limit 500 mA; limits 2000 mA, 4350 mV, term 100 mA`.
   - **All SMBCHG config and command registers (`0x10F0`–`0x16FF` ranges, `0x1240`/`0x1242`/`0x1340`) read back byte-identical** to the dump taken before the driver existed. Nothing was written.
+
+## 16 Dec — USB input limit raised to 900 mA, attended (#11, owner-approved)
+
+- **Owner approval (~11:10):** "I say so - let's go", on the proposal to raise the charger's USB input limit from the firmware's 500 mA to **900 mA while the owner is around, watched**, then decide. Scope: the USB_CHGPTH secure-access unlock (`0x13D0` = `0xA5`) and `IL_CFG` (`0x13F2`) only. Nothing else in SMBCHG (fast-charge current, float voltage, charge enable, temperature limits, timers) is touched. 1500 mA would need its own OK.
+- **Tools** (new):
+  - `tools/phone/kmod/chg_icl/chg_icl.c`, an out-of-tree one-shot module: `insmod chg_icl.ko ma=900`, only 500 or 900 accepted. It checks the peripheral is USB_CHGPTH (`02`/`04`) and that `CMD_IL` is in high-current mode (bit 0, where `IL_CFG` applies), then writes the unlock and the 5-bit code (8994 table: 4 = 500 mA, 9 = 900 mA).
+  - `tools/phone/chg-watch.sh` runs on the phone, so it works without USB. It logs the battery every 5 s and **reverts to 500 mA** at 45.0 °C, above 4.40 V, on any health but Good, on a failed reading, or when its window ends (30 min here).
+  - The firmware programs 500 mA again on every boot.
+- **11:15:28** watcher started (uptime 738 s): 88 %, 4223 mV, **−38 mA**, 39.5 °C, Good, limit in force 500 mA.
+- **11:15:38** `insmod chg_icl.ko ma=900`: `before: CMD_IL 07 IL_CFG 04 ICL_STS_1 24` → `set 900 mA: IL_CFG 09 ICL_STS_1 24`.
+  - The limit in force stayed at 500 mA until the next automatic input-current-limit (AICL) run, which the firmware enables periodically (`0x16F5` bits 5:4).
+- **About 20 s later** (uptime 767 s): limit in force **900 mA**, battery **+369 mA (charging)**, 4348 mV.
+- **Three minutes on** (uptime 955 s, 11:19):
+  - Battery +313 mA, still tapering: 367 → 355 → 347 → 337 → 324 → 316 → 313 mA, at 4353–4355 mV (the 4.35 V float). 40.0 °C, 89 %.
+  - `CHGR_STS` `0x87` (taper, constant-voltage phase), `ICL_STS_1` `0x29` (AICL done at 900 mA), BAT_IF and USB status normal, no revert. The SoC stayed at 51 °C and USB (RNDIS) stayed up throughout.
+- **So the phone charges under Linux at idle once the input allows 900 mA.** The watcher's window ends at about 11:45, when it puts the limit back to 500 mA. Whether to keep 900 mA (and how, e.g. set at boot) is the owner's decision.
