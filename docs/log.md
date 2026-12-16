@@ -1455,3 +1455,41 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - gltest DRAWN CORRECTLY after each.
   - After the 4th: kmscube 59.78 frames/s on the panel (camera), 0 SMMU faults.
 - **Still at every suspend:** the known `gcc_usb30_master_clk status stuck at 'on'` WARN (clk-branch.c:87). Harmless so far; now tracked as an issue.
+
+## 16 Dec — GPU (#9): clock scaling, 27–628 MHz, by Windows' clock plan (kernel #83)
+
+- **Clock plan, *ACPI*:**
+  - `\_SB.PEP0.GPMD` holds four GPU P-state sets and picks one by SoC revision (`SIDV`) and speed bin (`SSBS`, QFPROM `0xfc4b8000+0x40b0` bits 2:0): v1 → max 398 MHz; the "1.8GHz" bin → 548; v2.1 → 628; v2.0 → 598.
+  - Each P-state requests only the RPM's GPU clock (`/clk/oxili`, in kHz) and the MMSS NoC AHB clock (78 MHz at ≥448 MHz, 38 below), no rail. So the RPM sets VDD_GFX from the GPU clock (as downstream angler: GX's parent supply only enabled, no per-level voltage).
+- **This unit, *Live*:**
+  - Speed bin 0 ("2.0GHz"), from qfprom nvmem `+0xb0` bits 2:0; only the 3 bits were printed.
+  - MSM8994 (id 207) **v2.1**, from SMEM socinfo with the new `tools/phone/kmod/socver`, which prints only format/id/version.
+  - → set P009: 628, 508, 448, 388, 303, 178, 148 MHz. Plus downstream's 27 MHz idle level (the RPM takes it).
+- **Kernel #83:**
+  - `CONFIG_PM_DEVFREQ`, simple_ondemand and devfreq thermal (msm had none: it ran the GPU at its top OPP, 150 MHz, whenever on).
+  - The OPP table above.
+  - `gpu-thermal` gets a passive trip at 80 °C (2 °C hysteresis, polling 50/250 ms) with the GPU as its cooling device.
+- **22:21:23 `write_efiesp.py efiesp-cityman-gpu23.bin`** (#83, sha256 `85c473f75675609738d9c2bd0589766a0a3b0e8f72321e07116179cf7db70af9`, `--expect-current e740f42f…`), verified. Boot OK: devfreq `fdb00000.gpu` (8 levels) and the cooling device `devfreq-fdb00000.gpu` (7 states).
+- **Stepped (`tools/phone/gpu-steps.sh`, each level pinned, gltest 600 frames, S2 = PMI8994 SID 3 `0x1741`, 80 mV + 5 mV/step):**
+
+  | GPU clock | gltest | VDD_GFX (S2) |
+  |---|---|---|
+  | 148 MHz | 120.8 fps | 1000 mV (just after a power-up at the top OPP) |
+  | 178 MHz | 144.5 fps | 895 mV |
+  | 303 MHz | 239.1 fps | 895 mV |
+  | 388 MHz | 299.3 fps | 895 mV |
+  | 448 MHz | 339.0 fps | 895 mV |
+  | 508 MHz | 378.1 fps | **955 mV** |
+  | 628 MHz | 449.0 fps | **1000 mV** |
+
+  All DRAWN CORRECTLY. The RPM raises the rail above our nominal floor (895 mV) for the top two clocks by itself. GPU off: 760 mV.
+- **Sustained (`tools/phone/gpu-heat.sh`):**
+  - 65 s: 461.6 fps at 628 MHz, GPU 45 → 80 °C.
+  - 174 s: the throttle held the GPU at 77–79 °C on 508 MHz (dips to 448), 401.9 fps on average, correct. CPU cluster 4 reached 82 °C (its own 80 °C trip).
+  - Battery 95 %, charging at 1200 mA beforehand.
+- kmscube (vsync-bound) runs at 148 MHz under simple_ondemand.
+- s2idle with devfreq: rc=0, then gltest 445 fps, correct, 0 SMMU faults.
+- **Left:**
+  - Our nominal floor vote keeps the rail at 895 mV even at 148–448 MHz. Windows votes no corner, so a lower floor (SVS) would save power: to test.
+  - Windows also raises the MMSS NoC AHB clock at the top levels.
+  - msm sets the top OPP at each GPU power-up until devfreq's next sample (≤50 ms).
