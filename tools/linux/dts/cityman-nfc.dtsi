@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: NFC (#15). The ACPI names the controller "PN547" (SSDT NFC1), an NCI
+ * part, so it gets the NCI driver rather than octagon.dtsi's PN544 (HCI) one.
+ * Same wiring as there and in the ACPI: I2C6 0x28, IRQ TLMM 29, VEN TLMM 30,
+ * download pin TLMM 94.
+ * Its reference clock is the PMIC's BB_CLK2 in pin-control mode, started by the
+ * PN547's CLK_REQ on PM8994 GPIO10 (an input, set up by the firmware): the PEP
+ * votes exactly that in the NFC device's D0. Without it the controller ACKs I2C
+ * writes but never answers (Live, 16 Dec). Patch 0201 lets nxp-nci enable it.
+ */
+&pn547 {
+	compatible = "nxp,nxp-nci-i2c";
+	clocks = <&rpmcc RPM_SMD_BB_CLK2_PIN>;
+};

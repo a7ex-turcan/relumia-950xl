@@ -849,3 +849,10 @@ octagon.dtsi already describes the sensors and the I2C clients exist (Live: `2-0
 - Why: the PEP's NFC D0 votes **`CXO_BUFFERS_BBCLK2_A` in pin-control mode** and configures **PM8994 GPIO10 as a digital input**. That is the PN547's `CLK_REQ` to the PMIC, which gates its 19.2 MHz reference.
   - GPIO10 is already an input (firmware), but nothing on Linux votes `bb_clk2_pin`, so the controller has no clock.
   - Next: give the NFC node `clocks = <&rpmcc RPM_SMD_BB_CLK2_PIN>` and a driver that enables it (`nxp-nci` does not manage clocks), switch it to `nxp,nxp-nci-i2c`, and test as modules.
+- Patch **0201**: `nxp-nci` (I2C) enables an optional DT clock. `cityman-nfc.dtsi` switches the node to `nxp,nxp-nci-i2c` with `clocks = <&rpmcc RPM_SMD_BB_CLK2_PIN>`; NFC, NCI and nxp-nci as modules. `tools/phone/nfcup.c`: NFC generic netlink, lists devices and sends `NFC_CMD_DEV_UP`/`DEV_DOWN`.
+- 05:06:41–05:06:44 `efiesp-cityman-nfc.bin` (sha256 `7916aaa9…`, from `efiesp-cityman-sensors2.bin`: `vmlinuz.efi` `e5f6953b…` (#42) and `cityman.dtb` `da1fa448…` replaced, other 154 entries identical, SbcpFlightPolicy present) written, `--expect-current 740b7e3e…`, verified. Battery soc 238, 46 °C. Reboot.
+- 05:07:40 up on #42, PMIC watchdog armed. 05:07:47 `insmod nfc nci nxp-nci nxp-nci_i2c`:
+  - `nfc0` registers, and `bb_clk2_pin` is enabled by `3-0028`.
+  - **`nfcup`: `DEV_UP nfc0: ok`.** The NCI core's CORE_RESET and CORE_INIT were answered; powered 1, protocols `0x7e` (Jewel, MIFARE, FeliCa, ISO 14443-A, NFC-DEP, ISO 14443-B).
+  - `nfcup down` ok. **NFC works** (controller level; reading a tag still needs a tag and the owner).
+  - Battery soc 237, 45 °C.

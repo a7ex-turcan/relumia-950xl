@@ -20,7 +20,7 @@ GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), *
 | **Barometer** | *(sensor)* | — | `zpa2326@5c` `murata,zpa2326` | ✅ present, **reads** (Live 16 Dec); its DT interrupt (TLMM 74) never fires, so ours polls |
 | **Prox/ALS** | *(sensor)* | — | `qpdst900@39` `avago,apds9930` | ✅ present, probes and reads (`tsl2772`, Live 16 Dec; ALS not yet checked under light) |
 | **Cap buttons** | `BTNS` (ACPI0011) | PMIC PM01 pins (0x40/0x41 vol) | `sideinteraction@2c` `adi,ad7147_captouch` + `gpio-keys` | ✅ present |
-| **NFC** | *(see QCOM24xx)* | — | `pn547@28` `nxp,pn544-i2c` | ✅ present |
+| **NFC** | `NFC1` "PN547" (SSDT) | I2C6 0x28, IRQ TLMM 29, VEN TLMM 30; clock BB_CLK2 pin-controlled via PM8994 GPIO10 (CLK_REQ) | `pn547@28` `nxp,pn544-i2c` (wrong: HCI driver) | ✅ **works** with ours: `nxp,nxp-nci-i2c` + `RPM_SMD_BB_CLK2_PIN` (`cityman-nfc.dtsi`, patch 0201); NCI init OK (Live 16 Dec) |
 | **FM radio** | `FMSL` (QCOM24B1) | IC11 @ **0x11**, IRQ GIO0 9 | `si4705@11` `silabs,si470x` | ✅ present, **matches ACPI** |
 | **USB-C PD PHY** | *(uc120)* | SPI (blsp2_spi4) | `uc120@0` `lattice,ice40-fpga-mgr` + "USB Face Up" | ✅ present (Lattice iCE40 FPGA mux) |
 | **Bluetooth** | `BTH0` (QCOM24B2) | PM01 0x690 (= PM8994 GPIO19, BT_EN) | `qca6174_bt` `qcom,qca6174-bt` | ✅ present, **works** (Live 16 Dec) |

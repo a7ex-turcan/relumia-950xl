@@ -1,0 +1,35 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0201] nfc: nxp-nci: i2c: enable an optional clock (#15)
+
+The Lumia 950 XL's PN547 runs from the PMIC's BB_CLK2, which is pin-
+controlled by the controller's CLK_REQ (PM8994 GPIO10): Windows votes
+BBCLK2 in pin-control mode in the NFC device's D0 (ACPI PEP). Without
+that vote the controller ACKs I2C writes but never answers. Take an
+optional clock from the DT and keep it enabled while bound.
+
+diff -urN a/drivers/nfc/nxp-nci/i2c.c b/drivers/nfc/nxp-nci/i2c.c
+--- a/drivers/nfc/nxp-nci/i2c.c
++++ b/drivers/nfc/nxp-nci/i2c.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include <linux/acpi.h>
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+@@ -288,6 +289,14 @@
+ 	if (r)
+ 		dev_dbg(dev, "Unable to add GPIO mapping table\n");
+ 
++	/*
++	 * Some boards gate the controller's reference clock (e.g. a PMIC clock
++	 * buffer the PN547 requests through CLK_REQ): enable it if one is given.
++	 */
++	r = PTR_ERR_OR_ZERO(devm_clk_get_optional_enabled(dev, NULL));
++	if (r)
++		return dev_err_probe(dev, r, "Failed to enable the clock\n");
++
+ 	phy->gpiod_en = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
+ 	if (IS_ERR(phy->gpiod_en)) {
+ 		nfc_err(dev, "Failed to get EN gpio\n");

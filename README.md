@@ -34,7 +34,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | Fuel gauge / battery level | not started | Read-only BMS / FG first |
 | Audio (SLIMbus / WCD9330) | not started | Verify codec & routing from ACPI/W10M |
 | Sensors (IMU, mag, ALS/prox, barometer) | **all four read (Linux)** | Verified live 16 Dec, IIO modules (`tools/phone/sensors-up.sh`): AK09912 magnetometer, ZPA2326 barometer (≈1025 hPa, polled: its DT interrupt never fires), QPDS-T900 prox/ALS (`tsl2772`), and the IMU at `0x68`, which is an InvenSense ICM-20x4x, not the DT's MPU6500: our minimal `inv_icm20x4x` driver (patch 0200) reads accel/gyro/temp. Not yet: IMU calibration and mounting matrices, ALS under real light, Android HAL |
-| NFC | not started | Verify chip/bus from ACPI/W10M |
+| NFC | **controller works (Linux)** | PN547 (NCI, ACPI `NFC1`) on I2C6 `0x28`, verified live 16 Dec: `nxp-nci` plus the PMIC's pin-controlled BB_CLK2 the chip requests (patch 0201, `cityman-nfc.dtsi`); NCI init succeeds (`tools/phone/nfcup`). Not yet: reading a tag, Android NFC HAL |
 | Cameras (20 MP PureView + front + triple-LED flash) | not started | CCI / CAMSS / flash controller |
 | Modem & GPS (MSM8994 MSS) | not started | Verify firmware/MBN from MainOS |
 | CPU frequency scaling & thermal | **done (Linux)** | Both clusters 384/768/1536 MHz with schedutil (own cluster clock driver, patch 0010) and TSENS throttling (MSM8994 added to mainline TSENS, patch 0011); full 8-core load holds 80–85 °C. CPU idle: core retention + core power collapse through the hypervisor's PSCI. Higher clocks need PLL reprogramming (#19) |
