@@ -1042,3 +1042,30 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - No charge counter or cycle count (they need the battery profile's nominal capacity).
   - Reads block for up to about 1.5 s.
   - The Android health HAL.
+
+## 16 Dec — Charger state, read-only: why the phone barely charges under Linux (#11)
+
+- **Read-only dump of the SMBCHG peripherals** (~10:55, kernel #48; SID 2, reads only): CHGR `0x1000`, OTG `0x1100`, BAT_IF `0x1200`, USB_CHGPTH `0x1300`, DC_CHGPTH `0x1400`, MISC `0x1600` (`0x1500` reads `XX`, absent, harmless). Decoded with the downstream `qpnp-smbcharger` register layout (*web*, verified against these values):
+
+  | Register | Value | Meaning |
+  |---|---|---|
+  | MISC `IDEV_STS` `0x1608` | `0x80` | the PC's port is detected as a **CDP** (charging downstream port) |
+  | USB `CMD_IL` `0x1340` | `0x07` | high-current mode, ICL override, not suspended |
+  | USB `IL_CFG` `0x13F2` | `0x04` | **input limit 500 mA** (`ICL_STS_1` `0x1307` = `0x24`: AICL done, 500 mA in force) |
+  | USB `RT_STS` / `INPUT_STS` | `0x24` / `0x08` | source detected, 5 V present, no over-voltage |
+  | CHGR `CHGR_STS` `0x100E` | `0x85` | **fast charge**, no hold-off |
+  | CHGR `FCC_CFG` / `VFLOAT` / `TCC` | `0x19` / `0x2B` / `0x02` | fast-charge current 2000 mA, float **4.35 V**, termination 100 mA (FG-based: `CHGR_CFG1` `0x45`) |
+  | BAT_IF `0x1208` / `RT_STS` `0x1210` | `0x80` / `0x00` | battery present; no hot, cold, over-voltage or low flags |
+  | BAT_IF `CMD_CHG` `0x1242` | `0x02` | charging enabled |
+
+- **Conclusion:** the charger runs on the firmware's settings and charges as hard as its input allows, but the input is capped at 500 mA × 5 V ≈ 2.5 W. With the screen on, idle Linux draws slightly more than that, so the battery supplies the rest (about −45 mA at idle, −1.1 to −1.35 A under full CPU load). Raising the input limit (the port is a CDP, which may supply 1.5 A) would be a charger register write, and that is the owner's call.
+- **Display power** (AMOLED, firmware brightness, `efifb`; framebuffer saved and restored): as-is −48 mA, all black −38 mA, all white −132 mA. A full white screen costs ≈ 90 mA and the console ≈ 10 mA, so display content is not where the power goes.
+- **Patch 0203 extended** (charger registers read-only; the only write helper still refuses anything outside `0x4440`–`0x4443`):
+  - The battery's status, charge type and health now come from CHGR and BAT_IF (downstream `get_prop_batt_status` logic; the taper phase is reported as fast, since mainline has no taper type).
+  - The firmware's charge limits are reported (`constant_charge_current_max`, `constant_charge_voltage_max`, `charge_term_current`).
+  - New `usb` power_supply: `online`, `usb_type` (APSD), `input_current_limit` (the limit in force after AICL).
+  - Overlay: four more `reg` entries (`0x1000`, `0x1200`, `0x1300`, `0x1600`).
+- **11:02:35** `write_efiesp.py efiesp-cityman-battery2.bin` (sha256 `bff68672f7159da2547d2b0ac9ae8380303c49fc4a98f10db5c6553e76bf70cf`, from `efiesp-cityman-battery.bin`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept). Kernel #50 up at 11:03:33.
+  - Probe: `charger: usb online, input limit 500 mA, status 1 (charging), charge type 3 (fast)`.
+  - `battery.sh`: `88% 4224 mV (OCV 4241 mV) -43 mA 40.0 C Charging (Fast), health Good` / `usb online=1 type CDP input limit 500 mA; limits 2000 mA, 4350 mV, term 100 mA`.
+  - **All SMBCHG config and command registers (`0x10F0`–`0x16FF` ranges, `0x1240`/`0x1242`/`0x1340`) read back byte-identical** to the dump taken before the driver existed. Nothing was written.

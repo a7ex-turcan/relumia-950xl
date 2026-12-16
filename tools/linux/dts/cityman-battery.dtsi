@@ -5,14 +5,16 @@
  * The FG sits at SPMI SID 2: SOC peripheral 0x4000, memory interface 0x4400 (digital revision 2,
  * read live 16 Dec). The driver (patch 0203) reads the charge and the gauge's SRAM; it writes
  * only the memory interface's access request, control and address registers (0x4440-0x4443).
+ * It also reads (never writes) the charger's status: SMBCHG CHGR 0x1000, BAT_IF 0x1200,
+ * USB_CHGPTH 0x1300 and MISC 0x1600.
  */
 
 &spmi_bus {
 	pmic@2 {
 		pmi8994_fg: fuel-gauge@4000 {
 			compatible = "qcom,pmi8994-fg";
-			reg = <0x4000>, <0x4400>;
-			reg-names = "soc", "memif";
+			reg = <0x4000>, <0x4400>, <0x1000>, <0x1200>, <0x1300>, <0x1600>;
+			reg-names = "soc", "memif", "chgr", "bat-if", "usb-chgpth", "misc";
 		};
 	};
 };

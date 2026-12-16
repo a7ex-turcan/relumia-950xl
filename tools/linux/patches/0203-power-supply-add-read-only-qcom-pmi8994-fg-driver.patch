@@ -9,10 +9,16 @@ read from the gauge's SRAM through the memory interface (digital revision
 temperature, at the SRAM words and scales of the downstream qpnp-fg driver
 (msm-3.18).
 
+It also reads the charger's (SMBCHG) state, with the layout of downstream
+qpnp-smbcharger: battery status, charge type and health (from CHGR and
+BAT_IF real-time status), the firmware's charge limits (fast-charge
+current, float voltage, termination current), and a power_supply "usb"
+with online, the APSD port type and the input current limit in force.
+
 It only reads. The only registers it writes are the memory interface's
 access request bit (MEM_INTF_CFG), MEM_INTF_CTL and the two SRAM address
 bytes (0x4440-0x4443), which the UEFI firmware also uses; never the
-gauge's settings, its SRAM or the charger. The owner approved exactly these
+gauge's settings, its SRAM or any charger register. The owner approved exactly these
 writes on 16 Dec (#11).
 
 diff -urN a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
@@ -48,22 +54,29 @@ diff -urN a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
 diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_pmi8994_fg.c
 --- a/drivers/power/supply/qcom_pmi8994_fg.c
 +++ b/drivers/power/supply/qcom_pmi8994_fg.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,621 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Read-only battery monitor for the fuel gauge (FG) of the Qualcomm PMI8994 PMIC, as a
-+ * power_supply "battery". Written for the bring-up of the Lumia 950 XL (cityman).
++ * power_supply "battery", plus the state of its charger (SMBCHG) as a power_supply "usb".
++ * Written for the bring-up of the Lumia 950 XL (cityman).
 + *
 + * It reads the state of charge from the SOC peripheral (MONOTONIC_SOC) and, through the FG
 + * memory interface, the SRAM words the downstream qpnp-fg driver (msm-3.18) reads for battery
 + * voltage, current, open-circuit voltage and temperature. Only memory interfaces of digital
 + * revision 1 or 2 are handled (the conventional access path; revision 3 needs IMA).
 + *
++ * The charger's status and limits are read from its CHGR, BAT_IF, USB_CHGPTH and MISC
++ * peripherals, with the register layout of the downstream qpnp-smbcharger driver; those are
++ * never written.
++ *
 + * The only registers it ever writes are the memory interface's MEM_INTF_CFG (the access request
 + * bit, set and cleared), MEM_INTF_CTL (single read) and the two SRAM address bytes. It never
 + * writes the gauge's settings, its SRAM or the charger: charging stays with the firmware's
 + * configuration of the hardware.
 + */
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
 +#include <linux/bits.h>
 +#include <linux/jiffies.h>
 +#include <linux/kernel.h>
@@ -105,6 +118,45 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +#define TEMP_LSB_16B		625	/* 0.0625 K per LSB, in deci-units */
 +#define DECIKELVIN		2730
 +
++/* Charger (SMBCHG), read only */
++#define CHG_TYPE		0x02
++#define CHGR_SUBTYPE		0x01
++#define BAT_IF_SUBTYPE		0x03
++#define USB_CHGPTH_SUBTYPE	0x04
++#define MISC_SUBTYPE		0x07
++#define RT_STS			0x10
++#define CHGR_STS		0x0e
++#define CHGR_HOLD_OFF		BIT(3)
++#define CHGR_CHG_TYPE		GENMASK(2, 1)	/* none, pre, fast, taper */
++#define CHGR_RT_INHIBIT		BIT(1)
++#define CHGR_RT_TCC		BIT(7)		/* charge terminated */
++#define CHGR_FCC_CFG		0xf2
++#define CHGR_VFLOAT_CFG		0xf4
++#define CHGR_TCC_CFG		0xf9
++#define BAT_IF_PRES_STATUS	0x08
++#define BAT_IF_PRESENT		BIT(7)
++#define BAT_IF_RT_HOT_HARD	BIT(0)
++#define BAT_IF_RT_HOT_SOFT	BIT(1)
++#define BAT_IF_RT_COLD_HARD	BIT(2)
++#define BAT_IF_RT_COLD_SOFT	BIT(3)
++#define BAT_IF_RT_OV		BIT(4)
++#define USB_ICL_STS_1		0x07
++#define USB_ICL_AICL_SUSP	BIT(6)
++#define USB_ICL_CODE		GENMASK(4, 0)
++#define USB_INPUT_STS		0x0d
++#define USB_INPUT_PRESENT	(BIT(5) | BIT(4) | BIT(3))	/* 9 V, unregulated, 5 V */
++#define USB_RT_OV		BIT(1)
++#define USB_RT_SRC_DET		BIT(2)
++#define MISC_IDEV_STS		0x08		/* APSD result in bits 7:4 */
++
++/* PMI8994 tables, from qpnp-smbcharger: input/fast-charge current codes and termination */
++static const u16 ilim_ma_8994[] = {
++	300, 400, 450, 475, 500, 550, 600, 650, 700, 900, 950, 1000, 1100, 1200, 1400, 1450,
++	1500, 1600, 1800, 1850, 1880, 1910, 1930, 1950, 1970, 2000, 2050, 2100, 2300, 2400, 2500,
++	3000,
++};
++static const u16 iterm_ma_8994[] = { 300, 50, 100, 150, 200, 250, 500, 600 };
++
 +#define FULL_SOC_RAW		0xff
 +#define CACHE_MS		1000
 +#define ACCESS_TIMEOUT_US	3000000
@@ -114,8 +166,13 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	struct regmap *regmap;
 +	struct power_supply *psy;
 +	struct mutex lock;
++	struct power_supply *usb_psy;
 +	u32 soc_base;
 +	u32 memif_base;
++	u32 chgr_base;
++	u32 bat_if_base;
++	u32 usb_base;
++	u32 misc_base;
 +	unsigned long updated;		/* jiffies of the last SRAM read */
 +	bool valid;
 +	int voltage_uv;
@@ -230,8 +287,124 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	return 0;
 +}
 +
++static int chg_read(struct pmi8994_fg *fg, u32 base, unsigned int reg, unsigned int *val)
++{
++	return regmap_read(fg->regmap, base + reg, val);
++}
++
++static bool chg_usb_online(struct pmi8994_fg *fg)
++{
++	unsigned int rt, in;
++
++	if (chg_read(fg, fg->usb_base, RT_STS, &rt) || chg_read(fg, fg->usb_base, USB_INPUT_STS, &in))
++		return false;
++	return (rt & USB_RT_SRC_DET) && !(rt & USB_RT_OV) && (in & USB_INPUT_PRESENT);
++}
++
++/* As qpnp-smbcharger's get_prop_batt_status, but "not charging" when present and idle */
++static int chg_status(struct pmi8994_fg *fg, int *status)
++{
++	unsigned int rt, sts;
++	int ret;
++
++	if (!chg_usb_online(fg)) {
++		*status = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++	ret = chg_read(fg, fg->chgr_base, RT_STS, &rt) ?:
++	      chg_read(fg, fg->chgr_base, CHGR_STS, &sts);
++	if (ret)
++		return ret;
++	if (rt & (CHGR_RT_TCC | CHGR_RT_INHIBIT))
++		*status = POWER_SUPPLY_STATUS_FULL;
++	else if ((sts & CHGR_HOLD_OFF) || !FIELD_GET(CHGR_CHG_TYPE, sts))
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++	else
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++	return 0;
++}
++
++static int chg_charge_type(struct pmi8994_fg *fg, int *type)
++{
++	/* none, pre-charge, fast, taper: mainline has no taper (CV phase) type, call it fast */
++	static const int types[] = { POWER_SUPPLY_CHARGE_TYPE_NONE,
++		POWER_SUPPLY_CHARGE_TYPE_TRICKLE, POWER_SUPPLY_CHARGE_TYPE_FAST,
++		POWER_SUPPLY_CHARGE_TYPE_FAST };
++	unsigned int sts;
++	int ret;
++
++	ret = chg_read(fg, fg->chgr_base, CHGR_STS, &sts);
++	if (!ret)
++		*type = types[FIELD_GET(CHGR_CHG_TYPE, sts)];
++	return ret;
++}
++
++static int chg_health(struct pmi8994_fg *fg, int *health)
++{
++	unsigned int rt;
++	int ret;
++
++	ret = chg_read(fg, fg->bat_if_base, RT_STS, &rt);
++	if (ret)
++		return ret;
++	if (rt & BAT_IF_RT_OV)
++		*health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	else if (rt & BAT_IF_RT_HOT_HARD)
++		*health = POWER_SUPPLY_HEALTH_OVERHEAT;
++	else if (rt & BAT_IF_RT_COLD_HARD)
++		*health = POWER_SUPPLY_HEALTH_COLD;
++	else if (rt & BAT_IF_RT_HOT_SOFT)
++		*health = POWER_SUPPLY_HEALTH_WARM;
++	else if (rt & BAT_IF_RT_COLD_SOFT)
++		*health = POWER_SUPPLY_HEALTH_COOL;
++	else
++		*health = POWER_SUPPLY_HEALTH_GOOD;
++	return 0;
++}
++
++static int chg_table(struct pmi8994_fg *fg, u32 base, unsigned int reg, unsigned int mask,
++		     const u16 *table, unsigned int len, int *ua)
++{
++	unsigned int val;
++	int ret;
++
++	ret = chg_read(fg, base, reg, &val);
++	if (ret)
++		return ret;
++	val &= mask;
++	if (val >= len)
++		return -ERANGE;
++	*ua = table[val] * 1000;
++	return 0;
++}
++
++/* Float voltage code, as qpnp-smbcharger's encoding: 20 mV steps from 3600 mV (code 5),
++ * 10 mV from 4340 mV (code 0x2a), 20 mV from 4360 mV (code 0x2c) */
++static int chg_float_uv(struct pmi8994_fg *fg, int *uv)
++{
++	unsigned int code;
++	int ret, mv;
++
++	ret = chg_read(fg, fg->chgr_base, CHGR_VFLOAT_CFG, &code);
++	if (ret)
++		return ret;
++	code &= GENMASK(5, 0);
++	if (code < 0x05)
++		return -ERANGE;
++	if (code < 0x2a)
++		mv = 3600 + (code - 0x05) * 20;
++	else if (code < 0x2c)
++		mv = 4340 + (code - 0x2a) * 10;
++	else
++		mv = 4360 + (code - 0x2c) * 20;
++	*uv = mv * 1000;
++	return 0;
++}
++
 +static const enum power_supply_property fg_props[] = {
 +	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_HEALTH,
 +	POWER_SUPPLY_PROP_PRESENT,
 +	POWER_SUPPLY_PROP_TECHNOLOGY,
 +	POWER_SUPPLY_PROP_CAPACITY,
@@ -239,18 +412,37 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	POWER_SUPPLY_PROP_VOLTAGE_OCV,
 +	POWER_SUPPLY_PROP_CURRENT_NOW,
 +	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
 +};
 +
 +static int fg_get_property(struct power_supply *psy, enum power_supply_property psp,
 +			   union power_supply_propval *val)
 +{
 +	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
-+	int ret = 0, cap;
++	unsigned int pres;
++	int ret = 0;
 +
 +	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		return chg_status(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_TYPE:
++		return chg_charge_type(fg, &val->intval);
++	case POWER_SUPPLY_PROP_HEALTH:
++		return chg_health(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
++		return chg_table(fg, fg->chgr_base, CHGR_FCC_CFG, GENMASK(4, 0), ilim_ma_8994,
++				 ARRAY_SIZE(ilim_ma_8994), &val->intval);
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX:
++		return chg_float_uv(fg, &val->intval);
++	case POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT:
++		return chg_table(fg, fg->chgr_base, CHGR_TCC_CFG, GENMASK(2, 0), iterm_ma_8994,
++				 ARRAY_SIZE(iterm_ma_8994), &val->intval);
 +	case POWER_SUPPLY_PROP_PRESENT:
-+		val->intval = 1;
-+		return 0;
++		ret = chg_read(fg, fg->bat_if_base, BAT_IF_PRES_STATUS, &pres);
++		val->intval = !!(pres & BAT_IF_PRESENT);
++		return ret;
 +	case POWER_SUPPLY_PROP_TECHNOLOGY:
 +		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 +		return 0;
@@ -266,17 +458,6 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +		goto out;
 +
 +	switch (psp) {
-+	case POWER_SUPPLY_PROP_STATUS:
-+		/* Derived from the current: the charger's own status is not read */
-+		if (fg->current_ua > 20000)
-+			val->intval = POWER_SUPPLY_STATUS_CHARGING;
-+		else if (fg->current_ua < -20000)
-+			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-+		else if (!fg_capacity(fg, &cap) && cap == 100)
-+			val->intval = POWER_SUPPLY_STATUS_FULL;
-+		else
-+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
-+		break;
 +	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 +		val->intval = fg->voltage_uv;
 +		break;
@@ -305,7 +486,83 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	.get_property = fg_get_property,
 +};
 +
-+static int fg_check_periph(struct pmi8994_fg *fg, u32 base, unsigned int subtype)
++/* The input current limit in force (after AICL), not the configured one */
++static int chg_input_limit(struct pmi8994_fg *fg, int *ua)
++{
++	unsigned int icl;
++	int ret;
++
++	ret = chg_read(fg, fg->usb_base, USB_ICL_STS_1, &icl);
++	if (ret)
++		return ret;
++	if ((icl & USB_ICL_AICL_SUSP) || !chg_usb_online(fg))
++		*ua = 0;
++	else if ((icl & USB_ICL_CODE) < ARRAY_SIZE(ilim_ma_8994))
++		*ua = ilim_ma_8994[icl & USB_ICL_CODE] * 1000;
++	else
++		return -ERANGE;
++	return 0;
++}
++
++static const enum power_supply_property usb_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++};
++
++static int usb_get_property(struct power_supply *psy, enum power_supply_property psp,
++			    union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++	unsigned int idev;
++	unsigned long apsd;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = chg_usb_online(fg);
++		return 0;
++	case POWER_SUPPLY_PROP_USB_TYPE:
++		val->intval = POWER_SUPPLY_USB_TYPE_UNKNOWN;
++		if (!chg_usb_online(fg))
++			return 0;
++		ret = chg_read(fg, fg->misc_base, MISC_IDEV_STS, &idev);
++		if (ret)
++			return ret;
++		/* APSD result, lowest bit set: SDP, other (reported as DCP), DCP, CDP */
++		apsd = idev >> 4;
++		switch (find_first_bit(&apsd, 4)) {
++		case 0:
++			val->intval = POWER_SUPPLY_USB_TYPE_SDP;
++			break;
++		case 1:
++		case 2:
++			val->intval = POWER_SUPPLY_USB_TYPE_DCP;
++			break;
++		case 3:
++			val->intval = POWER_SUPPLY_USB_TYPE_CDP;
++			break;
++		}
++		return 0;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		return chg_input_limit(fg, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc usb_desc = {
++	.name = "usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) | BIT(POWER_SUPPLY_USB_TYPE_CDP),
++	.properties = usb_props,
++	.num_properties = ARRAY_SIZE(usb_props),
++	.get_property = usb_get_property,
++};
++
++static int fg_check_type(struct pmi8994_fg *fg, u32 base, unsigned int ptype,
++			 unsigned int subtype)
 +{
 +	unsigned int type, sub;
 +	int ret;
@@ -314,9 +571,9 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	      regmap_read(fg->regmap, base + PERIPH_SUBTYPE, &sub);
 +	if (ret)
 +		return ret;
-+	if (type != FG_TYPE || sub != subtype)
-+		return dev_err_probe(fg->dev, -ENODEV, "0x%04x: type %02x subtype %02x, not the FG\n",
-+				     base, type, sub);
++	if (type != ptype || sub != subtype)
++		return dev_err_probe(fg->dev, -ENODEV, "0x%04x: type %02x subtype %02x, expected %02x %02x\n",
++				     base, type, sub, ptype, subtype);
 +	return 0;
 +}
 +
@@ -326,7 +583,9 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	struct power_supply_config cfg = {};
 +	struct pmi8994_fg *fg;
 +	unsigned int rev, req;
-+	u32 reg[2];
++	struct power_supply_config ucfg = {};
++	int st, ct, icl;
++	u32 reg[6];
 +	int ret, cap;
 +
 +	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
@@ -339,14 +598,22 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	if (!fg->regmap)
 +		return dev_err_probe(dev, -ENODEV, "no regmap\n");
 +
-+	ret = device_property_read_u32_array(dev, "reg", reg, 2);
++	ret = device_property_read_u32_array(dev, "reg", reg, ARRAY_SIZE(reg));
 +	if (ret)
-+		return dev_err_probe(dev, ret, "need the SOC and memory interface bases\n");
++		return dev_err_probe(dev, ret, "need the FG SOC, memory interface, CHGR, BAT_IF, USB_CHGPTH and MISC bases\n");
 +	fg->soc_base = reg[0];
 +	fg->memif_base = reg[1];
++	fg->chgr_base = reg[2];
++	fg->bat_if_base = reg[3];
++	fg->usb_base = reg[4];
++	fg->misc_base = reg[5];
 +
-+	ret = fg_check_periph(fg, fg->soc_base, FG_SOC_SUBTYPE) ?:
-+	      fg_check_periph(fg, fg->memif_base, FG_MEMIF_SUBTYPE);
++	ret = fg_check_type(fg, fg->soc_base, FG_TYPE, FG_SOC_SUBTYPE) ?:
++	      fg_check_type(fg, fg->memif_base, FG_TYPE, FG_MEMIF_SUBTYPE) ?:
++	      fg_check_type(fg, fg->chgr_base, CHG_TYPE, CHGR_SUBTYPE) ?:
++	      fg_check_type(fg, fg->bat_if_base, CHG_TYPE, BAT_IF_SUBTYPE) ?:
++	      fg_check_type(fg, fg->usb_base, CHG_TYPE, USB_CHGPTH_SUBTYPE) ?:
++	      fg_check_type(fg, fg->misc_base, CHG_TYPE, MISC_SUBTYPE);
 +	if (ret)
 +		return ret;
 +
@@ -371,11 +638,23 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +		 fg->voltage_uv / 1000, fg->ocv_uv / 1000, fg->current_ua / 1000,
 +		 fg->temp_dc / 10, abs(fg->temp_dc % 10));
 +
++	if (chg_status(fg, &st) || chg_charge_type(fg, &ct))
++		st = ct = -1;
++	if (chg_input_limit(fg, &icl))
++		icl = -1000;
++	dev_info(dev, "charger: usb %s, input limit %d mA, status %d, charge type %d\n",
++		 chg_usb_online(fg) ? "online" : "offline", icl / 1000, st, ct);
++
 +	cfg.drv_data = fg;
 +	cfg.fwnode = dev_fwnode(dev);
 +	fg->psy = devm_power_supply_register(dev, &fg_desc, &cfg);
 +	if (IS_ERR(fg->psy))
 +		return dev_err_probe(dev, PTR_ERR(fg->psy), "failed to register\n");
++
++	ucfg.drv_data = fg;
++	fg->usb_psy = devm_power_supply_register(dev, &usb_desc, &ucfg);
++	if (IS_ERR(fg->usb_psy))
++		return dev_err_probe(dev, PTR_ERR(fg->usb_psy), "failed to register usb\n");
 +
 +	return 0;
 +}
