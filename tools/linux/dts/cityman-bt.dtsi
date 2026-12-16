@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: Bluetooth (#12), the QCA6174's BT half on UART8 (blsp2_uart2).
+ *
+ * msm8994-msft-lumia-octagon.dtsi already describes it: "qcom,qca6174-bt" under
+ * &blsp2_uart2, BT_EN on PM8994 GPIO19, sleep clock on PM8994 GPIO18 (func2).
+ * The ACPI agrees (BTH0 -> UAR8, GpioIo PM01 0x690 = peripheral 0xd200 = GPIO19).
+ * Its PEP D0 sequence also votes LDO30 1.8 V (always-on in the octagon DT) and
+ * PPP_RESOURCE_ID_PMIC_GPIO_DV1, a discrete regulator behind a PMIC GPIO that
+ * Wi-Fi and the FM radio vote too. On the MSM8994 reference design that is the
+ * QCA6174 supply switched by PM8994 GPIO9, which reads high here (Live 16 Dec,
+ * output high, left by the firmware); nothing in Linux touches that pin yet.
+ *
+ * Keep the UART in FIFO (PIO) mode like the QUPs (cityman-blsp-pio.dtsi): the BAM
+ * DMA engines probe now, but DMA is not exercised yet.
+ */
+
+&blsp2_uart2 {
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+};

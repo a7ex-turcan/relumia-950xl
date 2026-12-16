@@ -741,3 +741,29 @@ All register access is `devmem` from the Linux shell; register maps from the dow
   - After resume: schedutil cpufreq, cpuidle (`cpu-spc-a53` entries), TSENS 44–47 °C, and the touch device is present.
 - **01:47:22–01:48:35 five more s2idle cycles** (10 s alarm): all 5 woke on IRQ 26 with USB alive after 1 s. `suspend_stats`: success 7, fail 0.
 - Still open: the `gcc_usb30_master_clk status stuck at 'on'` warning on every suspend, from `dwc3_qcom_suspend`, so far harmless. Wake by power key is untested and needs the owner. Sleeping longer than the PMIC watchdog's 60 s needs `keep_in_suspend` off. The power draw in s2idle is unmeasured.
+
+### 16 Dec — Bluetooth (#12)
+
+Mainline already describes the QCA6174's BT half: `qcom,qca6174-bt` under `&blsp2_uart2` (UART8), BT_EN on PM8994 GPIO19, the 32 kHz sleep clock on PM8994 GPIO18 (func2). The ACPI agrees (`BTH0` → `UAR8`, GpioIo `PM01 0x690` = peripheral `0xd200` = GPIO19). Its PEP D0 sequence also votes LDO30 1.8 V and `PPP_RESOURCE_ID_PMIC_GPIO_DV1`, a discrete regulator behind a PMIC GPIO that the Wi-Fi endpoint and FM radio vote too.
+
+- 04:05–04:08 read-only PMIC register reads (`regmap/0-00`, single registers):
+  - GPIO18: output, source func2, enabled. All three PM8994 clock dividers (`0x5b00`/`0x5c00`/`0x5d00`) are enabled, left on by the firmware.
+  - GPIO19: output low (BT off).
+  - GPIO9 is an output driven high. On the MSM8994 reference design that pin switches the QCA6174's supply ("rome_vreg"), so it is taken to be DV1 (inferred; nothing in Linux touches it). LDO30 is always-on in the octagon DT.
+- Kernel #37: serdev built in (`SERIAL_DEV_BUS`, `SERIAL_DEV_CTRL_TTYPORT`), Bluetooth, `hci_uart` (QCA) and `btqca` as modules. New `cityman-bt.dtsi` drops UART8's `dmas` (PIO, like the QUPs).
+  - vmlinuz `43f484ba…`, dtb `95c31039…`.
+  - `efiesp-cityman-bt.bin` `0d3a14d2d70b17bf31302da3df1252a306a74c9089257f7358b510e72ccc3639`, repacked from the live `gdscret` image (154 other entries byte-identical, `SbcpFlightPolicy.p7b` present). Battery 95%.
+- 04:13:58 written from Linux and verified. 04:14:05 `reboot -f`.
+  - The backstop kill of the PMIC feeder matched no process. The feeder seen at 04:03 (pid 2084) was gone by then; cause unknown.
+- 04:15:02 up on #37. UART8 is now serdev `serial0`, with the BT device `serial0-0`. The PMIC watchdog was armed (`pm8916_wdt` + feeder) before loading anything.
+- 04:15:31 `tools/phone/bt-up.sh` (crypto helpers, `bluetooth`, `btqca`, `hci_uart`; firmware path `/tmp/t/fw`):
+  - `QCA Product ID 0x8, SOC Version 0x44, ROM Version 0x302, Patch Version 0x111` → controller version `0x00440302`.
+  - It downloaded `qca/rampatch_00440302.bin` and `qca/nvm_00440302.bin`, which are W10M's `rampatch_tlv_3.2.tlv` and `nvm_tlv_3.2.bin` renamed (they stay in gitignored `out/fw/`). Then: `QCA setup on UART is completed`.
+  - One `Frame reassembly failed (-84)` during each rampatch download, so far harmless.
+- `HCIDEVUP` is refused (`EOPNOTSUPP`, controller unconfigured): the controller reports the BD address baked into the NVM file, a generic placeholder, so `btqca` asks for `local-bd-address`, which nobody fills in. Windows supplies the real address from elsewhere.
+- 04:15:40 `tools/phone/hcitest` (a static raw-HCI tool, no BlueZ; prints counts, never addresses) through the HCI user channel:
+  - HCI/LMP 7 (BT 4.1), subversion `0x025a`, manufacturer 29 (Qualcomm).
+  - **10 s LE scan: 22 distinct advertisers, RSSI −91…−46 dBm.**
+- 04:16 again, detached: LE 20 advertisers; **BR/EDR inquiry: 1 device at −50 dBm**, so the radio transmits as well.
+- 04:17:41 `hcitest hci0 setaddr` set a random, locally administered test address (MGMT Set Public Address, not printed). The kernel then re-ran the setup and **`HCIDEVUP` worked**, through the kernel's own HCI init: LE 21 advertisers, inquiry 1 device.
+- Still open: a real BD address (a stable per-unit address, e.g. derived like postmarketOS's `bootmac`, or the one Windows uses); BlueZ userspace and pairing; UART DMA; built-in drivers.

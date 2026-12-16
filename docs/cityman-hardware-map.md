@@ -6,7 +6,7 @@
 - Stock FFU ACPI, extracted offline from `firmware/RM1116_1078.0053.10586…FFU` → `dumps/ffu-extract/PLAT.bin` (gitignored). Tables carved to `dumps/ffu-extract/acpi/DSDT.aml` (184851 B, OEM `QCOMM/MSM8994`, checksum-valid) + `SSDT.aml`. Disassembled with `iasl -d` (ACPICA 20250404, run in the Docker builder: `docker run --rm -v <acpi dir>:/acpi relumia-950xl-builder iasl -d /acpi/DSDT.aml`) → `DSDT.dsl` (50083 lines). The `.aml`/`.dsl` are OEM firmware artifacts and stay in gitignored `dumps/`.
 - Mainline `linux-6.12.121` (`vendor/linux-src/…tar.xz`): `arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon{,-cityman}.dtsi/.dts` (BSD-3, by K. Dybcio & G. Monce). The `cityman.dts` is a thin wrapper; `octagon.dtsi` holds the nodes.
 
-GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), **`PM01`/`PM02` = PMIC (PM8994/PMI8994) GPIO/MPP** (encoded pin+block). ACPI I2C controller `I2Cn` ↔ mainline `&blsp*_i2c*`.
+GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), **`PM01`/`PM02` = PMIC (PM8994/PMI8994) GPIO/MPP** (encoded pin+block). The encoding fits `pin = (SPMI peripheral address >> 8) * 8 + interrupt bit` for every pin we could check: `0x690` → `0xd200` = PM8994 GPIO19 (BT_EN, the octagon DT's `enable-gpios`), `0x658` → `0xcb00` = GPIO12 (the TAS2552's enable), `0x40`/`0x41` → PON `0x0800` bits 0/1 (KPDPWR/RESIN). The PEP's `PMICGPIO` packages instead number GPIOs from 0 (`0x12` = GPIO19). ACPI I2C controller `I2Cn` ↔ mainline `&blsp*_i2c*`.
 
 ## Peripheral support matrix
 
@@ -23,7 +23,7 @@ GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), *
 | **NFC** | *(see QCOM24xx)* | — | `pn547@28` `nxp,pn544-i2c` | ✅ present |
 | **FM radio** | `FMSL` (QCOM24B1) | IC11 @ **0x11**, IRQ GIO0 9 | `si4705@11` `silabs,si470x` | ✅ present, **matches ACPI** |
 | **USB-C PD PHY** | *(uc120)* | SPI (blsp2_spi4) | `uc120@0` `lattice,ice40-fpga-mgr` + "USB Face Up" | ✅ present (Lattice iCE40 FPGA mux) |
-| **Bluetooth** | `BTH0` (QCOM24B2) | PM01 0x690 | `qca6174_bt` `qcom,qca6174-bt` | ✅ present |
+| **Bluetooth** | `BTH0` (QCOM24B2) | PM01 0x690 (= PM8994 GPIO19, BT_EN) | `qca6174_bt` `qcom,qca6174-bt` | ✅ present, **works** (Live 16 Dec) |
 | **Power/Vol-down keys** | `BTNS` | PMIC | `pm8941-pwrkey` + `pm8941-resin` | ✅ present |
 | **Hall sensors** | — | — | `gpio-hall-sensor` (front/back) | ✅ present |
 | **Charger / fuel-gauge** | `PMBT` (QCOM2453) | big PMI8994 PM02 IRQ block | *(none)* | ❌ **GAP — by design** (leave to W10M; hard gate, see CLAUDE.md) |

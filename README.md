@@ -29,7 +29,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | Touch | **done (Linux)** | Synaptics S3708AR, `rmi4_i2c` (F01/F12), verified 15 Dec by a corner-tap and swipe test: correct axes, 1440×2560. Android HAL side pending (#10) |
 | Keys & vibration | keys **done** | All five keys verified live by a press test (overlay `cityman-keys.dtsi` fixes a stuck volume-up, the focus keycode, the missing volume down and the inverted hall sensors); haptics peripheral present, no driver yet |
 | GPU (Adreno 430, Freedreno/Mesa) | not started | 64-bit `arm64`, 3 GB RAM |
-| Wi-Fi & Bluetooth | not started | QCA6174: Wi-Fi on PCIe, BT on UART8 (ACPI); firmware extracted from MainOS |
+| Wi-Fi & Bluetooth | **Bluetooth works (Linux)** | QCA6174. BT on UART8, verified live 16 Dec: `hci_uart` (QCA) over serdev loads the W10M rampatch/NVM (ROM 3.2), LE scan and BR/EDR inquiry find nearby devices. Needs a BD address (the NVM's is a placeholder). Wi-Fi (PCIe) not started |
 | USB-C & charging (PMI8994) | not started | **Safety gate:** no charger writes without owner OK |
 | Fuel gauge / battery level | not started | Read-only BMS / FG first |
 | Audio (SLIMbus / WCD9330) | not started | Verify codec & routing from ACPI/W10M |
