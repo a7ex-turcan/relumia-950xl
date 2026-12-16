@@ -66,8 +66,10 @@
  * EN high with AMSEL low routes 2 lanes of USB SS (+2 of alt mode) whether the
  * GPIOs drive 3.3 V (EN=H) or 1.8 V (EN=M); AMSEL high could select 4-lane DP.
  * POL picks the plug orientation; with no UC120 (CC) driver yet, userspace
- * tries both (initramfs init, gpio sysfs). These pins only steer data lanes:
- * no charger register is touched.
+ * tries both (initramfs init, gpio sysfs). POL starts high: the orientation
+ * the phone's cable has had since 15 Dec (high = U0 SuperSpeed in 1 s, low =
+ * stuck in Compliance), so Android's adb comes up without the ladder. These
+ * pins only steer data lanes: no charger register is touched.
  *
  * drive-push-pull: the v7 boot (Live 15 Dec, SD log) found all three in
  * open-drain mode (the pinctrl keeps the firmware's buffer type unless told).
@@ -76,7 +78,7 @@
  */
 &hd3ss460_pol {
 	drive-push-pull;
-	output-low;
+	output-high;
 };
 
 &hd3ss460_amsel {

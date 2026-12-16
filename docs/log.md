@@ -1606,3 +1606,10 @@ The owner OK'd shrinking W10M's `Data` and writing the GPT; size as proposed in 
 - **Backup boot sector:** `ntfsfix --no-action` then said the alternate boot sector was BAD. ntfsresize writes it at the last sector of the `--size` given (sector 16,775,167, checked = primary), assuming the partition gets exactly that size. ntfsfix and the original W10M volume (30 sectors of slack) keep it at the partition's last sector. 00:21 `dd if=p38 of=p38 bs=512 count=1 seek=16777215 conv=notrunc,fsync`: the primary copied there (the write ntfsfix itself would make). Then `ntfsfix --no-action`: alternate boot sector OK, `$MFT`/`$MFTMirr` OK.
 - `ntfsresize --info`: volume 8,589 MB, **3,429 MB in use (39.9 %), 5.1 GB free for W10M**. `ntfsls` (read only) lists the root as before: `FirstBoot.Complete`, `USERS`, `SharedData`, `SystemData`, `Windows`, …
 - **Next, before any Android partition:** boot W10M from the menu (owner picks Windows Loader) and check it starts, keeps its data and charges.
+
+## 17 Dec 2026, 01:05: CPU hotplug through PSCI, for kexec (#8)
+
+Kernel #91, uptime ~65 min, battery 96 %, both watchdog feeders running. arm64 kexec takes every secondary CPU down with PSCI `CPU_OFF` first, which on this phone goes through the EL2 hypervisor, so it was checked on its own.
+- 01:05:03 `echo 0 > /sys/devices/system/cpu/cpu7/online`: rc 0, online `0-6`, `psci: CPU7 killed (polled 0 ms)`. Three `IRQnn: set affinity failed(-22)` lines (per-CPU interrupts; harmless).
+- 01:05:08 CPU 7 back: `CPU7: Booted secondary processor 0x0000000103`. Then CPUs 1–7 all offline (online `0`) and all back (`0-7`).
+- Afterwards both cpufreq policies on schedutil with their full ranges (A53 1555.2 MHz max, A57 1958.4), the thermal zones at 37–48 °C. **Hotplug works on every core**, so kexec's CPU shutdown should too.

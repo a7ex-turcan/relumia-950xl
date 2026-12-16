@@ -2,3 +2,5 @@
 
 on init
     setprop sys.usb.configfs 1
+    # The DWC3 USB controller, the only UDC (see init.cityman.rc)
+    setprop sys.usb.controller f9200000.usb

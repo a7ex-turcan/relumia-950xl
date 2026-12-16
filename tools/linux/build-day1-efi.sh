@@ -88,7 +88,13 @@ if [ "${ANDROID:-0}" = 1 ]; then
 	cat "$REPO/tools/linux/android.config" >> "$BUILD/kbuild/day1.fragment"
 fi
 sed -i 's/\r$//' "$BUILD/kbuild/day1.fragment"
-echo "CONFIG_INITRAMFS_SOURCE=\"$BUILD/initramfs.cpio\"" >> "$BUILD/kbuild/day1.fragment"
+# The Linux shell is built into its kernel. Android's kernel gets none: its ramdisk comes from the
+# boot loader (or kexec), and a built-in one would be unpacked underneath it.
+if [ "${ANDROID:-0}" = 1 ]; then
+	echo 'CONFIG_INITRAMFS_SOURCE=""' >> "$BUILD/kbuild/day1.fragment"
+else
+	echo "CONFIG_INITRAMFS_SOURCE=\"$BUILD/initramfs.cpio\"" >> "$BUILD/kbuild/day1.fragment"
+fi
 
 "$SRC/scripts/kconfig/merge_config.sh" -m -O "$BUILD/kbuild" "$BUILD/kbuild/.config" "$BUILD/kbuild/day1.fragment"
 make -C "$SRC" O="$BUILD/kbuild" olddefconfig

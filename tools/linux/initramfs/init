@@ -258,7 +258,7 @@ for C in /sys/class/gpio/gpiochip*; do
     case "$(cat $C/label 2>/dev/null)" in *pmic@2:gpio*) POLG=$(( $(cat $C/base) + 7 ));; esac
 done
 [ -n "$POLG" ] && { [ -d /sys/class/gpio/gpio$POLG ] || echo $POLG > /sys/class/gpio/export; }
-POL=low
+POL=high
 setpol() { POL=$1; [ -n "$POLG" ] && echo $1 > /sys/class/gpio/gpio$POLG/direction 2>/dev/null; }
 rebind() { echo "" > $G/UDC 2>/dev/null; sleep 1; echo "$UDC" > $G/UDC 2>/dev/null; }
 step() {
@@ -272,7 +272,7 @@ step() {
 }
 if [ -n "$UDC" ]; then
     say "-- POL ladder (gpio$POLG): state link speed ltssm pcs"
-    for P in low high low high; do step $P; attached && break; done
+    for P in high low high low; do step $P; attached && break; done
     attached && say "*** ATTACHED $(udc_state) $(spd) pol=$POL ***" || say "ladder: not attached"
 fi
 say "$(irqs)"

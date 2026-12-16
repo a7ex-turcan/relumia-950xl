@@ -89,3 +89,17 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
   `sys.use_memfd true` at early-init.
 - adb's serial is a fixed made-up name (`androidboot.serialno=cityman950xl`), so `adb -s` can pin it
   next to the Lumia 830.
+- **USB on Android** needs what the Linux shell's initramfs does by hand. The QMP PHY is armed on the
+  command line (`phy_qcom_qmp_usb_msm8994.armed=1`). The Type-C lane switch's POL now starts high in
+  the DT, the orientation that gives U0 SuperSpeed with the phone's cable; the initramfs ladder tries
+  high first too. `sys.usb.controller` is `f9200000.usb`.
+- **Watchdogs on Android:** `pm8916_wdt` is loaded at early-init. A PMIC watchdog that is already
+  running (armed by the Linux shell before a kexec) is then fed by the kernel until userspace opens
+  it, so a kernel hang or panic resets the phone. Android's `watchdogd` feeds `/dev/watchdog`, the
+  slow APSS one.
+- The Android kernel has no built-in initramfs any more (its ramdisk comes from the loader or kexec),
+  and `MISC_FILESYSTEMS`, which EROFS sits behind, is on: the first rebuild still had no EROFS.
+- **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
+  (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
+  it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
+  build when D: drops under 15 GB, and `USE_CCACHE=0` leaves ccache's 20 GB out.

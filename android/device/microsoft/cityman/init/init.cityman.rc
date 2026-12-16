@@ -4,9 +4,17 @@ on early-init
     # Shared memory through memfd: mainline 6.12 has neither /dev/ashmem nor the memfd_class
     # SELinux capability, so libcutils would fall back to ashmem, which is not there
     setprop sys.use_memfd true
+    # The DWC3 USB controller (USB30 at 0xf9200000, the only UDC): the gadget HAL and init's
+    # configfs scripts bind adb/MTP to it
+    setprop sys.usb.controller f9200000.usb
     # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
     # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs-data)
     write /proc/sys/kernel/printk_devkmsg on
+    # The PM8994 PON watchdog, as early as /vendor allows. When something armed it before this
+    # kernel (the Linux shell's feeder, before a kexec), the driver finds it running and the
+    # kernel feeds it (WATCHDOG_HANDLE_BOOT_ENABLED, no open timeout) until userspace opens it, so
+    # a kernel hang resets the phone; with patch 0014 a panic does too, in about a second
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules pm8916_wdt
 
 on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
@@ -24,8 +32,9 @@ on property:sys.boot_completed=1
     # boot finished: stop the bring-up kernel log copy
     stop cityman_klog
 
-# The PM8994 PON watchdog (pm8916_wdt, loaded with the modules) resets the phone if Android
-# hangs; watchdogd feeds it every 10 s with a 30 s timeout
+# /dev/watchdog is the APSS watchdog (qcom-wdt, built in, so registered first); watchdogd feeds it
+# every 10 s with a 30 s timeout. It is slow to bite on this phone (~4 min when idle, Linux 16 Dec)
+# and off in suspend: the PMIC watchdog above is the reliable one
 service watchdogd /system/bin/watchdogd 10 20
     class core
     oneshot

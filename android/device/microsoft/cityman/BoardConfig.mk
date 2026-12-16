@@ -21,8 +21,10 @@ BOARD_RAMDISK_USE_LZ4 := true
 # no ACPI (the DT describes the board), clocks/power domains the firmware left on stay on, and a
 # reboot 5 s after a panic (no serial console, and RAM does not survive a reset here). The adb
 # serial is a fixed made-up name (not the phone's), so `adb -s cityman950xl` can pin it next to the
-# Lumia 830, which also uses Google's USB IDs when it runs Android.
-# tools/lineage/make-loader-entry.sh writes this into the systemd-boot entry.
+# Lumia 830, which also uses Google's USB IDs when it runs Android. The USB3 QMP PHY (patch 0502)
+# holds its init until armed; the Linux shell's initramfs arms it by hand, Android at boot (the
+# Type-C lane switch's orientation, POL, is set by the DT). tools/lineage/make-boot-files.sh
+# writes this command line into the systemd-boot entry.
 BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_COMMON_ANDROIDBOOT_PARAMS) \
     $(MAINLINE_COMMON_KERNEL_PARAMS) \
@@ -30,6 +32,7 @@ BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_QCOM_SOC_KERNEL_PARAMS) \
     androidboot.hardware=cityman \
     androidboot.serialno=cityman950xl \
+    phy_qcom_qmp_usb_msm8994.armed=1 \
     androidboot.verifiedbootstate=orange \
     androidboot.selinux=permissive \
     acpi=off \
