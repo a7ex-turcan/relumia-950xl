@@ -18,6 +18,19 @@ runs from: [android-partitions.md](android-partitions.md). Started 17 Dec 2026.
 - **Memory:** the build runs inside a cgroup (16 GB by default) with a 32 GB swap file. A loop drops the
   page cache whenever the VM grows past its start plus the limit plus 3 GB, so the VM gives the memory
   back to Windows. The 830's builds in this distro showed (8–10 Dec) that a cgroup alone is not enough.
+  - **Soong's analysis is the peak.** Android 17's `soong_build` is one Go process, and it reached
+    about 41 GB (21 GB resident, the rest in swap) even with the trees below left out. The VM has 30 GB.
+    So use `MEM_GB=22` for any run that analyses again (first build, a changed `.mk` or `Android.bp`).
+    The analysis then takes about 5½ minutes; at 16 GB it swapped for over 8 minutes before it was stopped.
+  - A `GOMEMLIMIT` in the build's environment changed nothing: it did not show in `soong_build`'s
+    environment (soong_ui starts it through `nsjail`), and its memory was the same. Swap is the only relief.
+  - `device.mk` leaves tests, automotive, Google's devices and HALs, and Qualcomm's CAF HALs out of
+    the analysis (`PRODUCT_SOURCE_ROOT_DIRS`). `build.sh` sets `ALLOW_MISSING_DEPENDENCIES=true` so
+    that kept modules that depend on them fail only if built.
+  - Two references still fail the analysis, and [soong-ns-check.py](../tools/lineage/soong-ns-check.py)
+    finds both before a run: a `soong_namespace` import of a skipped tree, and a `team`/`default_team`
+    whose module is in one. Blueprint matches the list as string prefixes, and the longest wins, so
+    `packages/services/Car/teams` stays while the rest of `packages/services/Car` goes.
 
 | Step | Command (Git Bash, repo root) |
 |---|---|
@@ -25,7 +38,8 @@ runs from: [android-partitions.md](android-partitions.md). Started 17 Dec 2026.
 | How far the fetch is | `… -u builder -- bash …/tools/lineage/progress.sh` |
 | The Android kernel | `ANDROID=1 bash tools/linux/docker-build.sh` (own volume `relumia-950xl-kbuild-android`, output `out/android-kernel/`) |
 | Device tree, SoC, kernel, firmware into the tree | `… -u builder -- bash …/tools/lineage/setup-tree.sh` |
-| Build | `MEM_GB=16 WSLENV=MEM_GB MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash …/tools/lineage/build-limited.sh [goal]` |
+| Build | `MEM_GB=22 WSLENV=MEM_GB MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash …/tools/lineage/build-limited.sh [goal]` |
+| The phone's files from a build | `… -u builder -- bash …/tools/lineage/make-boot-files.sh` (into `out/android-boot/`: XBOOTLDR files with loader entries, raw `super.img`, `SHA256SUMS`) |
 
 Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit garbles the rest of the run
 (17 Dec: `repo sync` had finished, then the tail failed).
@@ -63,3 +77,15 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
 - 17 Dec: sync done; `lunch` resolves the device (msm8994 family, legacy, Mesa, drm_hwcomposer, AIDL
   health, 6 GiB super). The first analysis (`m nothing`) failed on two missing repos
   (`external/libdisplay-info-upstream`, `prebuilts/mesa-build-dep`), now in the local manifest.
+- 17 Dec 00:36–01:03: the second analysis swapped at the 16 GB cap (`soong_build` 16.5 GB resident +
+  20 GB swap) and was stopped. With the trees left out, missing dependencies allowed and a 22 GB cap,
+  `m nothing` passed: **build completed successfully (05:29)**.
+- The kernel config now merges LineageOS's own fragments
+  (`kernel/mainline/configs/fragments/common.config` and the arm64 conditionals): EROFS, F2FS,
+  dm-verity/crypt/snapshot, zram, loop, memcg v1, cpusets, `BOOT_CONFIG`, the LSM order SELinux needs.
+  The first Android kernel (17 Dec 00:42) had none of the file systems for `super`.
+- Shared memory is memfd: 6.12 has no `/dev/ashmem`, and libcutils only picks memfd by itself on vendor
+  API level 202604 with the `memfd_class` SELinux capability, so `init.cityman.rc` sets
+  `sys.use_memfd true` at early-init.
+- adb's serial is a fixed made-up name (`androidboot.serialno=cityman950xl`), so `adb -s` can pin it
+  next to the Lumia 830.

@@ -19,7 +19,9 @@ BOARD_RAMDISK_USE_LZ4 := true
 
 # What the kernel command line needs on this board, on top of the mainline-common set:
 # no ACPI (the DT describes the board), clocks/power domains the firmware left on stay on, and a
-# reboot 5 s after a panic (no serial console, and RAM does not survive a reset here).
+# reboot 5 s after a panic (no serial console, and RAM does not survive a reset here). The adb
+# serial is a fixed made-up name (not the phone's), so `adb -s cityman950xl` can pin it next to the
+# Lumia 830, which also uses Google's USB IDs when it runs Android.
 # tools/lineage/make-loader-entry.sh writes this into the systemd-boot entry.
 BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_COMMON_ANDROIDBOOT_PARAMS) \
@@ -27,6 +29,7 @@ BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_QCOM_SOC_ANDROIDBOOT_PARAMS) \
     $(MAINLINE_QCOM_SOC_KERNEL_PARAMS) \
     androidboot.hardware=cityman \
+    androidboot.serialno=cityman950xl \
     androidboot.verifiedbootstate=orange \
     androidboot.selinux=permissive \
     acpi=off \

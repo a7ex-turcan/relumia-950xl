@@ -1,8 +1,11 @@
 # Lumia 950 XL (cityman)
 
 on early-init
+    # Shared memory through memfd: mainline 6.12 has neither /dev/ashmem nor the memfd_class
+    # SELinux capability, so libcutils would fall back to ashmem, which is not there
+    setprop sys.use_memfd true
     # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
-    # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs)
+    # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs-data)
     write /proc/sys/kernel/printk_devkmsg on
 
 on post-fs

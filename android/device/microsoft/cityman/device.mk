@@ -62,6 +62,30 @@ TARGET_FOLLOWS_LATEST_VINTF_TARGET_LEVEL := true
 PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH)
 
+# Leave what a phone build never uses out of Soong's analysis. Android 17's soong_build needs about
+# 36 GB for the whole tree (17 Dec), more than the WSL VM's 30 GB: tests, automotive, Google's own
+# devices and HALs, and Qualcomm's CAF HALs (the mainline trees do not use them). Modules kept here
+# that depend on skipped ones need ALLOW_MISSING_DEPENDENCIES=true (tools/lineage/build.sh sets it);
+# a namespace that kept files import cannot be skipped (hardware/google/interfaces), so their
+# importers go too, and neither can a team module that kept files name (Car's teams/ stays; the
+# longest matching prefix wins). tools/lineage/soong-ns-check.py checks a list before a run. The
+# power HAL is default-aidl, not perfmgr
+PRODUCT_SOURCE_ROOT_DIRS += \
+    -cts \
+    -platform_testing \
+    -system/software_defined_vehicle \
+    -packages/services/Car \
+    packages/services/Car/teams \
+    -device/google \
+    -hardware/google/pixel \
+    -hardware/google/pixel-sepolicy \
+    -hardware/google/camera \
+    -hardware/qcom-caf \
+    -hardware/qcom/sm7250 \
+    -hardware/qcom/sm8150 \
+    -hardware/lineage/interfaces/power-libperfmgr \
+    -vendor/qcom/opensource
+
 # Firmware and modules that are not open (W10M's Wi-Fi board data, BT): extracted locally,
 # never committed (tools/lineage/extract-files.sh)
 $(call inherit-product-if-exists, vendor/microsoft/cityman/cityman-vendor.mk)
