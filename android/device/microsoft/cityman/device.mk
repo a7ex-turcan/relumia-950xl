@@ -69,15 +69,19 @@ PRODUCT_SOONG_NAMESPACES += \
 # a namespace that kept files import cannot be skipped (hardware/google/interfaces), so their
 # importers go too, and neither can a team module that kept files name (Car's teams/ stays; the
 # longest matching prefix wins). tools/lineage/soong-ns-check.py checks a list before a run. The
-# power HAL is default-aidl, not perfmgr
+# power HAL is default-aidl, not perfmgr. Kept because product modules need them (the first build,
+# 17 Dec): platform_testing/libraries (SystemUI's motion values, Health Connect's annotations),
+# hardware/google/pixel (the mainline USB gadget HAL uses its usb library) and cuttlefish's APEX
+# keys (the non-secure KeyMint, Gatekeeper and StrongBox APEXes are signed with them)
 PRODUCT_SOURCE_ROOT_DIRS += \
     -cts \
     -platform_testing \
+    platform_testing/libraries \
     -system/software_defined_vehicle \
     -packages/services/Car \
     packages/services/Car/teams \
     -device/google \
-    -hardware/google/pixel \
+    device/google/cuttlefish/apex/keys \
     -hardware/google/pixel-sepolicy \
     -hardware/google/camera \
     -hardware/qcom-caf \
