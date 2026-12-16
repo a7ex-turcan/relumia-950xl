@@ -123,6 +123,13 @@ if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
 	make -C "$SRC" O="$BUILD/kbuild" -j"$JOBS" modules
 	mkdir -p "$OUT/modules"
 	find "$BUILD/kbuild" -name '*.ko' -exec cp {} "$OUT/modules/" \;
+	# Out-of-tree tool modules (tools/phone/kmod/*), built in a scratch copy against this kernel
+	for d in "$REPO"/tools/phone/kmod/*/; do
+		[ -f "$d/Makefile" ] || continue
+		KM=$(mktemp -d); cp -r "$d". "$KM/"
+		make -C "$SRC" O="$BUILD/kbuild" M="$KM" modules
+		cp "$KM"/*.ko "$OUT/modules/"; rm -rf "$KM"
+	done
 	ls -l "$OUT/modules"
 fi
 

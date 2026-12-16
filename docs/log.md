@@ -1085,3 +1085,29 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - Battery +313 mA, still tapering: 367 → 355 → 347 → 337 → 324 → 316 → 313 mA, at 4353–4355 mV (the 4.35 V float). 40.0 °C, 89 %.
   - `CHGR_STS` `0x87` (taper, constant-voltage phase), `ICL_STS_1` `0x29` (AICL done at 900 mA), BAT_IF and USB status normal, no revert. The SoC stayed at 51 °C and USB (RNDIS) stayed up throughout.
 - **So the phone charges under Linux at idle once the input allows 900 mA.** The watcher's window ends at about 11:45, when it puts the limit back to 500 mA. Whether to keep 900 mA (and how, e.g. set at boot) is the owner's decision.
+
+## 16 Dec — Charger input limit: 1200 mA by default, with a governor (#11)
+
+- **Owner, ~11:21:** "whatever you decide - but keep in mind - phone is disposable and we want to squeeze the max out of it". Decision: raise the USB input limit as far as this port reliably delivers, by default in every session, guarded on the phone. The boundary kept: the PC, the house and the Lumia 830 are not disposable, so the hardware limits stay the firmware's (float 4.35 V, 2 A fast charge, temperature thresholds), and a governor backs off on heat.
+- **`chg_icl.ko`** now accepts 500, 900, 1200 or 1500 mA (8994 codes 4, 9, 13, 16) and is built with every kernel (`build-day1-efi.sh` builds `tools/phone/kmod/*` against the tree, into `out/day1-efi/modules/`).
+- **`chg-watch.sh` is now a governor:** `chg-watch.sh [target] [minutes, 0 = no end]`.
+  - It sets the target, then checks every 5 s and logs every 30 s (last 2000 lines kept).
+  - Battery ≥ 45.0 °C → 500 mA until it is ≤ 40.0 °C again. Above 4.40 V, health not Good, or a failed reading → 500 mA and exit.
+  - `touch /tmp/chg-watch.stop` → 500 mA and exit.
+- **Load test** (`out/fg/load-chg.sh`: 8 busy cores for 22 s; battery current, input limit in force (`ICL_STS_1`), USB `RT_STS`), kernel #50:
+
+  | Input limit | In force under load | Battery under load | After the load |
+  |---|---|---|---|
+  | 500 mA (firmware) | 500 | −1.10 to −1.35 A | −45 mA |
+  | 1500 mA | **collapsed to 300** (`ICL_STS_1` `0x20`) | −1.22 to −1.57 A | still 300 until the next AICL run, which restored 1500 at idle |
+  | 900 mA | 900 (`0x29`) | −0.46 to −0.93 A | +315 mA |
+  | **1200 mA** | **1200 (`0x2D`)** | **−0.20 to −0.53 A** | **+303 mA** |
+
+  - At 1500 mA the port or cable sags under the load step and AICL falls to its minimum. The USB link and USB status stayed normal throughout, and no under-voltage flag was set.
+  - **1200 mA is the most this port held under full load**, so it is the default.
+  - Each load test warmed the battery by ~3 °C (40.7 → 43.7 °C), from the SoC's heat.
+- **`tools/phone/session-up.sh`** (phone) and **`tools/session-up.sh`** (PC: pushes the files, then runs it). They bring a fresh boot to the baseline: PMIC watchdog armed with its feeder, `qcom_pmi8994_fg`, governor at 1200 mA (`CHG_TARGET=500` skips it). Each step is skipped if already done.
+- **11:37:23** reboot (kernel #50, EFIESP unchanged), up 11:38:19.
+  - The firmware had put **500 mA back** (`IL_CFG` `04`), as expected.
+  - `bash tools/session-up.sh`: watchdog armed, driver loaded, governor started.
+  - 1200 mA in force by 11:38:53, battery **+279 mA** at 90 %, 41.2 °C, Good.

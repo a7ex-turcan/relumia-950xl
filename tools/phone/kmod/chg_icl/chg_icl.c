@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * chg_icl: one-shot module that sets the PMI8994 charger's USB input current limit (#11).
- *   insmod chg_icl.ko ma=900     (only 500 or 900; the firmware's own value is 500)
+ *   insmod chg_icl.ko ma=900     (only 500, 900, 1200 or 1500; the firmware's own value is 500)
  *
- * OWNER-GATED: the owner approved this on 16 Dec 2026 for 900 mA, attended and watched
- * (tools/phone/chg-watch.sh reverts it). It writes exactly two registers of the USB_CHGPTH
- * peripheral (SID 2, 0x1300): the secure-access unlock (0x13D0 = 0xA5) and IL_CFG (0x13F2,
- * bits 4:0, the qpnp-smbcharger 8994 table: code 4 = 500 mA, 9 = 900 mA). The limit applies in
+ * OWNER-GATED: the owner approved raising the limit on 16 Dec 2026 (900 mA attended, then
+ * "whatever you decide ... squeeze the max"). Use it through tools/phone/chg-watch.sh, which
+ * backs it off on heat and reverts it on anything abnormal. It writes exactly two registers of
+ * the USB_CHGPTH peripheral (SID 2, 0x1300): the secure-access unlock (0x13D0 = 0xA5) and IL_CFG
+ * (0x13F2, bits 4:0, the qpnp-smbcharger 8994 table: code 4 = 500 mA, 9 = 900 mA, 13 = 1200 mA,
+ * 16 = 1500 mA, the most a BC1.2 charging downstream port (CDP) may supply). The limit applies in
  * high-current mode (CMD_IL 0x1340 bit 0, which the firmware sets) and AICL may still lower it.
  * Every boot the firmware programs 500 mA again. The regmap is found through the read-only
  * fuel-gauge node (patch 0203). The module stays loaded; rmmod does nothing.
@@ -29,7 +31,7 @@
 
 static int ma;
 module_param(ma, int, 0444);
-MODULE_PARM_DESC(ma, "USB input current limit in mA: 500 or 900");
+MODULE_PARM_DESC(ma, "USB input current limit in mA: 500, 900, 1200 or 1500");
 
 static int __init chg_icl_init(void)
 {
@@ -43,8 +45,12 @@ static int __init chg_icl_init(void)
 		code = 4;
 	else if (ma == 900)
 		code = 9;
+	else if (ma == 1200)
+		code = 13;
+	else if (ma == 1500)
+		code = 16;
 	else {
-		pr_err("chg_icl: ma=%d refused, only 500 or 900\n", ma);
+		pr_err("chg_icl: ma=%d refused, only 500, 900, 1200 or 1500\n", ma);
 		return -EINVAL;
 	}
 
