@@ -1493,3 +1493,22 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - Our nominal floor vote keeps the rail at 895 mV even at 148–448 MHz. Windows votes no corner, so a lower floor (SVS) would save power: to test.
   - Windows also raises the MMSS NoC AHB clock at the top levels.
   - msm sets the top OPP at each GPU power-up until devfreq's next sample (≤50 ms).
+
+## 16 Dec — GPU (#9): an SVS floor for VDD_GFX instead of nominal (kernel #84)
+
+- Windows votes no VDD_GFX corner at all, and the RPM raised the rail for the top clocks by itself (#83). So `vdd_gfx_corner` now asks for `rpmpd_opp_svs_soc` instead of `rpmpd_opp_nom`. Any floor at or below what the RPM gives the GPU clock still runs it at least as high as Windows does.
+- **22:34:28 `write_efiesp.py efiesp-cityman-gpu24.bin`** (#84, sha256 `6c2b2b7364236045b0eac15a54cdf0300d6e5dc3b057e303b5796c9980bae2a4`, `--expect-current 85c473f7…`), verified.
+- **`gpu-steps.sh`:** the RPM's own table shows through.
+
+  | GPU clock | gltest | S2, SVS floor | S2, nominal floor (#83) |
+  |---|---|---|---|
+  | 148 MHz | 121 fps | 760 mV | 895 mV |
+  | 178 MHz | 145 fps | 810 mV | 895 mV |
+  | 303 MHz | 240 fps | 810 mV | 895 mV |
+  | 388 MHz | 300 fps | 855 mV | 895 mV |
+  | 448 MHz | 342 fps | 895 mV | 895 mV |
+  | 508 MHz | 380 fps | 955 mV | 955 mV |
+  | 628 MHz | 449 fps | 1000 mV | 1000 mV |
+
+  The 148 MHz figure (760 mV) is from the soak. The quick step read 810 mV just after a power-up at the top OPP.
+- **Soak at the lowered levels:** 148 MHz × 15000 frames (124 s), 303 × 15000 (62 s), 388 × 15000 (50 s). All correct, 0 GPU or SMMU faults.

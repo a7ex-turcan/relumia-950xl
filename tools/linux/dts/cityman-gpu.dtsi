@@ -10,8 +10,10 @@
  *    took down the PMI8994 RPM regulator device and the boost-bypass PM8994's LDOs use);
  *  - corner ("corn") and enable ("swen") requests are accepted: rpmpd's VDDGFX domain sends
  *    only those. vdd_gfx_corner below turns it into the regulator the GX GDSC switches on
- *    before GX powers up and off after it powers down (mmcc's VDD_GFX supply): nominal
- *    corner while GX is on, no corner vote while it is off.
+ *    before GX powers up and off after it powers down (mmcc's VDD_GFX supply): an SVS
+ *    floor while GX is on, no corner vote while it is off. The RPM raises the rail for the
+ *    GPU clock itself (Live, PMI8994 S2: 760 mV at 148 MHz, 810 at 178-303, 855 at 388,
+ *    895 at 448, 955 at 508, 1000 at 628); a nominal floor held 895 mV at every clock.
  * msm8994-msft-lumia-octagon.dtsi has S2 as a directly controlled SPMI regulator ("vdd_gfx")
  * with no consumer: Linux set it to 980 mV at boot and switched it off as unused 32 s later,
  * behind the RPM's back. Disabled here: S2 stays as UEFI and the RPM leave it (on at boot).
@@ -55,12 +57,12 @@
 };
 
 / {
-	/* VDD_GFX by corner (see top); one fixed corner for every GPU clock so far */
+	/* VDD_GFX by corner (see top): an SVS floor, the RPM adds what the GPU clock needs */
 	vdd_gfx_corner: regulator-vdd-gfx {
 		compatible = "regulator-fixed-domain";
 		regulator-name = "vdd_gfx_corner";
 		power-domains = <&rpmpd MSM8994_VDDGFX>;
-		required-opps = <&rpmpd_opp_nom>;
+		required-opps = <&rpmpd_opp_svs_soc>;
 	};
 };
 
