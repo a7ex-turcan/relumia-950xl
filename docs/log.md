@@ -940,3 +940,22 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - Cycles 1 and 2: resumed 1 s after the alarm, `wakeup_irq` 26.
   - **Cycle 3: the owner pressed the power key ~10:02:24. It resumed 38 s before the alarm, `wakeup_irq` 36, two `pm8941_pwrkey` interrupts (press and release), USB alive after 1 s.**
 - **The power key wakes the phone from s2idle.** Not done yet: the measured power draw in s2idle, and sleeping longer than the PMIC watchdog's 60 s.
+
+## 16 Dec — Why reset 2's panic hung, and the PMIC bite on panic (#19)
+
+- **Where reset 2's panic came from:** the APSS watchdog's bark only logs `pretimeout event` (noop governor, 15 Dec 22:37), so it was not that. #43 has the **buddy hard-lockup detector** (`HARDLOCKUP_DETECTOR_BUDDY`, `hardlockup_panic` 1). A CPU stuck in the A57 power collapse is a hard lockup to its neighbour, so: panic → `panic=5` → PSCI `SYSTEM_RESET`.
+- **10:07:21, experiment 1**, kernel #43: `kernel.panic` 120, both feeders running, `echo c > /proc/sysrq-trigger`.
+  - The phone was back at 10:08:44, POFF_REASON1 `0x02`: a reset about 30 s after the panic. That was **the APSS watchdog** (its feeder had stopped; the panic loop keeps a CPU busy, so its counter runs at full speed). It came before the PMIC watchdog's 60 s and before the panic's own 120 s.
+- **10:09:03, experiment 1b:** the same, but the APSS feeder was stopped first with SIGTERM (magic close, APSS watchdog off).
+  - Back at 10:11:05, POFF_REASON1 **`0x04` (PMIC_WD)**, a bite about 60 s after the panic. **The PMIC watchdog does reset a kernel halted in a panic.**
+- **So reset 2 failed in the reboot path, not in the watchdog.**
+  - After the hard-lockup panic, `panic=5` called PSCI `SYSTEM_RESET` (EL2 hypervisor → TZ), with one CPU stuck inside TZ's power-collapse code. That call hung.
+  - Neither watchdog acted afterwards. Their resets also go through TZ or are configured by it, so presumably that path disables or blocks them (inferred, not observable).
+  - In resets 1, 3 and 4 the PSCI reset or the PMIC watchdog got there first.
+- **Fix, patch 0014** (`pm8916_wdt`, bring-up aid): a panic notifier (priority `INT_MAX`). If the watchdog is running, it sets S2 to 0 s and S1 to 1 s and pets it, so the PMIC hard-resets the phone about 1 s after any panic, before the kernel ever calls PSCI.
+  - Allowed in panic context: the PMIC regmap is `fast_io` and the SPMI bus takes a raw spinlock. If a stopped CPU holds that lock the notifier spins, and the running watchdog still bites at its normal timeout.
+  - `bite_on_panic=0` restores the plain panic reboot.
+- **Patch 0014 tested (Live, kernel #43 with the rebuilt `pm8916_wdt.ko`; module only, the EFIESP is unchanged):**
+  - **Test A, 10:13:21:** normal settings (both feeders, `panic=5`), sysrq-c. Back at 10:14:16, i.e. reset about 1 s after the panic, POFF_REASON1 **`0x04` (PMIC_WD)**. Without the patch this setup reboots through PSCI (`0x02`).
+  - **Test B, 10:14:31:** APSS watchdog off, `kernel.panic` 120 (as in experiment 1b, which took 60 s), sysrq-c. Back at 10:15:25 (54 s, i.e. a bite within about 1 s), POFF_REASON1 `0x04`.
+  - **A panic now ends in a PMIC hard reset within about a second, without the PSCI path that hung in reset 2.** This holds whenever the PMIC feeder runs, which every test requires anyway.

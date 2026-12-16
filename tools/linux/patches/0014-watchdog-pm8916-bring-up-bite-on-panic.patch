@@ -1,0 +1,81 @@
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -4,6 +4,7 @@
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/panic_notifier.h>
+ #include <linux/property.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+@@ -40,6 +41,7 @@
+ 	struct regmap *regmap;
+ 	struct watchdog_device wdev;
+ 	u32 baseaddr;
++	struct notifier_block panic_nb;
+ };
+ 
+ static int pm8916_wdt_start(struct watchdog_device *wdev)
+@@ -137,6 +139,44 @@
+ 	.set_pretimeout = pm8916_wdt_set_pretimeout,
+ };
+ 
++/*
++ * Bring-up aid (cityman, not for upstream): on a panic, if the watchdog is running, make it
++ * bite about a second later instead of leaving the reboot to the PSCI SYSTEM_RESET call. That
++ * call goes through the EL2 hypervisor and TZ, and on 16 Dec, with a CPU stuck in TZ, it hung
++ * after a hard-lockup panic while this watchdog, running, never reset the phone. The PMIC's
++ * hard reset needs no CPU. The PMIC regmap is fast_io and the SPMI bus takes a raw spinlock,
++ * so these writes are allowed here; if a stopped CPU holds that lock they spin, and the
++ * running watchdog still bites at its normal timeout. bite_on_panic=0 restores the plain
++ * panic reboot.
++ */
++static bool bite_on_panic = true;
++module_param(bite_on_panic, bool, 0644);
++MODULE_PARM_DESC(bite_on_panic, "On panic, make a running watchdog bite in ~1 s (bring-up aid)");
++
++static int pm8916_wdt_panic(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct pm8916_wdt *wdt = container_of(nb, struct pm8916_wdt, panic_nb);
++
++	if (!bite_on_panic ||
++	    !(watchdog_active(&wdt->wdev) || watchdog_hw_running(&wdt->wdev)))
++		return NOTIFY_DONE;
++
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, 0);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
++		     PM8916_WDT_MIN_TIMEOUT);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_PET, WATCHDOG_PET_BIT);
++	pr_emerg("pm8916_wdt: panic, PMIC watchdog bites in %d s\n", PM8916_WDT_MIN_TIMEOUT);
++
++	return NOTIFY_DONE;
++}
++
++static void pm8916_wdt_panic_unregister(void *data)
++{
++	struct pm8916_wdt *wdt = data;
++
++	atomic_notifier_chain_unregister(&panic_notifier_list, &wdt->panic_nb);
++}
++
+ static int pm8916_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -230,7 +270,16 @@
+ 	watchdog_init_timeout(&wdt->wdev, 0, dev);
+ 	pm8916_wdt_configure_timers(&wdt->wdev);
+ 
+-	return devm_watchdog_register_device(dev, &wdt->wdev);
++	err = devm_watchdog_register_device(dev, &wdt->wdev);
++	if (err)
++		return err;
++
++	/* Ahead of other panic notifiers: this one only arms a timer. */
++	wdt->panic_nb.notifier_call = pm8916_wdt_panic;
++	wdt->panic_nb.priority = INT_MAX;
++	atomic_notifier_chain_register(&panic_notifier_list, &wdt->panic_nb);
++
++	return devm_add_action_or_reset(dev, pm8916_wdt_panic_unregister, wdt);
+ }
+ 
+ /*
