@@ -1583,3 +1583,4 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
 - **23:53–23:56, three s2idle cycles** OK:
   - With `scaling_min_freq` pinned at 1958.4 MHz, cpufreq cannot take the suspend OPP (`__cpufreq_driver_target` clamps it to min). The PLL stayed at 1958.4 through suspend without the MX vote, without a problem.
   - Under the performance governor the A57 went to 384 MHz around suspend: its `time_in_state` grew by 60 ms (s2idle stops the clocks the stats count with).
+- **17 Dec 00:00:26, kernel #91 up again** (reboot for a display-up fix). On every earlier run msm logged `failed to load a420_pm4.fw` (error -2) at display-up: it asks for the GPU microcode when it binds the GPU, and only gpu-up pushed it, 15 s later. `tools/display-up.sh` now pushes it and sets the firmware path to `/tmp/t/fw` first. Result: `loaded qcom/a420_pm4.fw` at bind, no error; gltest 408.9 fps.
