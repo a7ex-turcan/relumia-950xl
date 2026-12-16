@@ -141,6 +141,8 @@ fi
 
 echo "=== 4. Exporting artifacts to $OUT ==="
 cp "$BUILD/kbuild/arch/arm64/boot/vmlinuz.efi" "$OUT/vmlinuz.efi"
+# Android's build wants the plain Image as TARGET_PREBUILT_KERNEL (tools/lineage/stage-kernel.sh)
+if [ "${ANDROID:-0}" = 1 ]; then cp "$BUILD/kbuild/arch/arm64/boot/Image" "$OUT/Image"; fi
 cp "$BUILD/kbuild/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb" "$OUT/cityman.dtb"
 cp /usr/lib/systemd/boot/efi/systemd-bootaa64.efi "$OUT/BOOTAA64.EFI"
 cp "$BUILD/kbuild/.config" "$OUT/kernel.config"

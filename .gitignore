@@ -19,6 +19,8 @@ firmware/
 
 # Downloaded tools, worktrees, and build output
 vendor/
+# ...but Android sepolicy directories are called vendor/ too, and ours are sources
+!android/**/sepolicy/vendor/
 out/
 build/
 

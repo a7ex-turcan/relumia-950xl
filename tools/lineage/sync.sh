@@ -11,6 +11,8 @@ cd "$SRC"
 if [ ! -d .repo ]; then
 	repo init -u https://github.com/LineageOS/android.git -b lineage-24.0 --git-lfs --depth=1 --no-clone-bundle
 fi
+mkdir -p .repo/local_manifests
+cp "$(dirname "$(readlink -f "$0")")/local_manifests/"*.xml .repo/local_manifests/
 date "+sync start %F %T"
 for try in 1 2 3; do
 	repo sync -c -j"$JOBS" --no-tags --no-clone-bundle --optimized-fetch --force-sync --retry-fetches=3 && break

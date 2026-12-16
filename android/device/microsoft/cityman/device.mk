@@ -1,0 +1,67 @@
+#
+# SPDX-FileCopyrightText: relumia-950xl contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Microsoft Lumia 950 XL (cityman), Qualcomm MSM8994, on a mainline 6.12 kernel (#8).
+# The kernel comes prebuilt from this repo's Docker build (tools/lineage/stage-kernel.sh).
+
+DEVICE_PATH := device/microsoft/cityman
+
+# SoC: qcom-common has no msm8994 family upstream; tools/lineage/setup-tree.sh adds soc/msm8994
+TARGET_QCOM_SOC := msm8994
+TARGET_QCOM_SOC_FAMILY := msm8994
+
+$(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
+
+# Display: 1440x2560, 5.7" (515 ppi)
+PRODUCT_AAPT_CONFIG := normal
+PRODUCT_AAPT_PREF_CONFIG := xxxhdpi
+TARGET_SCREEN_HEIGHT := 2560
+TARGET_SCREEN_WIDTH := 1440
+$(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
+
+# s2idle works on this kernel (Live, 16 Dec)
+TARGET_SUPPORTS_SUSPEND := true
+
+# Storage: internal emulated storage; the SD card is adoptable (owner's decision, fstab)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
+
+# Init, fstab
+PRODUCT_PACKAGES += \
+    fstab.cityman \
+    fstab.cityman.ramdisk \
+    init.cityman.rc \
+    init.recovery.cityman.rc \
+    ueventd.cityman.rc \
+    zram.rc
+
+PRODUCT_PACKAGES += \
+    vndservicemanager
+
+# Sensors on IIO (Live, #13): accelerometer and gyroscope (ICM-20x4x), magnetometer,
+# barometer, light and proximity
+PRODUCT_PACKAGES += \
+    android.hardware.sensor.accelerometer.prebuilt.xml \
+    android.hardware.sensor.barometer.prebuilt.xml \
+    android.hardware.sensor.compass.prebuilt.xml \
+    android.hardware.sensor.gyroscope.prebuilt.xml \
+    android.hardware.sensor.light.prebuilt.xml \
+    android.hardware.sensor.proximity.prebuilt.xml
+
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml
+
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.sf.lcd_density=560
+
+# The kernel is 6.12, older than Android 17's launch kernels
+PRODUCT_OTA_ENFORCE_VINTF_KERNEL_REQUIREMENTS := false
+TARGET_FOLLOWS_LATEST_SHIPPING_API_LEVEL := true
+TARGET_FOLLOWS_LATEST_VINTF_TARGET_LEVEL := true
+
+PRODUCT_SOONG_NAMESPACES += \
+    $(DEVICE_PATH)
+
+# Firmware and modules that are not open (W10M's Wi-Fi board data, BT): extracted locally,
+# never committed (tools/lineage/extract-files.sh)
+$(call inherit-product-if-exists, vendor/microsoft/cityman/cityman-vendor.mk)

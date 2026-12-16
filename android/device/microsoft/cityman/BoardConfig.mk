@@ -1,0 +1,74 @@
+#
+# SPDX-FileCopyrightText: relumia-950xl contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+
+DEVICE_PATH := device/microsoft/cityman
+
+include device/mainline/qcom-common/BoardConfigMainlineQcomCommon.mk
+
+AB_OTA_UPDATER := false
+
+# Boot: no boot partition. UEFI -> systemd-boot on EFIESP -> a loader entry on the XBOOTLDR
+# partition with the kernel, ramdisk.img and the DTB (docs/android-partitions.md, #29).
+# boot.img is still built, only as a container for the build's own checks.
+TARGET_NO_BOOTLOADER := true
+TARGET_PREBUILT_KERNEL := device/microsoft/cityman-kernel/Image
+BOARD_KERNEL_IMAGE_NAME := Image
+BOARD_RAMDISK_USE_LZ4 := true
+
+# What the kernel command line needs on this board, on top of the mainline-common set:
+# no ACPI (the DT describes the board), clocks/power domains the firmware left on stay on, and a
+# reboot 5 s after a panic (no serial console, and RAM does not survive a reset here).
+# tools/lineage/make-loader-entry.sh writes this into the systemd-boot entry.
+BOARD_KERNEL_CMDLINE := \
+    $(MAINLINE_COMMON_ANDROIDBOOT_PARAMS) \
+    $(MAINLINE_COMMON_KERNEL_PARAMS) \
+    $(MAINLINE_QCOM_SOC_ANDROIDBOOT_PARAMS) \
+    $(MAINLINE_QCOM_SOC_KERNEL_PARAMS) \
+    androidboot.hardware=cityman \
+    androidboot.verifiedbootstate=orange \
+    androidboot.selinux=permissive \
+    acpi=off \
+    audit=0 \
+    panic=5 \
+    console=tty0 \
+    fbcon=font:TER16x32
+
+# Kernel modules: everything our kernel build makes as a module goes to /vendor/lib/modules;
+# init.cityman.rc loads them with modprobe (dependencies from depmod)
+BOARD_VENDOR_KERNEL_MODULES := $(wildcard device/microsoft/cityman-kernel/modules/*.ko)
+BOARD_VENDOR_KERNEL_MODULES_LOAD := $(strip $(shell cat $(DEVICE_PATH)/modules.load))
+BOARD_KERNEL_MODULES_LOAD_ALLOW_MISSING := true
+TARGET_AUTO_COLLECT_KERNEL_MODULE_DEPS := true
+
+# Partitions (eMMC, 512-byte sectors). super holds the dynamic partitions.
+BOARD_FLASH_BLOCK_SIZE := 131072
+BOARD_SUPER_PARTITION_SIZE := 6442450944
+BOARD_SUPER_PARTITION_GROUPS := cityman_dynamic_partitions
+BOARD_CITYMAN_DYNAMIC_PARTITIONS_SIZE := 6438256640
+BOARD_CITYMAN_DYNAMIC_PARTITIONS_PARTITION_LIST := system system_ext product vendor
+BOARD_BUILD_SUPER_IMAGE_BY_DEFAULT := true
+BOARD_USES_METADATA_PARTITION := true
+
+BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
+BOARD_SYSTEM_EXTIMAGE_FILE_SYSTEM_TYPE := erofs
+BOARD_PRODUCTIMAGE_FILE_SYSTEM_TYPE := erofs
+BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
+TARGET_COPY_OUT_SYSTEM_EXT := system_ext
+TARGET_COPY_OUT_PRODUCT := product
+TARGET_COPY_OUT_VENDOR := vendor
+
+BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := f2fs
+TARGET_USERIMAGES_USE_F2FS := true
+TARGET_USERIMAGES_USE_EXT4 := true
+
+# Recovery: a second loader entry (kernel + recovery ramdisk), not a partition
+TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/fstab/fstab.cityman
+TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
+TARGET_RECOVERY_DENSITY := xxxhdpi
+
+TARGET_VENDOR_PROP += $(DEVICE_PATH)/properties/vendor.prop
+
+BOARD_VENDOR_SEPOLICY_DIRS += \
+    $(DEVICE_PATH)/sepolicy/vendor

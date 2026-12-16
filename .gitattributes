@@ -1,0 +1,8 @@
+# Files that are run or read on Linux and Android keep LF in every checkout. core.autocrlf would give
+# them CRLF on Windows, and a CRLF Makefile continuation or shell script breaks (setup-tree.sh copies
+# android/ into the LineageOS tree as it is). text=auto leaves binary files alone.
+*.sh text eol=lf
+android/** text=auto eol=lf
+tools/linux/** text=auto eol=lf
+tools/lineage/** text=auto eol=lf
+tools/phone/** text=auto eol=lf

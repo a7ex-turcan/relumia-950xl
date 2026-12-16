@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Lumia 950 XL (cityman), LineageOS 24.0 (#8): the mainline device projects, as the
+     lineage.dependencies of device/mainline/{common,qcom-common,generic} list them, recursively.
+     tools/lineage/sync.sh copies this file into .repo/local_manifests/. -->
+<manifest>
+  <project path="device/mainline/common" name="LineageOS/android_device_mainline_common" remote="github" revision="lineage-24.0" />
+  <project path="device/mainline/qcom-common" name="LineageOS/android_device_mainline_qcom-common" remote="github" revision="lineage-24.0" />
+  <project path="device/mainline/generic" name="LineageOS/android_device_mainline_generic" remote="github" revision="lineage-24.0" />
+  <project path="hardware/mainline/common" name="LineageOS/android_hardware_mainline_common" remote="github" revision="lineage-24.0" />
+  <project path="hardware/mainline/qcom" name="LineageOS/android_hardware_mainline_qcom" remote="github" revision="lineage-24.0" />
+  <project path="vendor/mainline" name="LineageOS/android_vendor_mainline" remote="github" revision="lineage-24.0" />
+  <project path="kernel/mainline/configs" name="LineageOS/android_kernel_mainline_configs" remote="github" revision="lineage-24.0" />
+  <project path="external/linux-firmware-mainline" name="LineageOS/android_external_linux-firmware-mainline" remote="github" revision="lineage-24.0" />
+  <project path="external/mesa" name="LineageOS/android_external_mesa" remote="github" revision="lineage-24.0" />
+  <project path="external/drm_hwcomposer-upstream" name="LineageOS/android_external_drm_hwcomposer-upstream" remote="github" revision="lineage-24.0" />
+  <project path="external/minigbm-upstream" name="LineageOS/android_external_minigbm-upstream" remote="github" revision="lineage-24.0" />
+  <project path="external/tinyhal" name="LineageOS/android_external_tinyhal" remote="github" revision="lineage-24.0" />
+  <project path="hardware/sony/timekeep" name="LineageOS/android_hardware_sony_timekeep" remote="github" revision="lineage-24.0" />
+  <project path="external/alsa-lib" name="LineageOS/android_external_alsa-lib" remote="github" revision="lineage-24.0" />
+  <project path="external/alsa-ucm-conf" name="LineageOS/android_external_alsa-ucm-conf" remote="github" revision="lineage-24.0" />
+  <project path="prebuilts/bootmgr" name="LineageOS/android_prebuilts_bootmgr" remote="github" revision="lineage-24.0" />
+  <project path="external/libdisplay-info-upstream" name="LineageOS/android_external_libdisplay-info-upstream" remote="github" revision="lineage-24.0" />
+  <project path="prebuilts/mesa-build-dep" name="LineageOS/android_prebuilts_mesa-build-dep" remote="github" revision="lineage-24.0" />
+</manifest>

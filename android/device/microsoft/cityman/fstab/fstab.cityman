@@ -1,0 +1,21 @@
+# Lumia 950 XL (cityman): the Android partitions on the eMMC next to Windows 10 Mobile
+# (docs/android-partitions.md). <src> <mnt_point> <type> <mnt_flags and options> <fs_mgr_flags>
+
+system                                     /system       erofs  ro                                                    wait,logical,first_stage_mount
+system_ext                                 /system_ext   erofs  ro                                                    wait,logical,first_stage_mount
+product                                    /product      erofs  ro                                                    wait,logical,first_stage_mount
+vendor                                     /vendor       erofs  ro                                                    wait,logical,first_stage_mount
+
+/dev/block/by-name/metadata                /metadata     ext4   noatime,nosuid,nodev,discard                          wait,check,formattable,first_stage_mount
+/dev/block/by-name/misc                    /misc         emmc   defaults                                              defaults
+/dev/block/by-name/xbootldr                /xbootldr     vfat   noatime,nosuid,nodev,noexec,umask=0077                wait,nofail
+
+# Not encrypted for bring-up. Mainline has no dm-default-key (metadata encryption), and the SoC
+# has no inline crypto; FBE (fscrypt v2, software) comes once Android runs.
+/dev/block/by-name/userdata                /data         f2fs   noatime,nosuid,nodev,discard,reserve_root=32768       latemount,wait,check,quota,formattable
+/dev/block/by-name/userdata                /data         ext4   noatime,nosuid,nodev,discard                          latemount,wait,check,quota,formattable
+
+# microSD (sdhc2): adoptable storage, for moving apps to the card (owner's decision)
+/devices/platform/soc@0/f98a4900.mmc/mmc_host/mmc*  auto  auto  defaults  voldmanaged=sdcard1:auto,encryptable=userdata
+
+/dev/block/zram0                           none          swap   defaults                                              zramsize=50%

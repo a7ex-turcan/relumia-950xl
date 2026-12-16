@@ -1,0 +1,36 @@
+# Lumia 950 XL (cityman)
+
+on early-init
+    # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
+    # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs)
+    write /proc/sys/kernel/printk_devkmsg on
+
+on post-fs
+    # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
+    # the list and its order come from the kernel build (modules.load)
+    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
+    trigger start_all_remoteproc
+
+on post-fs-data
+    mkdir /metadata/cityman 0770 root system
+    # keep the previous boot's log, then log this one
+    copy /metadata/cityman/kmsg.txt /metadata/cityman/kmsg-prev.txt
+    start cityman_klog
+
+on property:sys.boot_completed=1
+    # boot finished: stop the bring-up kernel log copy
+    stop cityman_klog
+
+# The PM8994 PON watchdog (pm8916_wdt, loaded with the modules) resets the phone if Android
+# hangs; watchdogd feeds it every 10 s with a 30 s timeout
+service watchdogd /system/bin/watchdogd 10 20
+    class core
+    oneshot
+    seclabel u:r:watchdogd:s0
+
+service cityman_klog /vendor/bin/sh -c "cat /dev/kmsg > /metadata/cityman/kmsg.txt"
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0

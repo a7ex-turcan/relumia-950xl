@@ -1,0 +1,14 @@
+pm8916_wdt
+qcom_pmi8994_fg
+qcom-pmi8994-haptics
+ocmem
+msm
+panel-microsoft-cityman
+phy-qcom-qmp-pcie-msm8994
+ath10k_pci
+hci_uart
+inv_icm20x4x
+ak8975
+zpa2326_i2c
+tsl2772
+nxp-nci_i2c

@@ -1,0 +1,5 @@
+# Lumia 950 XL (cityman)
+
+# adb from the first boot, for bring-up (userdebug)
+persist.sys.usb.config=adb
+ro.adb.secure=0

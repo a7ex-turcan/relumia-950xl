@@ -1,0 +1,4 @@
+# Lumia 950 XL (cityman): recovery
+
+on init
+    setprop sys.usb.configfs 1

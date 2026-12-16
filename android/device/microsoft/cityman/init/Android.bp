@@ -1,0 +1,24 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+
+prebuilt_etc {
+    name: "init.cityman.rc",
+    src: "init.cityman.rc",
+    sub_dir: "init/hw",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "init.recovery.cityman.rc",
+    src: "init.recovery.cityman.rc",
+    sub_dir: "init",
+    recovery: true,
+}
+
+prebuilt_etc {
+    name: "ueventd.cityman.rc",
+    src: "ueventd.cityman.rc",
+    vendor: true,
+}

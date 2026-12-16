@@ -1,0 +1,2 @@
+# The XBOOTLDR partition (FAT32) with the kernel and ramdisks
+type xbootldr_block_device, dev_type;

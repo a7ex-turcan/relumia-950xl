@@ -1,0 +1,4 @@
+# Lumia 950 XL (cityman)
+
+# backlight (msm DRM's DSI backlight)
+/sys/class/backlight/*  brightness  0664  system  system

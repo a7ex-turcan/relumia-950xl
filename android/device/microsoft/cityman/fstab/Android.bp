@@ -1,0 +1,13 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// fstab.cityman in /vendor/etc, and (as the fstab.cityman.ramdisk variant) in the ramdisk for
+// first-stage mount
+prebuilt_etc {
+    name: "fstab.cityman",
+    src: "fstab.cityman",
+    vendor: true,
+    ramdisk_available: true,
+}
