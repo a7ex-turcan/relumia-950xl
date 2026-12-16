@@ -1405,3 +1405,37 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - The `pp done` timeouts while blanked.
   - An in-kernel VDD_GFX vote.
   - GPU devfreq/thermal limits.
+
+## 16 Dec — GPU (#9): VDD_GFX voted by the kernel (regulator-fixed-domain), and RPM requests in noirq (patch 0037)
+
+- **Design:**
+  - `cityman-gpu.dtsi` gets `vdd_gfx_corner`, a `regulator-fixed-domain` on rpmpd's `MSM8994_VDDGFX` (PMI8994 S2, corner and enable keys only, never `uv`) with `required-opps = <&rpmpd_opp_nom>` (corner 4, what `rpm_probe` voted by hand).
+  - It is mmcc's `VDD_GFX-supply`, the supply mainline's GX GDSC already has: switched on before GX powers up and off after GX powers down.
+  - `display-up.sh`/`gpu-up.sh` no longer load `rpm_probe`.
+- **21:23:36 `write_efiesp.py efiesp-cityman-gpu21.bin`** (#80, sha256 `13248842…`, `--expect-current b95397d2…`), verified.
+  - At boot the regulator is registered (disabled), the RPM's `gfx` domain is on at perf state 0, and GX is off.
+  - display-up and gpu-up with no hand vote, sampled every 0.25 s: perf state **4 in all 59 samples with GX on, 0 in all 25 with GX off**.
+  - gltest DRAWN CORRECTLY (also from corner 0, after an idle collapse). kmscube 59.78 frames/s on the panel (camera).
+  - Boot cycles: 4 of 4 clean (21:27–21:32), then 4 more (21:43–21:49). The one in between failed (below).
+- **21:32:51, s2idle on #80, then gltest after resume: the phone hung.**
+  - POFF_REASON1 was overwritten by my next command. **Reading the whole PM8994 regmap debugfs file (`grep` over `0-00/registers`) itself reset the phone** (PS_HOLD). Read only the lines needed, with `dd … skip=$((0x808))`.
+  - Reproduced 21:37: s2idle was fine and the feeder restarted; **the GPU's first power-up after resume hung the phone: POFF `0x04` (PMIC watchdog)**.
+  - The suspend log showed two noirq callbacks taking 5 s each, the RPM request timeout:
+    - `regulator-vdd-gfx: genpd_suspend_noirq returned 0 after 5084132 usecs`
+    - `qcom-iommu …fdb18000: genpd_resume_noirq returned 0 after 5052187 usecs`
+  - After resume came `unbalanced disables for vdd_gfx_corner`.
+- **Cause:**
+  - genpd switches rpmpd domains in its noirq phases, and in resume_noirq it powers the GX GDSC back on, which enables its supply. Both send RPM requests.
+  - smd-rpm waits for the RPM's answer on the SMD edge interrupt, which is disabled from `suspend_device_irqs()` on, so the wait timed out.
+  - genpd's resume power-on ignores the error, so GX counted as on while it was off. The next GPU access hung the bus.
+  - With the hand vote (#79) nothing sent RPM requests in noirq, which is why that s2idle test passed.
+- **Fix, patch 0037:** qcom_smd requests the edge interrupt with `IRQF_NO_SUSPEND`, as mainline's `qcom_glink_rpm`/`qcom_glink_smem` do.
+- **21:52:20 `efiesp-cityman-gpu22.bin`** (#81, sha256 `e740f42fa9357bd51d7b6c9310ffbe668663dd4dbf02eff4caa80325740c14bc`, `--expect-current 13248842…`), verified.
+  - Boot cycle clean.
+  - s2idle: the same two callbacks now take **483 µs and 1020 µs**, with no unbalanced disable.
+  - After resume: GX off, regulator disabled, corner 0. Then **gltest DRAWN CORRECTLY at 120 frames/s**, 0 faults.
+  - Two more s2idle + gltest rounds: GPU correct, console OK (camera). But those two suspends were aborted, see below.
+- **Other findings:**
+  - **A second suspend is refused after any resume:** `msm_kms_pm_prepare [msm] returns -22`, "not prepared for power transition". `drm_mode_config_helper_suspend()`'s disable-all commit fails after one resume.
+  - The `mdp5_ctl_set_cursor: unsupported configuration` and `panel …: reading ID1 (da) failed: 0` errors (#23) also appear at every boot's display-up (with `msm_dsi_host_cmd_rx: Invalid response cmd`), not only after resume.
+  - 21:40, #80: one display-up on a fresh boot reset the phone with POFF `0x02` (PS_HOLD), with no kernel log (listener not armed). It was the boot right after the PMIC watchdog reset, and the 8 display-ups around it passed (#25).

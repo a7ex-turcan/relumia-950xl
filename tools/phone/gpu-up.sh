@@ -7,9 +7,6 @@
 FW=/tmp/t/fw; R=/tmp/alp
 temps() { for z in /sys/class/thermal/thermal_zone*; do printf '%s=%s ' "$(cat $z/type)" "$(( $(cat $z/temp) / 1000 ))"; done; echo; }
 grep -q '^msm ' /proc/modules || { echo "msm not loaded: run display-up.sh first"; exit 1; }
-# Nothing votes VDD_GFX (PMI8994 S2, the RPM's) yet: vote nominal corner by hand. Corner and
-# enable votes only: an RPM voltage request for S2 resets the phone (docs/log.md, 16 Dec).
-[ -f /tmp/t/mod/rpm_probe.ko ] && insmod /tmp/t/mod/rpm_probe.ko s2_corn=4 s2_en=1 2>/dev/null
 [ -f $FW/qcom/a420_pm4.fw ] || { echo "no $FW/qcom/a420_pm4.fw"; exit 1; }
 echo -n $FW > /sys/module/firmware_class/parameters/path
 ls /dev/dri/

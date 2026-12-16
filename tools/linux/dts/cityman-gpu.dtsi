@@ -4,11 +4,14 @@
  *
  * Power: the RPM owns the GPU's rail (VDD_GFX, PMI8994 S2+S3, corner-managed) and its core
  * clock (gfx3d_clk_src, an RPM clock), as downstream and Windows (/clk/oxili) show. Linux
- * leaves S2 to it entirely (16 Dec, kernel #55, by hand with tools/phone/kmod/rpm_probe):
+ * asks it by corner only (16 Dec, kernel #55, by hand with tools/phone/kmod/rpm_probe):
  *  - a voltage ("uv") request for S2 makes the RPM reset the whole phone at once, so no RPM
  *    voltage regulator for it (kernel #56 also lost USB to an invalid 980 mV there, which
  *    took down the PMI8994 RPM regulator device and the boost-bypass PM8994's LDOs use);
- *  - corner ("corn") and enable ("swen") requests are accepted, the rpmpd way.
+ *  - corner ("corn") and enable ("swen") requests are accepted: rpmpd's VDDGFX domain sends
+ *    only those. vdd_gfx_corner below turns it into the regulator the GX GDSC switches on
+ *    before GX powers up and off after it powers down (mmcc's VDD_GFX supply): nominal
+ *    corner while GX is on, no corner vote while it is off.
  * msm8994-msft-lumia-octagon.dtsi has S2 as a directly controlled SPMI regulator ("vdd_gfx")
  * with no consumer: Linux set it to 980 mV at boot and switched it off as unused 32 s later,
  * behind the RPM's back. Disabled here: S2 stays as UEFI and the RPM leave it (on at boot).
@@ -33,10 +36,8 @@
  * both SMMUs: this and the display's, cityman-display.dtsi) at msm's first SMMU attach, the
  * GPU's bind (patch 0035), after msm first powered the display up: given at boot, the phone
  * reset at that display power-up in 26 of 33 bring-ups (kernels #65-#75). Patch 0030 keeps
- * msm's register dump out of the SMMU. Nothing in the kernel votes VDD_GFX yet (on at boot;
- * display-up.sh and gpu-up.sh vote it by hand, rpm_probe s2_corn=4 s2_en=1). Clocks and
- * levels from the downstream msm8994(-v2) GPU DT (27-600 MHz); 150 MHz at most until the
- * rail's voltage at each clock is known.
+ * msm's register dump out of the SMMU. Clocks and levels from the downstream msm8994(-v2)
+ * GPU DT (27-600 MHz); 150 MHz at most until the rail's voltage at each clock is known.
  */
 
 #include <dt-bindings/clock/qcom,mmcc-msm8994.h>
@@ -44,6 +45,20 @@
 
 &pmi8994_spmi_regulators {
 	status = "disabled";
+};
+
+/ {
+	/* VDD_GFX by corner (see top); one fixed corner for every GPU clock so far */
+	vdd_gfx_corner: regulator-vdd-gfx {
+		compatible = "regulator-fixed-domain";
+		regulator-name = "vdd_gfx_corner";
+		power-domains = <&rpmpd MSM8994_VDDGFX>;
+		required-opps = <&rpmpd_opp_nom>;
+	};
+};
+
+&mmcc {
+	VDD_GFX-supply = <&vdd_gfx_corner>;
 };
 
 &soc {

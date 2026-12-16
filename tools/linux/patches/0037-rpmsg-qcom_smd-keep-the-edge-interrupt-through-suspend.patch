@@ -1,0 +1,45 @@
+From: relumia-950xl
+Subject: [PATCH 0037] rpmsg: qcom_smd: keep the edge interrupt through suspend
+
+The SMD edge interrupt was an ordinary device interrupt, so it was off
+from suspend_device_irqs() until resume_device_irqs(). Every RPM request
+sent in between (smd-rpm waits for the RPM's answer on that interrupt)
+took the full 5 s RPM_REQUEST_TIMEOUT and reported a failure. The
+request itself still reached the RPM.
+
+Those requests come from noirq callbacks. On msm8994 (Lumia 950 XL),
+genpd powers rpmpd domains off and on in its noirq phases. It also
+powers GDSCs back on in resume_noirq, and a GDSC's supply can be an
+rpmpd-backed regulator (VDD_GFX for the GPU's GX GDSC). One s2idle cycle
+showed:
+
+  reg-fixed-voltage regulator-vdd-gfx: PM: genpd_suspend_noirq returned 0 after 5084132 usecs
+  qcom-iommu soc@0:iommu@fdb18000: PM: genpd_resume_noirq returned 0 after 5052187 usecs
+  unbalanced disables for vdd_gfx_corner
+
+genpd's resume power-on ignores errors, so the GX GDSC whose supply
+failed to enable was taken as on. GX was physically off, and the GPU's
+next register access after resume hung the phone.
+
+Request the interrupt with IRQF_NO_SUSPEND, as qcom_glink_rpm and
+qcom_glink_smem do.
+---
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -1414,8 +1414,15 @@
+ 		goto put_node;
+ 	}
+ 
++	/*
++	 * Not suspended with the device interrupts: the RPM's requests (rpmpd,
++	 * RPM clocks and regulators) wait for its answer on this interrupt,
++	 * and some come from noirq suspend and resume callbacks. As
++	 * qcom_glink_rpm and qcom_glink_smem do.
++	 */
+ 	ret = devm_request_irq(dev, irq,
+-			       qcom_smd_edge_intr, IRQF_TRIGGER_RISING,
++			       qcom_smd_edge_intr,
++			       IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND,
+ 			       node->name, edge);
+ 	if (ret) {
+ 		dev_err(dev, "failed to request smd irq\n");
