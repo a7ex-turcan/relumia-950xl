@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: Wi-Fi (#12), the QCA6174 on PCIe1.
+ *
+ * msm8994.dtsi has no PCIe nodes. Everything here comes from the phone's own
+ * firmware (ACPI \_SB.PCI0, its PEP power votes and its _ON method, which
+ * brings the link up register by register under Windows):
+ * - PCIe1, not PCIe0: the PEP votes VDD_PCIE_1, gcc_pcie_1_{pipe,slv_axi,
+ *   mstr_axi,cfg_ahb,aux} (aux at 1 MHz), LN_BB_CLK1, LDO28 1.0 V, LDO12 1.8 V.
+ * - _ON writes the PHY at 0xfc52e000, PARF at 0xfc528000 (+ DEVICE_TYPE at
+ *   0xfc529000), DBI at 0xf8800000, ELBI at 0xf8800f20, and points an iATU
+ *   config window at 0xf8900000; _CRS gives the memory window 0xf8a00000 +
+ *   5 MB, _PRT legacy INTA-D = GSIV 0x130-0x133 (SPI 272-275).
+ * - WLAN_EN is TLMM GPIO113 and PERST# TLMM GPIO35 (_ON's GpioIo fields
+ *   MOD1/MOD2); the endpoint's D0 also makes GPIO37 an input with pull-up
+ *   (WAKE#) and votes LDO30 and the PMIC-GPIO discrete supply (see
+ *   cityman-bt.dtsi: LDO30 is always-on, PM8994 GPIO9 already high).
+ * - _ON caps the link at Gen1 (Link Control 2) and drops L0s.
+ * The MSI line is not in the ACPI (Windows uses INTx): SPI 271, just below INTA,
+ * is an unverified guess, so ath10k is loaded with irq_mode=1 (legacy INTA works,
+ * verified live 16 Dec).
+ *
+ * The controller (pcie-qcom, built in) defers until its PHY appears, and the
+ * PHY driver (patch 0100) is a module: nothing here touches the hardware until
+ * phy-qcom-qmp-pcie-msm8994.ko is loaded by hand.
+ */
+
+/ {
+	wlan_en: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-en";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&tlmm 113 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		/* _ON: 2 ms after WLAN_EN, then PERST# low; the PHY setup follows */
+		startup-delay-us = <2000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_default>;
+	};
+};
+
+&soc {
+	pcie1: pcie@fc528000 {
+		compatible = "qcom,pcie-msm8994";
+		reg = <0xfc528000 0x2000>,
+		      <0xf8800000 0xf1d>,
+		      <0xf8800f20 0xa8>,
+		      <0xf8900000 0x100000>;
+		reg-names = "parf", "dbi", "elbi", "config";
+		device_type = "pci";
+		linux,pci-domain = <1>;
+		bus-range = <0x00 0xff>;
+		num-lanes = <1>;
+		max-link-speed = <1>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges = <0x02000000 0x0 0xf8a00000 0xf8a00000 0x0 0x500000>;
+
+		interrupts = <GIC_SPI 271 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "msi";
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 0x7>;
+		interrupt-map = <0 0 0 1 &intc 0 272 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 2 &intc 0 273 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 3 &intc 0 274 IRQ_TYPE_LEVEL_HIGH>,
+				<0 0 0 4 &intc 0 275 IRQ_TYPE_LEVEL_HIGH>;
+
+		clocks = <&gcc GCC_PCIE_1_PIPE_CLK>,
+			 <&gcc GCC_PCIE_1_AUX_CLK>,
+			 <&gcc GCC_PCIE_1_CFG_AHB_CLK>,
+			 <&gcc GCC_PCIE_1_MSTR_AXI_CLK>,
+			 <&gcc GCC_PCIE_1_SLV_AXI_CLK>;
+		clock-names = "pipe", "aux", "cfg", "bus_master", "bus_slave";
+		power-domains = <&gcc PCIE_1_GDSC>;
+
+		phys = <&pcie1_phy>;
+		phy-names = "pciephy";
+
+		perst-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+		vdda-supply = <&vreg_l28a_1p0>;
+		vddpe-3v3-supply = <&wlan_en>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&pcie1_default>;
+	};
+
+	pcie1_phy: phy@fc52e000 {
+		compatible = "qcom,msm8994-qmp-pcie-phy";
+		reg = <0xfc52e000 0x800>;
+		clocks = <&gcc GCC_PCIE_1_AUX_CLK>,
+			 <&gcc GCC_PCIE_1_CFG_AHB_CLK>,
+			 <&rpmcc RPM_SMD_LN_BB_CLK>,
+			 <&gcc PCIE_1_PHY_LDO>;
+		clock-names = "aux", "cfg_ahb", "ref", "ldo";
+		resets = <&gcc PCIE_PHY_1_RESET>;
+		reset-names = "phy";
+		vdda-phy-supply = <&vreg_l28a_1p0>;
+		vdda-pll-supply = <&vreg_l12a_1p8>;
+		#phy-cells = <0>;
+	};
+};
+
+&tlmm {
+	pcie1_default: pcie1-default-state {
+		perst-pins {
+			pins = "gpio35";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+
+		wake-pins {
+			pins = "gpio37";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
+	wlan_en_default: wlan-en-default-state {
+		pins = "gpio113";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+};

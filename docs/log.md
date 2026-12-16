@@ -767,3 +767,48 @@ Mainline already describes the QCA6174's BT half: `qcom,qca6174-bt` under `&blsp
 - 04:16 again, detached: LE 20 advertisers; **BR/EDR inquiry: 1 device at −50 dBm**, so the radio transmits as well.
 - 04:17:41 `hcitest hci0 setaddr` set a random, locally administered test address (MGMT Set Public Address, not printed). The kernel then re-ran the setup and **`HCIDEVUP` worked**, through the kernel's own HCI init: LE 21 advertisers, inquiry 1 device.
 - Still open: a real BD address (a stable per-unit address, e.g. derived like postmarketOS's `bootmac`, or the one Windows uses); BlueZ userspace and pairing; UART DMA; built-in drivers.
+
+### 16 Dec — Wi-Fi: the QCA6174 on PCIe1 (#12)
+
+msm8994.dtsi has no PCIe nodes, and mainline has no MSM8994 PCIe PHY driver. The phone's own firmware describes everything:
+- **The ACPI PEP votes for `\_SB.PCI0` are PCIe controller 1, not 0:** `VDD_PCIE_1`, `gcc_pcie_1_{pipe,slv_axi,mstr_axi,cfg_ahb}_clk`, `gcc_pcie_1_aux_clk` at 1 MHz, `LN_BB_CLK1`, LDO28 1.0 V and LDO12 1.8 V (both always-on in the octagon DT).
+- **`\_SB.PCI0._ON` brings the link up in AML**, register by register, through OperationRegions:
+  - A `PCIE_1_BCR` pulse (`0xfc401b40`), then WLAN_EN = TLMM GPIO113 high and PERST# = TLMM GPIO35 low (GpioIo fields `MOD1`/`MOD2`).
+  - The PHY at `0xfc52e000` (power-down control 3, 47 table writes, SW reset release, SERDES + PCS start), then a wait of up to 128 ms for `PCS_STATUS` (`+0x728`) PHYSTATUS to clear.
+  - PERST# high, `PARF_DEVICE_TYPE` (`0xfc529000`) = 4 (RC), `ELBI_SYS_CTRL` = 1, the command register, Link Control 2 capped at Gen1, `PARF_LTSSM` (`0xfc5281b0`) = `0x100`, then a wait for ELBI status bit 10 (link up).
+  - An iATU CFG0 window `0xf8900000` → bus 1, and L0s cleared from the link capabilities.
+- The endpoint's D0 also makes TLMM GPIO37 an input with pull-up (WAKE#) and votes LDO30 and the PMIC-GPIO discrete supply.
+- `_CRS` gives the memory window `0xf8a00000` + 5 MB. `_PRT` gives legacy INTA-D = GSIV `0x130`–`0x133` (SPI 272–275). There is no MSI in the ACPI.
+
+Read-only checks on kernel #37 (devmem; GCC and TLMM always readable, the PCIe blocks only with their clocks on):
+- 04:4x **UEFI leaves PCIe1 up.**
+  - Every `gcc_pcie_1_*` branch and `pcie_1_phy_ldo` is enabled, and the `pcie_1` GDSC is on. Linux keeps them on (`clk_ignore_unused`), though its clock framework counts them off.
+  - WLAN_EN (GPIO113) is output high, PERST# (GPIO35) output high, GPIO36 is muxed to `pci_e1` (CLKREQ#), and GPIO37 reads high.
+  - The pipe-clock mux `pcie_1_pipe_clk_src` reads `CFG_RCGR` `0x201`, source 2 = the PHY. Mainline models its only parent as XO, harmless as long as nothing sets its rate.
+- PARF and DBI:
+  - `PARF_LTSSM` `0x100`, `PARF_DEVICE_TYPE` 4.
+  - `PARF_DBI_BASE_ADDR` 0 with `PARF_SLV_ADDR_SPACE_SIZE` `0x800000`. Mainline's 2.3.2 post-init would write the DBI physical address and a 16 MB size there instead.
+  - PCS status `0x84` (PHY ready). ELBI status `0x11401`: link up.
+  - DBI: `17cb:0300`, Link Status Gen1 x1 with DLL active. The iATU region 1 window was exactly as `_ON` sets it.
+- **The endpoint, through that window:** `168c:003e` (QCA6174) revision `0x32` (hw3.2), class `0x0280`.
+  - BAR0: a 64-bit 2 MB memory BAR, unassigned. The subsystem IDs are 0:0, so ath10k's `board-2.bin` has no entry for it and the board data comes from W10M's `bdwlan30.bin`.
+
+Kernel #38: patches 0100 (MSM8994 QMP PCIe PHY, module) and 0101 (`qcom,pcie-msm8994` in pcie-qcom: the 2.3.2 resources and init, with a post-init that only sets `PARF_DEVICE_TYPE` and the ELBI LTSSM enable, leaving `PARF_DBI_BASE_ADDR` alone), `cityman-wifi.dtsi`, and the PCI core, cfg80211, mac80211 and ath10k_pci (modules).
+- 04:35:18–04:35:21 `efiesp-cityman-wifi.bin` (sha256 `85b6ec6a…`, repacked from `efiesp-cityman-bt.bin`: only `vmlinuz.efi` `69c691f5…` and `cityman.dtb` `c3c43dc6…` replaced, the other 154 entries byte-identical, SbcpFlightPolicy present) written with `tools/write_efiesp.py --expect-current 0d3a14d2…`, read back verified. Battery soc 239 (94 %), 43 °C. PMIC feeder killed, `reboot -f`.
+- 04:36:18 up on #38. `fc528000.pcie` deferred as intended: PERST# (GPIO35) asserted low and WLAN_EN (GPIO113) low since the pinctrl/regulator probe; nothing else touched PCIe. PMIC watchdog armed.
+- 04:36:37 `PHYONLY=1 sh wifi-up.sh` (`insmod phy-qcom-qmp-pcie-msm8994.ko`): PHY ready (`pcs_status 0xa6`), **"PCIe Gen.1 x1 link up"** about 200 ms later, root port `17cb:0300` and the endpoint **`168c:003e`** on bus `0001:01`, BAR0 assigned at `0xf8a00000` (2 MB).
+- 04:36:42 `sh wifi-up.sh` (cfg80211, mac80211, ath10k_pci `irq_mode=1`): firmware `WLAN.RM.4.4.1-00309` (linux-firmware `firmware-6.bin`), `qca6174 hw3.2 chip_id 0x00340aff sub 0000:0000`, board data from `board.bin` = W10M `bdwlan30.bin` (it carries a 950 XL model tag), `htt-ver 3.87 wmi-op 4 htt-op 3 cal otp`, EEPROM regdomain `0x6c` (world). **`wlan0` exists.** Legacy INTA works: GIC 304 = SPI 272, interrupting.
+- 04:37–04:41 `tools/phone/wifiscan` (nl80211 over raw generic netlink; counts only, never names or BSSIDs): the trigger is accepted and the scan completes normally (`NEW_SCAN_RESULTS` after 6000 ms, about 250 interrupts per scan), but **0 BSS**, every time.
+  - Retried with the chip's Bluetooth side up (`bt-up.sh`; hci0 fine): still 0.
+  - Retried with the Killer 1535 board data from `board-2.bin` instead of W10M's (`rmmod`/`insmod ath10k_pci`): still 0. The board data isn't the cause.
+  - Supplies checked: DV1 = PM8994 GPIO9 (ACPI `DVMP`: PMIC 0, GPIO index 8, ON = output high) reads constant-high output; LDO30 is always-on; Linux's only unused-regulator shutoff was `s2` = PMI8994 `vdd_gfx`.
+  - Concluded at the time that the radio received nothing. **Wrong, see 04:48:** the tool was at fault.
+- 04:41–04:45 Rebuilt only the ath10k modules with `CONFIG_ATH10K_DEBUG`/`DEBUGFS` (vermagic unchanged, no MODVERSIONS; the kernel image was not reflashed). Reloaded with `debug_mask=0x900` and W10M's board data, then scanned again:
+  - `fw_stats`: the firmware **did** receive, with RX busy most of the scan, noise floor −99, **125 MPDUs delivered to the host**, and 13 FCS errors.
+  - The MGMT debug shows beacons (`stype 80`) handed to mac80211 on every 2.4 GHz channel and several 5 GHz channels, at around −48 dBm.
+- 04:48 **The bug was in `wifiscan`.**
+  - Its family lookup asked for an ACK it never read. Each later read then took the previous request's stale ACK: "trigger scan: ok" was the lookup's ACK, and the "empty" dump was the trigger's ACK.
+  - Fixed by matching replies on `nlmsg_seq`. A `chans` self-check now returns 1 interface and the world-regdomain channel table: 2.4 GHz has 14 channels (1 disabled, 1 passive); 5 GHz has 27 (1 disabled, 23 passive).
+- 04:49 **Scan: 43 BSS (2.4 GHz 24, 5 GHz 19), signal −90..−34 dBm** (counts only; no names or BSSIDs recorded). Also live:
+  - Wi-Fi + BT up together, INTx (3534 interrupts so far).
+  - Battery soc 238 (93 %), 46 °C, both watchdog feeders running.

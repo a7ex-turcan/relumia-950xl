@@ -24,6 +24,7 @@ GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), *
 | **FM radio** | `FMSL` (QCOM24B1) | IC11 @ **0x11**, IRQ GIO0 9 | `si4705@11` `silabs,si470x` | ✅ present, **matches ACPI** |
 | **USB-C PD PHY** | *(uc120)* | SPI (blsp2_spi4) | `uc120@0` `lattice,ice40-fpga-mgr` + "USB Face Up" | ✅ present (Lattice iCE40 FPGA mux) |
 | **Bluetooth** | `BTH0` (QCOM24B2) | PM01 0x690 (= PM8994 GPIO19, BT_EN) | `qca6174_bt` `qcom,qca6174-bt` | ✅ present, **works** (Live 16 Dec) |
+| **Wi-Fi** | `PCI0.RP1.ENDP` (PCIe1) | TLMM GPIO113 (WLAN_EN), GPIO35 (PERST#), GPIO37 (WAKE#); LDO30 + PM8994 GPIO9 (DV1) | `pcie@fc528000` + `ath10k_pci` (our `cityman-wifi.dtsi`) | ✅ **works** (Live 16 Dec: scan) |
 | **Power/Vol-down keys** | `BTNS` | PMIC | `pm8941-pwrkey` + `pm8941-resin` | ✅ present |
 | **Hall sensors** | — | — | `gpio-hall-sensor` (front/back) | ✅ present |
 | **Charger / fuel-gauge** | `PMBT` (QCOM2453) | big PMI8994 PM02 IRQ block | *(none)* | ❌ **GAP — by design** (leave to W10M; hard gate, see CLAUDE.md) |

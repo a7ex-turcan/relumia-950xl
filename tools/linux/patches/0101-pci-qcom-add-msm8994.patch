@@ -1,0 +1,75 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0101] PCI: qcom: add MSM8994 support
+
+MSM8994's PCIe controller takes the same resources and init as the 2.3.2
+(MSM8996) config: vdda and vddpe-3v3 supplies, the aux/cfg/bus clocks plus
+the PIPE clock, link training through PARF_LTSSM. After the PHY is up the
+phone's firmware (Lumia 950 XL ACPI \_SB.PCI0._ON) only sets PARF_DEVICE_TYPE
+to RC and sets ELBI_SYS_CTRL LT_ENABLE before PARF_LTSSM. It never touches
+PARF_DBI_BASE_ADDR / PARF_SLV_ADDR_SPACE_SIZE, which the 2.3.2 post_init
+reprograms with the DBI physical address: PCIe1's DBI sits at 0xf8800000,
+8 MB into a 16 MB aligned window, so leave them at their reset values.
+
+Add compatible "qcom,pcie-msm8994" with that post_init and LTSSM start, and
+no L0s, as for 2.3.2 (the firmware clears L0s support too).
+
+diff -urN a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1365,6 +1365,36 @@
+ 	.ltssm_enable = qcom_pcie_2_3_2_ltssm_enable,
+ };
+ 
++/*
++ * MSM8994: the 2.3.2 resources and init, but the firmware's own bring-up
++ * (Lumia 950 XL ACPI \_SB.PCI0._ON) does less after the PHY is up: it sets
++ * the device type to RC, and starts link training through ELBI_SYS_CTRL and
++ * PARF_LTSSM. Nothing else in PARF changes; in particular PARF_DBI_BASE_ADDR
++ * and PARF_SLV_ADDR_SPACE_SIZE keep their reset values (the DBI of PCIe1 sits
++ * at 0xf8800000, not at the start of a 16 MB aligned window).
++ */
++static int qcom_pcie_post_init_msm8994(struct qcom_pcie *pcie)
++{
++	writel(DEVICE_TYPE_RC, pcie->parf + PARF_DEVICE_TYPE);
++	qcom_pcie_clear_hpc(pcie->pci);
++
++	return 0;
++}
++
++static void qcom_pcie_msm8994_ltssm_enable(struct qcom_pcie *pcie)
++{
++	writel(ELBI_SYS_CTRL_LT_ENABLE, pcie->elbi + ELBI_SYS_CTRL);
++	qcom_pcie_2_3_2_ltssm_enable(pcie);
++}
++
++static const struct qcom_pcie_ops ops_msm8994 = {
++	.get_resources = qcom_pcie_get_resources_2_3_2,
++	.init = qcom_pcie_init_2_3_2,
++	.post_init = qcom_pcie_post_init_msm8994,
++	.deinit = qcom_pcie_deinit_2_3_2,
++	.ltssm_enable = qcom_pcie_msm8994_ltssm_enable,
++};
++
+ /* Qcom IP rev.: 2.4.0	Synopsys IP rev.: 4.20a */
+ static const struct qcom_pcie_ops ops_2_4_0 = {
+ 	.get_resources = qcom_pcie_get_resources_2_4_0,
+@@ -1435,6 +1465,11 @@
+ 	.no_l0s = true,
+ };
+ 
++static const struct qcom_pcie_cfg cfg_msm8994 = {
++	.ops = &ops_msm8994,
++	.no_l0s = true,
++};
++
+ static const struct qcom_pcie_cfg cfg_2_3_3 = {
+ 	.ops = &ops_2_3_3,
+ };
+@@ -1882,6 +1917,7 @@
+ 	{ .compatible = "qcom,pcie-ipq8074", .data = &cfg_2_3_3 },
+ 	{ .compatible = "qcom,pcie-ipq8074-gen3", .data = &cfg_2_9_0 },
+ 	{ .compatible = "qcom,pcie-ipq9574", .data = &cfg_2_9_0 },
++	{ .compatible = "qcom,pcie-msm8994", .data = &cfg_msm8994 },
+ 	{ .compatible = "qcom,pcie-msm8996", .data = &cfg_2_3_2 },
+ 	{ .compatible = "qcom,pcie-qcs404", .data = &cfg_2_4_0 },
+ 	{ .compatible = "qcom,pcie-sa8540p", .data = &cfg_sc8280xp },
