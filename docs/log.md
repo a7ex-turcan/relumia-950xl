@@ -1584,3 +1584,10 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - With `scaling_min_freq` pinned at 1958.4 MHz, cpufreq cannot take the suspend OPP (`__cpufreq_driver_target` clamps it to min). The PLL stayed at 1958.4 through suspend without the MX vote, without a problem.
   - Under the performance governor the A57 went to 384 MHz around suspend: its `time_in_state` grew by 60 ms (s2idle stops the clocks the stats count with).
 - **17 Dec 00:00:26, kernel #91 up again** (reboot for a display-up fix). On every earlier run msm logged `failed to load a420_pm4.fw` (error -2) at display-up: it asks for the GPU microcode when it binds the GPU, and only gpu-up pushed it, 15 s later. `tools/display-up.sh` now pushes it and sets the firmware path to `/tmp/t/fw` first. Result: `loaded qcom/a420_pm4.fw` at bind, no error; gltest 408.9 fps.
+
+## 17 Dec 2026, 00:05–00:08: the eMMC layout for Android, read only (#8, #29)
+
+- `tools/linux/make-alpine-tools-rootfs.sh` (new): an Alpine arm64 chroot with ntfs-3g-progs, gptfdisk/sgdisk, e2fsprogs, f2fs-tools and util-linux, 9.8 MB, in `vendor/alpine-tools/`. Unpacked to `/tmp/alt` on the phone; `tools/phone/alt.sh` runs a command in it.
+- Partition list from sysfs: 40 GPT entries on 61,071,360 sectors; `Data` (p38) runs from 2992 MiB to the last usable sector, 26.2 GiB; no other free space (51 MiB in alignment gaps). The GPT holds up to 128 entries (`sgdisk -p`, GUID lines not printed).
+- `Data`'s first sector: OEM ID `NTFS` (plain NTFS, no BitLocker). 00:06:07 `ntfsresize --info --no-action` (opens the volume read-only): consistency check passed, 16 KiB clusters, **3,429 MB in use (12.2 %)**, so it could shrink to 3.43 GB.
+- Proposal written: `docs/android-partitions.md`. Shrink `Data` to 8 GiB; then `xbootldr` 256 MiB, `misc`, `metadata` 64 MiB, `super` 6 GiB and `userdata` ≈ 11.9 GiB behind it. Nothing written; it waits for the owner's OK.
