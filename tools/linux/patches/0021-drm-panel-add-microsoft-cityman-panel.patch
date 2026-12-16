@@ -1,0 +1,341 @@
+From: relumia-950xl
+Subject: [PATCH 0021] drm/panel: add the Lumia 950 XL (cityman) dual-DSI AMOLED panel
+
+The 1440x2560 AMOLED panel of the Lumia 950 XL is one command-mode panel
+on two DSI links (4 lanes each, RGB888, 829.875 Mbit/s per lane). Its
+configuration comes from the phone's UEFI firmware (DisplayDxe), which
+reads the ID bytes (DCS 0xda-0xdc) and picks "Sergej" (ID3 0xdc, the
+default) or "Duke" (ID3 0xdd) init sequences; brightness is DCS 0x51.
+
+The driver leaves the panel's power and reset as the firmware sets them
+and only sends DCS commands, to both links.
+---
+diff -ruN a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -400,6 +400,16 @@
+ 	  with the Magnachip D53E6EA8966 panel IC. This panel receives
+ 	  video data via DSI but commands via 9-bit SPI using DBI.
+ 
++config DRM_PANEL_MICROSOFT_CITYMAN
++	tristate "Microsoft Lumia 950 XL (cityman) dual-DSI AMOLED panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here to support the 1440x2560 command-mode AMOLED panel of the
++	  Microsoft Lumia 950 XL, driven by two DSI links. Brightness is the
++	  panel's DCS display brightness.
++
+ config DRM_PANEL_MANTIX_MLAF057WE51
+ 	tristate "Mantix MLAF057WE51-X MIPI-DSI LCD panel"
+ 	depends on OF
+diff -ruN a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -51,6 +51,7 @@
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT36672E) += panel-novatek-nt36672e.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT39016) += panel-novatek-nt39016.o
+ obj-$(CONFIG_DRM_PANEL_MANTIX_MLAF057WE51) += panel-mantix-mlaf057we51.o
++obj-$(CONFIG_DRM_PANEL_MICROSOFT_CITYMAN) += panel-microsoft-cityman.o
+ obj-$(CONFIG_DRM_PANEL_OLIMEX_LCD_OLINUXINO) += panel-olimex-lcd-olinuxino.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTA5601A) += panel-orisetech-ota5601a.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTM8009A) += panel-orisetech-otm8009a.o
+diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+--- a/drivers/gpu/drm/panel/panel-microsoft-cityman.c
++++ b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+@@ -0,0 +1,294 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The 1440x2560 AMOLED panel of the Microsoft Lumia 950 XL ("cityman"): one dual-DSI
++ * command-mode panel, the left half on DSI0 and the right half on DSI1, 4 lanes each,
++ * RGB888, at 829.875 Mbit/s per lane.
++ *
++ * Everything here comes from the phone's UEFI firmware (DisplayDxe): it reads the panel's
++ * ID bytes (DCS 0xda/0xdb/0xdc) and picks one of two configurations by the third byte,
++ * "Sergej" (0xdc, also the default) or "Duke" (0xdd). Both have the same timings and differ
++ * in a few vendor (0xf0-unlocked) registers of their init sequences. Brightness is the DCS
++ * display brightness (0x51, one byte), set up by WRITE_CONTROL_DISPLAY 0x20.
++ *
++ * The panel's power and reset stay as the firmware leaves them: this driver only sends DCS
++ * commands (it sends the init sequence again at every prepare, sleep and display off at
++ * unprepare).
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_graph.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_connector.h>
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++#define CITYMAN_ID3_SERGEJ	0xdc
++#define CITYMAN_ID3_DUKE	0xdd
++
++struct cityman_panel {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi[2];
++	struct backlight_device *backlight;
++	u8 id[3];
++	bool id_read;
++};
++
++static inline struct cityman_panel *to_cityman_panel(struct drm_panel *panel)
++{
++	return container_of(panel, struct cityman_panel, panel);
++}
++
++/*
++ * Both links get every command: with qcom,sync-dual-dsi the msm host sends a command on
++ * DSI0 and DSI1 together when the DSI1 copy arrives.
++ */
++static int cityman_dcs_write(struct cityman_panel *ctx, const u8 *seq, size_t len)
++{
++	int i, ret;
++
++	for (i = 0; i < 2; i++) {
++		ret = mipi_dsi_dcs_write_buffer(ctx->dsi[i], seq, len);
++		if (ret < 0) {
++			dev_err(&ctx->dsi[0]->dev, "DCS %02x on DSI%d failed: %d\n",
++				seq[0], i, ret);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++#define cityman_write_seq(ctx, seq...)					\
++	({								\
++		static const u8 d[] = { seq };				\
++		cityman_dcs_write(ctx, d, ARRAY_SIZE(d));		\
++	})
++
++static void cityman_read_id(struct cityman_panel *ctx)
++{
++	static const u8 cmd[3] = { 0xda, 0xdb, 0xdc };
++	struct device *dev = &ctx->dsi[0]->dev;
++	int i, ret;
++
++	for (i = 0; i < 3; i++) {
++		ret = mipi_dsi_dcs_read(ctx->dsi[0], cmd[i], &ctx->id[i], 1);
++		if (ret != 1) {
++			dev_warn(dev, "reading ID%d (%02x) failed: %d\n", i + 1, cmd[i], ret);
++			return;
++		}
++	}
++	ctx->id_read = true;
++	dev_info(dev, "panel ID %02x %02x %02x: %s\n", ctx->id[0], ctx->id[1], ctx->id[2],
++		 ctx->id[2] == CITYMAN_ID3_DUKE ? "Duke" :
++		 ctx->id[2] == CITYMAN_ID3_SERGEJ ? "Sergej" : "unknown, using Sergej");
++}
++
++static int cityman_on(struct cityman_panel *ctx)
++{
++	bool duke = ctx->id_read && ctx->id[2] == CITYMAN_ID3_DUKE;
++	u8 brightness[2] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++			     ctx->backlight ? backlight_get_brightness(ctx->backlight) : 0x80 };
++	int ret;
++
++	msleep(17);
++	ret = cityman_write_seq(ctx, MIPI_DCS_EXIT_SLEEP_MODE);
++	if (ret)
++		return ret;
++	msleep(duke ? 120 : 5);
++
++	cityman_write_seq(ctx, 0xf0, 0x5a, 0x5a);
++	if (duke) {
++		cityman_write_seq(ctx, 0xbd, 0x05, 0x02, 0x16);
++		cityman_write_seq(ctx, 0xff, 0x02);
++	} else {
++		cityman_write_seq(ctx, 0xf2, 0x63);
++		cityman_write_seq(ctx, 0xbd, 0x11, 0x01, 0x02, 0x16, 0x02, 0x16);
++	}
++	cityman_write_seq(ctx, 0xf0, 0xa5, 0xa5);
++	if (!duke)
++		msleep(23);
++
++	cityman_write_seq(ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
++	cityman_dcs_write(ctx, brightness, sizeof(brightness));
++	cityman_write_seq(ctx, MIPI_DCS_SET_TEAR_ON, 0x00);
++
++	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
++}
++
++static int cityman_prepare(struct drm_panel *panel)
++{
++	struct cityman_panel *ctx = to_cityman_panel(panel);
++
++	if (!ctx->id_read)
++		cityman_read_id(ctx);
++
++	return cityman_on(ctx);
++}
++
++static int cityman_unprepare(struct drm_panel *panel)
++{
++	struct cityman_panel *ctx = to_cityman_panel(panel);
++
++	cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_OFF);
++	msleep(33);
++	cityman_write_seq(ctx, MIPI_DCS_ENTER_SLEEP_MODE);
++	msleep(120);
++
++	return 0;
++}
++
++/*
++ * A command-mode panel: the frame rate comes from its tearing-effect signal. The firmware
++ * runs the links at 829.875 Mbit/s per lane; the msm DSI host derives the link rate from the
++ * mode's pixel clock (per link: clock / 2, byte clock = pixel * 24 / (8 * 4)), so the clock
++ * is 276.625 MHz and the horizontal front porch fills the line out to 60 Hz. The firmware's
++ * porches are 76/32/16 and 4/2/2.
++ */
++static const struct drm_display_mode cityman_mode = {
++	.clock = 276625,
++	.hdisplay = 1440,
++	.hsync_start = 1440 + 307,
++	.hsync_end = 1440 + 307 + 16,
++	.htotal = 1440 + 307 + 16 + 32,
++	.vdisplay = 2560,
++	.vsync_start = 2560 + 4,
++	.vsync_end = 2560 + 4 + 2,
++	.vtotal = 2560 + 4 + 2 + 2,
++	.width_mm = 71,
++	.height_mm = 126,
++	.type = DRM_MODE_TYPE_DRIVER,
++};
++
++static int cityman_get_modes(struct drm_panel *panel, struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	mode = drm_mode_duplicate(connector->dev, &cityman_mode);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type |= DRM_MODE_TYPE_PREFERRED;
++	connector->display_info.width_mm = mode->width_mm;
++	connector->display_info.height_mm = mode->height_mm;
++	connector->display_info.bpc = 8;
++	drm_mode_probed_add(connector, mode);
++
++	return 1;
++}
++
++static const struct drm_panel_funcs cityman_panel_funcs = {
++	.prepare = cityman_prepare,
++	.unprepare = cityman_unprepare,
++	.get_modes = cityman_get_modes,
++};
++
++static int cityman_bl_update_status(struct backlight_device *bl)
++{
++	struct cityman_panel *ctx = bl_get_data(bl);
++	u8 cmd[2] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, backlight_get_brightness(bl) };
++
++	if (!ctx->panel.prepared)
++		return 0;
++
++	return cityman_dcs_write(ctx, cmd, sizeof(cmd));
++}
++
++static const struct backlight_ops cityman_bl_ops = {
++	.update_status = cityman_bl_update_status,
++	.options = BL_CORE_SUSPENDRESUME,
++};
++
++static int cityman_probe(struct mipi_dsi_device *dsi)
++{
++	const struct mipi_dsi_device_info info = {
++		.type = "cityman-panel-dsi1",
++		.channel = 0,
++		.node = NULL,
++	};
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.brightness = 0x80,
++		.max_brightness = 0xff,
++	};
++	struct device *dev = &dsi->dev;
++	struct mipi_dsi_host *dsi1_host;
++	struct device_node *dsi1;
++	struct cityman_panel *ctx;
++	int i, ret;
++
++	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	/* the right half: the DSI1 host behind the panel's port@1 */
++	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
++	if (!dsi1)
++		return dev_err_probe(dev, -ENODEV, "no DSI1 link (port@1)\n");
++	dsi1_host = of_find_mipi_dsi_host_by_node(dsi1);
++	of_node_put(dsi1);
++	if (!dsi1_host)
++		return dev_err_probe(dev, -EPROBE_DEFER, "DSI1 host not ready\n");
++
++	ctx->dsi[1] = devm_mipi_dsi_device_register_full(dev, dsi1_host, &info);
++	if (IS_ERR(ctx->dsi[1]))
++		return dev_err_probe(dev, PTR_ERR(ctx->dsi[1]), "registering on DSI1 failed\n");
++	ctx->dsi[0] = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	drm_panel_init(&ctx->panel, dev, &cityman_panel_funcs, DRM_MODE_CONNECTOR_DSI);
++	ctx->panel.prepare_prev_first = true;
++
++	ctx->backlight = devm_backlight_device_register(dev, "cityman-panel", dev, ctx,
++							&cityman_bl_ops, &props);
++	if (IS_ERR(ctx->backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->backlight), "backlight failed\n");
++	ctx->panel.backlight = ctx->backlight;
++
++	drm_panel_add(&ctx->panel);
++
++	for (i = 0; i < 2; i++) {
++		ctx->dsi[i]->lanes = 4;
++		ctx->dsi[i]->format = MIPI_DSI_FMT_RGB888;
++		ctx->dsi[i]->mode_flags = MIPI_DSI_MODE_LPM;
++
++		ret = devm_mipi_dsi_attach(dev, ctx->dsi[i]);
++		if (ret < 0) {
++			drm_panel_remove(&ctx->panel);
++			return dev_err_probe(dev, ret, "attaching to DSI%d failed\n", i);
++		}
++	}
++
++	return 0;
++}
++
++static void cityman_remove(struct mipi_dsi_device *dsi)
++{
++	struct cityman_panel *ctx = mipi_dsi_get_drvdata(dsi);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id cityman_of_match[] = {
++	{ .compatible = "microsoft,cityman-panel" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cityman_of_match);
++
++static struct mipi_dsi_driver cityman_driver = {
++	.probe = cityman_probe,
++	.remove = cityman_remove,
++	.driver = {
++		.name = "panel-microsoft-cityman",
++		.of_match_table = cityman_of_match,
++	},
++};
++module_mipi_dsi_driver(cityman_driver);
++
++MODULE_DESCRIPTION("Lumia 950 XL (cityman) dual-DSI AMOLED panel");
++MODULE_LICENSE("GPL");

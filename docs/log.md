@@ -1111,3 +1111,59 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - The firmware had put **500 mA back** (`IL_CFG` `04`), as expected.
   - `bash tools/session-up.sh`: watchdog armed, driver loaded, governor started.
   - 1200 mA in force by 11:38:53, battery **+279 mA** at 90 %, 41.2 °C, Good.
+
+## 16 Dec — Display (#9): survey, 20nm DSI PLL, panel driver, first kernel
+
+- **Panel config (UEFI, local only).**
+  - The UEFI image (`dumps/ffu-extract/UEFI.bin`, an ELF wrapping a firmware volume at `0x3000`) holds `DisplayDxe`. Its panel configs are XML.
+  - Besides Qualcomm reference panels there are two 1440×2560 dual-DSI ones, **Sergej** and **Duke**, with identical timings (60 Hz, 4 lanes, 829.875 Mbit/s, porches 76/32/16 and 4/2/2).
+  - Their init sequences differ in a few `0xF0`-unlocked vendor registers. Brightness is DCS `0x51` (backlight type 3).
+  - Disassembled (Thumb-2): `DynamicDSIPanelDetection` reads DCS `0xDA`/`0xDB`/`0xDC` and `PickPanelConfig` takes ID3: `0xDC` = Sergej (also the default), `0xDD` = Duke.
+  - ACPI `GPU0._ROM` (DSDT) chooses by four other panel IDs, all with empty buffers, so Windows falls back to the firmware's config.
+- **Live, read-only (`devmem`):**
+  - The UEFI GOP is 1080×1920, scaled by MDP to the 1440×2560 panel.
+  - Both DSI controllers: `6G_HW_VERSION` `0x10030000`, `CTRL` `0x1f5` = **command mode**, 4 lanes. `CMD_MDP_STREAM0_TOTAL` is 720×2560 on each (left/right halves).
+  - DSI0 PLL locked at **VCO 1659.75 MHz** (`DEC_START` 43, `FRAC` `0x39000`, indirect, N=1, `HR_OCLK2` /4, `HR_OCLK3` /6 → byte 103.73 MHz, pixel 138.31 MHz). DSI1 PLL is off; both links run from PLL0.
+  - **A full-range dump hung the bus:** the phone reset by the PMIC watchdog at ~11:46 and came back on its own. Its last range was MDP top or MMSS misc, probably an unclocked block. Re-read in 256-byte chunks, one call each: both DSI blocks (`0x800` each) read fine. Session restored with `tools/session-up.sh`.
+- **Mainline gap:** `dsi_phy_20nm.c` has no PLL (nobody upstreamed one; mainline only fixed the PHY addresses in 2021), and `msm8994.dtsi` has no display nodes. MDP5 (`msm8x94`), DSI 6G v1.3 and the 20nm PHY themselves are in mainline.
+- **New:**
+  - **Patch 0020:** the 20nm DSI PLL, ported from downstream msm-3.10 `mdss-dsi-pll-20nm`. The byte path is fixed at the firmware's setting (byte = VCO/16), with a free `HR_OCLK3` pixel divider.
+  - **Patch 0021:** `panel-microsoft-cityman`, a dual-DSI command-mode driver. It reads the IDs, sends the Sergej/Duke init to both links and controls brightness via DCS. Power and reset are left as the firmware sets them. The mode clock is 276.625 MHz, so mainline's link rate equals the firmware's.
+  - **`cityman-display.dtsi`:** MDSS/MDP5/DSI0/DSI1/PHYs/panel, with mmcc's DSI PLL inputs wired.
+  - **Config:** DRM and msm as modules; IOMMU framework only (no SMMU driver), so msm uses a CMA VRAM carveout (CMA 128 MB); backlight class.
+- **Kernel #51 → `efiesp-cityman-display1.bin`** (sha256 `9a373dc0…`), from `efiesp-cityman-battery2.bin`. Only `vmlinuz.efi` and `cityman.dtb` differ; 156 files; `SbcpFlightPolicy.p7b` present. **EFIESP now has only ~1 MB free.**
+- **12:26–12:43 — first msm loads (kernel #53 on `efiesp-cityman-display1.bin`; build numbers ran on from #51 during the compile fixes). Four hangs, each reset by the PMIC watchdog, each back on its own:**
+  - **12:26, 12:29, 12:30 (msm without the panel driver).** The phone hangs ~1 s after `insmod msm`. Streaming `/dev/kmsg` with `printk_delay` set (60 ms, so userspace forwards each line before the next step runs) places it after the second `mdss_runtime_suspend`, before the next resume's first line. On this board every child probe attempt resumes and then suspends the mdss parent. The suspend really gates the MDSS AHB/AXI/VSYNC clocks UEFI left on (Linux holds them at an enable count of 0), and genpd then collapses `MDSS_GDSC` under the running display. UEFI leaves no DSI or MDP interrupt enabled (DSI `INTR_CTRL` `0x500`, MDP `INTR_EN` 0), so the trigger is the power-down itself.
+  - **12:36: pinning mdss** (`echo on > …/fd900000.display-subsystem/power/control` before insmod) makes msm load cleanly: **`DSI PLL 0: VCO 1659750000 Hz at probe, locked`** (patch 0020 reads the firmware's PLL right), PLL 1 off, MDP5 and both DSI hosts probe (`6G 3:10030000`).
+  - **12:37: the panel module then binds msm and hangs after `Pool of 5 CTLs`.** The first enable of `mdss_mdp_clk` timed out in `mmpll0`'s FSM vote ("mmpll0_early failed to enable!": the ACTIVE flag never came up within the 200 µs wait). The MDP's runtime suspends then gate the MDP core clock and drop the `mmpll0` vote, the same APCS bit UEFI votes with (`0xfd8c0100` = 1, `MMPLL0_MODE` `0x40100000`, FSM mode, ACTIVE set; LOCK_DET flickers in 10 of 40 reads).
+  - **12:43, unpinned again with `printk_delay`:** same place as 12:30, confirmed.
+- **Charger after the watchdog resets:**
+  - After one of the resets UEFI left FCC 300 mA, float 3600 mV, status "Full", so the battery powered the phone (−0.6 A) instead of charging. A clean `reboot -f` at 12:41 restored the normal 2000 mA / 4350 mV profile.
+  - UEFI's USB input limit also varies from boot to boot: `IL_CFG 1f` (3000 mA, `CMD_IL 05`) on some boots, `IL_CFG 04` (500 mA) on others. The governor sets 1200 mA either way. No charger register was written beyond the approved `IL_CFG`.
+- **New: `tools/phone/kmod/mdss_hold`.** A bring-up module that takes one enable on `mdss_ahb/axi/vsync`, `mmss_misc_ahb` and `mdss_mdp` (which votes `mmpll0`) while UEFI still runs them, and keeps the mdss device runtime-active. msm's suspends then never switch anything off under the display. insmod it before `msm.ko`.
+- **12:47 — msm drives the panel (half of it).** Order: `mdss_hold`, then msm (`vram=64M`), then `panel-microsoft-cityman`. The bind runs end to end:
+  - **One more `mmpll0` timeout,** now in `mdp5_kms_init`'s `clk_set_rate(core, 400 MHz)` (`mdp_clk_src` changes parent). Harmless with the hold.
+  - **Clocks and PHYs.** DSI PLL 0 relocks at 1659.75 MHz from our driver; both 20nm PHYs enable; byte 103.734 / pixel 138.3125 MHz on both hosts.
+  - **Panel commands reach both links:** every DCS write completes with command DMA done on DSI1 and DSI0.
+  - **The ID read (DCS `0xDA`) returns an invalid response,** so the driver falls back to Sergej.
+  - **Frames and console.** fbdev gets 1440×2560 out of the CMA carveout, fbcon moves to it ("colour frame buffer device 90x80"), and frames transfer (`CMD_MDP_DONE` on DSI0).
+- **Result:** a quadrant test pattern written to `/dev/fb0` changes the **left half only**; the right half keeps the panel's old RAM content. DSI1 never gets `CMD_MDP_DONE`. Mainline 6.12 dropped MDP5 split display (`set_split_display`, `SPLIT_DPL_*`; compared against v6.6), so the single CRTC (one mixer, LM2) feeds INTF1/DSI0 only. UEFI's state has PP0 **and** PP1 configured, i.e. one mixer per half. Next: read UEFI's CTL/LM/split registers and restore split display for bonded command mode.
+- **12:55 — how UEFI drives the panel (live, read-only, fresh boot):**
+  - `DISP_INTF_SEL` `0x00010100`: INTF1 and INTF2 are both DSI.
+  - CTL0: LM0 blends RGB0; `OP 0x00020020` = command mode → INTF1.
+  - CTL1: LM1 blends RGB1; `OP 0x00020030` = command mode → INTF2.
+  - `SPLIT_DPL_EN` 1, `UPPER` `0x102`, `LOWER` `0x102`: smart panel, INTF2 follows INTF1's trigger (the downstream driver's command-mode values). `SPARE_0` 0, so no single flush.
+  - PP0 auto-refreshes; PP0 and PP1 have `SYNC_CONFIG` `0x0008007D` (vsync counter on, the TE input not used).
+- **New: patch 0022, `drm/msm/mdp5: split display for bonded DSI command mode`.**
+  - The CRTC of a bonded command-mode pair always takes a mixer pair.
+  - The DSI0 encoder's CTL keeps the left mixer and INTF1. The DSI1 encoder's CTL gets the right mixer and INTF2, with no 3D pack.
+  - Both CTLs are flushed on each commit, both pingpongs get the tear check, and `SPLIT_DPL` is set to UEFI's values.
+  - Only `msm.ko` changes, so it was tested on the running kernel without reflashing.
+- **13:01 — the whole panel works under mainline msm:**
+  - "split display: CTL0 INTF1 + CTL1 INTF2", mixers LM2 + LM5 (the right one).
+  - The quadrant pattern written to `/dev/fb0` shows all four quadrants in place, with the yellow band across the top.
+  - fbcon text spans both halves.
+  - Backlight over DCS `0x51` works on both links. Screen-centre camera levels at a fixed exposure: 229.6 / 125.6 / 54.8 for brightness 255 / 60 / 10.
+  - No underruns or pingpong timeouts.
+  - Left over: the legacy cursor can't use a mixer pair (`mdp5_ctl_set_cursor: unsupported configuration`, harmless), and the `mmpll0` FSM timeout in `mdp5_kms_init`'s core clock rate change.
+- **13:04 — from a cold boot:** `bash tools/session-up.sh`, then **`bash tools/display-up.sh`** (new; it loads drm, `mdss_hold`, msm and the panel in that order) → `card0-DSI-1: connected, 1440x2560`, backlight 128/255, fbcon on the full panel, no errors.

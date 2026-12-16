@@ -1,0 +1,373 @@
+From: relumia-950xl
+Subject: [PATCH 0022] drm/msm/mdp5: split display for bonded DSI command mode
+
+The Lumia 950 XL's 1440x2560 panel is driven over two DSI links in command
+mode, the left half on DSI0/INTF1 and the right half on DSI1/INTF2. MDP5
+lost split display support (no in-tree MDP5 board used bonded DSI), so a
+single CRTC fed INTF1 only and the right half of the panel never updated.
+
+This brings it back the way the MSM8994 downstream driver and the phone's
+UEFI firmware program it (read back live: SPLIT_DPL_EN 1, UPPER/LOWER
+0x102, CTL0 -> LM0 -> INTF1, CTL1 -> LM1 -> INTF2, both command mode):
+the CRTC of a bonded command-mode DSI pair always uses a pair of layer
+mixers; the DSI0 encoder's CTL keeps the left mixer and INTF1, the DSI1
+encoder's CTL gets the right mixer and INTF2 (no 3D pack), both CTLs are
+flushed on each commit, both pingpongs get the tear check setup, and the
+split display registers make INTF2 follow INTF1's START. The DSI1 encoder
+keeps no connector and is never enabled on its own.
+---
+diff -ruN a/drivers/gpu/drm/msm/disp/mdp5/mdp5_cmd_encoder.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_cmd_encoder.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_cmd_encoder.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_cmd_encoder.c
+@@ -16,6 +16,22 @@
+ 	return to_mdp5_kms(to_mdp_kms(priv->kms));
+ }
+ 
++/*
++ * Split display (bonded DSI): the right layer mixer's pingpong feeds the
++ * slave INTF and needs the same tear check setup as the left one.
++ */
++static int pingpong_ids(struct drm_encoder *encoder, int pp_ids[2])
++{
++	struct mdp5_pipeline *pipeline = mdp5_crtc_get_pipeline(encoder->crtc);
++	int n = 0;
++
++	pp_ids[n++] = pipeline->mixer->pp;
++	if (mdp5_ctl_is_split(to_mdp5_encoder(encoder)->ctl) && pipeline->r_mixer)
++		pp_ids[n++] = pipeline->r_mixer->pp;
++
++	return n;
++}
++
+ #define VSYNC_CLK_RATE 19200000
+ static int pingpong_tearcheck_setup(struct drm_encoder *encoder,
+ 				    struct drm_display_mode *mode)
+@@ -24,8 +40,7 @@
+ 	struct device *dev = encoder->dev->dev;
+ 	u32 total_lines, vclks_line, cfg;
+ 	long vsync_clk_speed;
+-	struct mdp5_hw_mixer *mixer = mdp5_crtc_get_mixer(encoder->crtc);
+-	int pp_id = mixer->pp;
++	int pp_ids[2], n, i, pp_id;
+ 
+ 	if (IS_ERR_OR_NULL(mdp5_kms->vsync_clk)) {
+ 		DRM_DEV_ERROR(dev, "vsync_clk is not initialized\n");
+@@ -58,18 +73,22 @@
+ 	 * panel arrive too late or not at all, but is currently used by default
+ 	 * because these panel interrupts are not wired up yet.
+ 	 */
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_SYNC_CONFIG_VSYNC(pp_id), cfg);
+-	mdp5_write(mdp5_kms,
+-		REG_MDP5_PP_SYNC_CONFIG_HEIGHT(pp_id), (2 * mode->vtotal));
+-
+-	mdp5_write(mdp5_kms,
+-		REG_MDP5_PP_VSYNC_INIT_VAL(pp_id), mode->vdisplay);
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_RD_PTR_IRQ(pp_id), mode->vdisplay + 1);
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_START_POS(pp_id), mode->vdisplay);
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_SYNC_THRESH(pp_id),
+-			MDP5_PP_SYNC_THRESH_START(4) |
+-			MDP5_PP_SYNC_THRESH_CONTINUE(4));
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_AUTOREFRESH_CONFIG(pp_id), 0x0);
++	n = pingpong_ids(encoder, pp_ids);
++	for (i = 0; i < n; i++) {
++		pp_id = pp_ids[i];
++		mdp5_write(mdp5_kms, REG_MDP5_PP_SYNC_CONFIG_VSYNC(pp_id), cfg);
++		mdp5_write(mdp5_kms,
++			REG_MDP5_PP_SYNC_CONFIG_HEIGHT(pp_id), (2 * mode->vtotal));
++
++		mdp5_write(mdp5_kms,
++			REG_MDP5_PP_VSYNC_INIT_VAL(pp_id), mode->vdisplay);
++		mdp5_write(mdp5_kms, REG_MDP5_PP_RD_PTR_IRQ(pp_id), mode->vdisplay + 1);
++		mdp5_write(mdp5_kms, REG_MDP5_PP_START_POS(pp_id), mode->vdisplay);
++		mdp5_write(mdp5_kms, REG_MDP5_PP_SYNC_THRESH(pp_id),
++				MDP5_PP_SYNC_THRESH_START(4) |
++				MDP5_PP_SYNC_THRESH_CONTINUE(4));
++		mdp5_write(mdp5_kms, REG_MDP5_PP_AUTOREFRESH_CONFIG(pp_id), 0x0);
++	}
+ 
+ 	return 0;
+ }
+@@ -77,8 +96,7 @@
+ static int pingpong_tearcheck_enable(struct drm_encoder *encoder)
+ {
+ 	struct mdp5_kms *mdp5_kms = get_kms(encoder);
+-	struct mdp5_hw_mixer *mixer = mdp5_crtc_get_mixer(encoder->crtc);
+-	int pp_id = mixer->pp;
++	int pp_ids[2], n, i;
+ 	int ret;
+ 
+ 	ret = clk_set_rate(mdp5_kms->vsync_clk,
+@@ -95,7 +113,9 @@
+ 		return ret;
+ 	}
+ 
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_id), 1);
++	n = pingpong_ids(encoder, pp_ids);
++	for (i = 0; i < n; i++)
++		mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_ids[i]), 1);
+ 
+ 	return 0;
+ }
+@@ -103,13 +123,38 @@
+ static void pingpong_tearcheck_disable(struct drm_encoder *encoder)
+ {
+ 	struct mdp5_kms *mdp5_kms = get_kms(encoder);
+-	struct mdp5_hw_mixer *mixer = mdp5_crtc_get_mixer(encoder->crtc);
+-	int pp_id = mixer->pp;
++	int pp_ids[2], n, i;
+ 
+-	mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_id), 0);
++	n = pingpong_ids(encoder, pp_ids);
++	for (i = 0; i < n; i++)
++		mdp5_write(mdp5_kms, REG_MDP5_PP_TEAR_CHECK_EN(pp_ids[i]), 0);
+ 	clk_disable_unprepare(mdp5_kms->vsync_clk);
+ }
+ 
++/*
++ * Split display, command mode ("smart panel"): the slave INTF takes the
++ * master INTF's software trigger, so one START sends both halves. Same
++ * values as the MSM8994 downstream driver and the Lumia 950 XL's UEFI.
++ */
++static void split_display_setup(struct drm_encoder *encoder, bool enable)
++{
++	struct mdp5_encoder *mdp5_cmd_enc = to_mdp5_encoder(encoder);
++	struct mdp5_kms *mdp5_kms = get_kms(encoder);
++	u32 data = MDP5_SPLIT_DPL_UPPER_SMART_PANEL;
++
++	if (!mdp5_ctl_is_split(mdp5_cmd_enc->ctl))
++		return;
++
++	if (mdp5_cmd_enc->intf->num == 1)
++		data |= MDP5_SPLIT_DPL_UPPER_INTF2_SW_TRG_MUX;
++	else
++		data |= MDP5_SPLIT_DPL_UPPER_INTF1_SW_TRG_MUX;
++
++	mdp5_write(mdp5_kms, REG_MDP5_SPLIT_DPL_UPPER, enable ? data : 0);
++	mdp5_write(mdp5_kms, REG_MDP5_SPLIT_DPL_LOWER, enable ? data : 0);
++	mdp5_write(mdp5_kms, REG_MDP5_SPLIT_DPL_EN, enable);
++}
++
+ void mdp5_cmd_encoder_mode_set(struct drm_encoder *encoder,
+ 			       struct drm_display_mode *mode,
+ 			       struct drm_display_mode *adjusted_mode)
+@@ -136,6 +181,8 @@
+ 	mdp5_ctl_set_encoder_state(ctl, pipeline, false);
+ 	mdp5_ctl_commit(ctl, pipeline, mdp_ctl_flush_mask_encoder(intf), true);
+ 
++	split_display_setup(encoder, false);
++
+ 	mdp5_cmd_enc->enabled = false;
+ }
+ 
+@@ -152,6 +199,8 @@
+ 	if (pingpong_tearcheck_enable(encoder))
+ 		return;
+ 
++	split_display_setup(encoder, true);
++
+ 	mdp5_ctl_commit(ctl, pipeline, mdp_ctl_flush_mask_encoder(intf), true);
+ 
+ 	mdp5_ctl_set_encoder_state(ctl, pipeline, true);
+diff -ruN a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+@@ -749,6 +749,10 @@
+ 	if (mode->hdisplay > hw_cfg->lm.max_width)
+ 		need_right_mixer = true;
+ 
++	/* split display (bonded DSI): one layer mixer per half */
++	if (mdp5_ctl_is_split(mdp5_cstate->ctl))
++		need_right_mixer = true;
++
+ 	ret = mdp5_crtc_setup_pipeline(crtc, crtc_state, need_right_mixer);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(dev->dev, "couldn't assign mixers %d\n", ret);
+diff -ruN a/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c
+@@ -50,6 +50,13 @@
+ 	bool flush_pending;
+ 
+ 	struct mdp5_ctl *pair; /* Paired CTL to be flushed together */
++
++	/*
++	 * Split display (bonded DSI, command mode): this CTL drives the left
++	 * mixer into its INTF, @split drives the right mixer into @split_intf.
++	 */
++	struct mdp5_ctl *split;
++	struct mdp5_interface *split_intf;
+ };
+ 
+ struct mdp5_ctl_manager {
+@@ -156,12 +163,18 @@
+ 		break;
+ 	}
+ 
+-	if (pipeline->r_mixer)
++	if (pipeline->r_mixer && !ctl->split)
+ 		ctl_op |= MDP5_CTL_OP_PACK_3D_ENABLE |
+ 			  MDP5_CTL_OP_PACK_3D(1);
+ 
+ 	spin_lock_irqsave(&ctl->hw_lock, flags);
+ 	ctl_write(ctl, REG_MDP5_CTL_OP(ctl->id), ctl_op);
++	if (ctl->split) {
++		/* same mode, the right half's INTF */
++		ctl_op &= ~MDP5_CTL_OP_INTF_NUM__MASK;
++		ctl_op |= MDP5_CTL_OP_INTF_NUM(INTF0 + ctl->split_intf->num);
++		ctl_write(ctl->split, REG_MDP5_CTL_OP(ctl->split->id), ctl_op);
++	}
+ 	spin_unlock_irqrestore(&ctl->hw_lock, flags);
+ }
+ 
+@@ -173,6 +186,8 @@
+ 	/* Virtual interfaces need not set a display intf (e.g.: Writeback) */
+ 	if (!mdp5_cfg_intf_is_virtual(intf->type))
+ 		set_display_intf(mdp5_kms, intf);
++	if (ctl->split)
++		set_display_intf(mdp5_kms, ctl->split_intf);
+ 
+ 	set_ctl_op(ctl, pipeline);
+ 
+@@ -359,6 +374,8 @@
+ 	int i, start_stage;
+ 
+ 	mdp5_ctl_reset_blend_regs(ctl);
++	if (ctl->split)
++		mdp5_ctl_reset_blend_regs(ctl->split);
+ 
+ 	if (ctl_blend_op_flags & MDP5_CTL_BLEND_OP_FLAG_BORDER_OUT) {
+ 		start_stage = STAGE0;
+@@ -394,9 +411,11 @@
+ 	ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT_REG(ctl->id, mixer->lm),
+ 		  blend_ext_cfg);
+ 	if (r_mixer) {
+-		ctl_write(ctl, REG_MDP5_CTL_LAYER_REG(ctl->id, r_mixer->lm),
++		struct mdp5_ctl *r_ctl = ctl->split ? ctl->split : ctl;
++
++		ctl_write(r_ctl, REG_MDP5_CTL_LAYER_REG(r_ctl->id, r_mixer->lm),
+ 			  r_blend_cfg);
+-		ctl_write(ctl, REG_MDP5_CTL_LAYER_EXT_REG(ctl->id, r_mixer->lm),
++		ctl_write(r_ctl, REG_MDP5_CTL_LAYER_EXT_REG(r_ctl->id, r_mixer->lm),
+ 			  r_blend_ext_cfg);
+ 	}
+ 	spin_unlock_irqrestore(&ctl->hw_lock, flags);
+@@ -566,10 +585,24 @@
+ 
+ 	if (flush_mask) {
+ 		spin_lock_irqsave(&ctl->hw_lock, flags);
++		if (ctl->split && pipeline->r_mixer) {
++			u32 l_lm = mdp_ctl_flush_mask_lm(pipeline->mixer->lm);
++			u32 r_lm = mdp_ctl_flush_mask_lm(pipeline->r_mixer->lm);
++			u32 l_tg = mdp_ctl_flush_mask_encoder(pipeline->intf);
++			u32 r_tg = mdp_ctl_flush_mask_encoder(ctl->split_intf);
++			u32 r_mask = flush_mask & ~(l_lm | l_tg);
++
++			if (flush_mask & l_tg)
++				r_mask |= r_tg;
++			ctl_write(ctl->split, REG_MDP5_CTL_FLUSH(ctl->split->id),
++				  r_mask & ctl_mgr->flush_hw_mask);
++			flush_mask &= ~r_lm;
++		}
+ 		ctl_write(ctl, REG_MDP5_CTL_FLUSH(flush_id), flush_mask);
+ 		spin_unlock_irqrestore(&ctl->hw_lock, flags);
+ 	}
+ 
++	/* split display: the slave INTF follows the master's START */
+ 	if (start_signal_needed(ctl, pipeline)) {
+ 		send_start_signal(ctl);
+ 	}
+@@ -588,6 +621,25 @@
+ }
+ 
+ /*
++ * mdp5_ctl_set_split() - Split display (bonded DSI, command mode)
++ *
++ * @ctl drives the left layer mixer into its own INTF, @slave the right mixer
++ * into @slave_intf; the slave INTF takes its START from @ctl's INTF (see
++ * the SPLIT_DPL setup in the command mode encoder).
++ */
++void mdp5_ctl_set_split(struct mdp5_ctl *ctl, struct mdp5_ctl *slave,
++			struct mdp5_interface *slave_intf)
++{
++	ctl->split = slave;
++	ctl->split_intf = slave_intf;
++}
++
++bool mdp5_ctl_is_split(struct mdp5_ctl *ctl)
++{
++	return ctl && ctl->split;
++}
++
++/*
+  * mdp5_ctl_pair() - Associate 2 booked CTLs for single FLUSH
+  */
+ int mdp5_ctl_pair(struct mdp5_ctl *ctlx, struct mdp5_ctl *ctly, bool enable)
+diff -ruN a/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.h
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.h
+@@ -36,6 +36,9 @@
+ int mdp5_ctl_set_cursor(struct mdp5_ctl *ctl, struct mdp5_pipeline *pipeline,
+ 			int cursor_id, bool enable);
+ int mdp5_ctl_pair(struct mdp5_ctl *ctlx, struct mdp5_ctl *ctly, bool enable);
++void mdp5_ctl_set_split(struct mdp5_ctl *ctl, struct mdp5_ctl *slave,
++			struct mdp5_interface *slave_intf);
++bool mdp5_ctl_is_split(struct mdp5_ctl *ctl);
+ 
+ #define MAX_PIPE_STAGE		2
+ 
+diff -ruN a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -371,6 +371,43 @@
+ 	return ret;
+ }
+ 
++/*
++ * Bonded DSI in command mode: one CRTC drives both halves of the panel, the
++ * DSI0 encoder's CTL takes the left layer mixer to INTF1 and the DSI1
++ * encoder's CTL the right one to INTF2 (split display). The DSI1 encoder
++ * itself gets no connector and is never enabled.
++ */
++static void modeset_init_split_display(struct mdp5_kms *mdp5_kms)
++{
++	struct drm_device *dev = mdp5_kms->dev;
++	struct msm_drm_private *priv = dev->dev_private;
++	struct mdp5_encoder *master = NULL, *slave = NULL;
++	struct drm_encoder *encoder;
++
++	if (!priv->dsi[0] || !priv->dsi[1] ||
++	    !msm_dsi_is_bonded_dsi(priv->dsi[0]) ||
++	    !msm_dsi_is_cmd_mode(priv->dsi[0]))
++		return;
++
++	drm_for_each_encoder(encoder, dev) {
++		struct mdp5_encoder *mdp5_encoder = to_mdp5_encoder(encoder);
++
++		if (mdp5_encoder->intf->type != INTF_DSI)
++			continue;
++		if (mdp5_encoder->intf->num == 1)
++			master = mdp5_encoder;
++		else if (mdp5_encoder->intf->num == 2)
++			slave = mdp5_encoder;
++	}
++	if (!master || !slave || !master->ctl || !slave->ctl)
++		return;
++
++	mdp5_ctl_set_split(master->ctl, slave->ctl, slave->intf);
++	DRM_DEV_INFO(dev->dev, "split display: CTL%d INTF%d + CTL%d INTF%d\n",
++		     mdp5_ctl_get_ctl_id(master->ctl), master->intf->num,
++		     mdp5_ctl_get_ctl_id(slave->ctl), slave->intf->num);
++}
++
+ static int modeset_init(struct mdp5_kms *mdp5_kms)
+ {
+ 	struct drm_device *dev = mdp5_kms->dev;
+@@ -392,6 +429,8 @@
+ 			goto fail;
+ 	}
+ 
++	modeset_init_split_display(mdp5_kms);
++
+ 	num_encoders = 0;
+ 	drm_for_each_encoder(encoder, dev)
+ 		num_encoders++;

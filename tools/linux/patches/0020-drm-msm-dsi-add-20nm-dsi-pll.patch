@@ -1,0 +1,422 @@
+From: relumia-950xl
+Subject: [PATCH 0020] drm/msm/dsi: add the 20nm (MSM8994) DSI PLL
+
+Mainline drives the MSM8994 20nm DSI PHY but has no driver for its PLL,
+which generates the DSI byte and pixel clocks, so no MSM8994 DSI panel can
+light up. This adds the PLL to dsi_phy_20nm.c, after the downstream
+msm-3.10 mdss-dsi-pll-20nm driver (VCO from DEC_START + DIV_FRAC_START of
+the 19.2 MHz reference, its enable/calibration sequence and lock poll).
+
+The byte path is kept at one fixed setting (indirect, N = 1, HR_OCLK2 /4,
+/2), the one the Lumia 950 XL's UEFI firmware programs, so the byte clock
+is VCO / 16 and the VCO follows it; the pixel clock is VCO / HR_OCLK3 / 2.
+Dynamic refresh (the downstream shadow clocks) and the 90-degree phase
+mode are left out. Checked against the live registers the firmware leaves
+(VCO 1659.75 MHz, HR_OCLK3 /6, PLLLOCK_CMP 0x2293).
+---
+diff -ruN a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
+--- a/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
++++ b/drivers/gpu/drm/msm/dsi/phy/dsi_phy_20nm.c
+@@ -3,10 +3,389 @@
+  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
+  */
+ 
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++
+ #include "dsi_phy.h"
+ #include "dsi.xml.h"
+ #include "dsi_phy_20nm.xml.h"
+ 
++/*
++ * DSI PLL (MSM8994), after the downstream msm-3.10 mdss-dsi-pll-20nm driver.
++ *
++ *   ref 19.2 MHz -> VCO = 2 * ref * (DEC_START + DIV_FRAC_START / 2^20)
++ *     byte:  VCO -> /N (POST_DIVIDER_CONTROL[3:0]) -> /2 -> bypass mux (indirect)
++ *                -> HR_OCLK2 /4 -> /2                          = dsiNpllbyte
++ *     pixel: VCO -> HR_OCLK3 /n -> /2                          = dsiNpll
++ *
++ * The byte path is kept at one fixed setting (indirect, N = 1, HR_OCLK2 /4), the one the
++ * UEFI firmware of the Lumia 950 XL uses, so the byte clock is VCO / 16 and the VCO
++ * follows it; the pixel divider is free. The downstream "shadow" clocks for dynamic
++ * refresh are not supported, nor is the 90-degree phase mode.
++ */
++#define REG_PLL_SYS_CLK_CTRL			0x000
++#define REG_PLL_VCOTAIL_EN			0x004
++#define REG_PLL_CMN_MODE			0x008
++#define REG_PLL_IE_TRIM				0x00c
++#define REG_PLL_IP_TRIM				0x010
++#define REG_PLL_CNTRL				0x014
++#define REG_PLL_PHSEL_CONTROL			0x018
++#define REG_PLL_IPTAT_TRIM_VCCA_TX_SEL		0x01c
++#define REG_PLL_IP_SETI				0x024
++#define REG_PLL_BKG_KVCO_CAL_EN			0x02c
++#define REG_PLL_BIAS_EN_CLKBUFLR_EN		0x030
++#define REG_PLL_CP_SETI				0x034
++#define REG_PLL_IP_SETP				0x038
++#define REG_PLL_CP_SETP				0x03c
++#define REG_PLL_SYSCLK_EN_SEL_TXBAND		0x048
++#define REG_PLL_RESETSM_CNTRL			0x04c
++#define REG_PLL_RESETSM_CNTRL2			0x050
++#define REG_PLL_RESETSM_CNTRL3			0x054
++#define REG_PLL_DIV_REF1			0x060
++#define REG_PLL_DIV_REF2			0x064
++#define REG_PLL_KVCO_COUNT1			0x068
++#define REG_PLL_KVCO_CAL_CNTRL			0x070
++#define REG_PLL_KVCO_CODE			0x074
++#define REG_PLL_VREF_CFG3			0x080
++#define REG_PLL_PLLLOCK_CMP1			0x090
++#define REG_PLL_PLLLOCK_CMP2			0x094
++#define REG_PLL_PLLLOCK_CMP3			0x098
++#define REG_PLL_PLLLOCK_CMP_EN			0x09c
++#define REG_PLL_VCO_TUNE			0x0a8
++#define REG_PLL_DEC_START1			0x0ac
++#define REG_PLL_SSC_EN_CENTER			0x0b4
++#define REG_PLL_FAUX_EN				0x0fc
++#define REG_PLL_DIV_FRAC_START1			0x100
++#define REG_PLL_DIV_FRAC_START2			0x104
++#define REG_PLL_DIV_FRAC_START3			0x108
++#define REG_PLL_DEC_START2			0x10c
++#define REG_PLL_RXTXEPCLK_EN			0x110
++#define REG_PLL_CRCTRL				0x114
++#define REG_PLL_LOW_POWER_RO_CONTROL		0x13c
++#define REG_PLL_POST_DIVIDER_CONTROL		0x140
++#define REG_PLL_HR_OCLK2_DIVIDER		0x144
++#define REG_PLL_HR_OCLK3_DIVIDER		0x148
++#define REG_PLL_RESET_SM			0x150
++
++#define PLL_RESET_SM_LOCKED			BIT(5)
++#define PLL_RESET_SM_READY			BIT(6)
++
++#define PLL_REF_RATE				19200000ULL
++#define VCO_MIN_RATE				300000000UL
++#define VCO_MAX_RATE				2000000000UL
++
++struct dsi_pll_20nm {
++	struct clk_hw clk_hw;
++	struct msm_dsi_phy *phy;
++	unsigned long vco_rate;		/* programmed in DEC/FRAC_START */
++	unsigned long cached_vco_rate;
++	u8 cached_hr_oclk3;
++};
++
++#define to_pll_20nm(x)	container_of(x, struct dsi_pll_20nm, clk_hw)
++
++static void pll_20nm_write_vco_rate(struct dsi_pll_20nm *pll, unsigned long rate)
++{
++	void __iomem *base = pll->phy->pll_base;
++	u64 dec_mult, comp;
++	u32 dec, frac;
++
++	/* VCO = 2 * ref * dec_mult / 2^20 */
++	dec_mult = div_u64((u64)rate << 20, 2 * PLL_REF_RATE);
++	dec = dec_mult >> 20;
++	frac = dec_mult & (BIT(20) - 1);
++	/* lock comparator over 1024 reference cycles, as downstream (non-90-phase mode) */
++	comp = div_u64(dec_mult * 2 * 1024, 10ULL << 20) - 1;
++
++	writel((frac & 0x7f) | BIT(7), base + REG_PLL_DIV_FRAC_START1);
++	writel(((frac >> 7) & 0x7f) | BIT(7), base + REG_PLL_DIV_FRAC_START2);
++	writel(((frac >> 14) & 0x3f) | BIT(6), base + REG_PLL_DIV_FRAC_START3);
++	writel((dec & 0x7f) | BIT(7), base + REG_PLL_DEC_START1);
++	writel(((dec >> 7) & 0x1) | BIT(1), base + REG_PLL_DEC_START2);
++	writel(comp & 0xff, base + REG_PLL_PLLLOCK_CMP1);
++	writel((comp >> 8) & 0xff, base + REG_PLL_PLLLOCK_CMP2);
++	writel((comp >> 16) & 0xff, base + REG_PLL_PLLLOCK_CMP3);
++	writel(0x01, base + REG_PLL_PLLLOCK_CMP_EN);
++
++	pll->vco_rate = rate;
++}
++
++static bool pll_20nm_poll_for_lock(struct dsi_pll_20nm *pll)
++{
++	void __iomem *base = pll->phy->pll_base;
++	u32 val;
++
++	if (readl_poll_timeout(base + REG_PLL_RESET_SM, val,
++				      val & PLL_RESET_SM_LOCKED, 50, 30000))
++		return false;
++	return !readl_poll_timeout(base + REG_PLL_RESET_SM, val,
++					  val & PLL_RESET_SM_READY, 50, 30000);
++}
++
++/* The full downstream enable sequence for one PLL, then the calibration and lock. */
++static int pll_20nm_lock(struct dsi_pll_20nm *pll)
++{
++	void __iomem *base = pll->phy->pll_base;
++
++	/* common block 1 */
++	writel(0x82, base + REG_PLL_VCOTAIL_EN);
++	writel(0x2a, base + REG_PLL_BIAS_EN_CLKBUFLR_EN);
++	writel(0x2b, base + REG_PLL_BIAS_EN_CLKBUFLR_EN);
++	writel(0x02, base + REG_PLL_RESETSM_CNTRL3);
++
++	/* common block 2 */
++	writel(0x40, base + REG_PLL_SYS_CLK_CTRL);
++	writel(0x0f, base + REG_PLL_IE_TRIM);
++	writel(0x0f, base + REG_PLL_IP_TRIM);
++	writel(0x08, base + REG_PLL_PHSEL_CONTROL);
++	writel(0x0e, base + REG_PLL_IPTAT_TRIM_VCCA_TX_SEL);
++	writel(0x08, base + REG_PLL_BKG_KVCO_CAL_EN);
++	writel(0x4a, base + REG_PLL_SYSCLK_EN_SEL_TXBAND);
++	writel(0x00, base + REG_PLL_DIV_REF1);
++	writel(0x01, base + REG_PLL_DIV_REF2);
++	writel(0x07, base + REG_PLL_CNTRL);
++	writel(0x1f, base + REG_PLL_KVCO_CAL_CNTRL);
++	writel(0x8a, base + REG_PLL_KVCO_COUNT1);
++	writel(0x10, base + REG_PLL_VREF_CFG3);
++	writel(0x00, base + REG_PLL_SSC_EN_CENTER);
++	writel(0x0c, base + REG_PLL_FAUX_EN);
++	writel(0x0a, base + REG_PLL_RXTXEPCLK_EN);
++	writel(0x0f, base + REG_PLL_LOW_POWER_RO_CONTROL);
++	writel(0x00, base + REG_PLL_CMN_MODE);
++
++	/* loop bandwidth */
++	writel(0x03, base + REG_PLL_IP_SETI);
++	writel(0x3f, base + REG_PLL_CP_SETI);
++	writel(0x03, base + REG_PLL_IP_SETP);
++	writel(0x1f, base + REG_PLL_CP_SETP);
++	writel(0x77, base + REG_PLL_CRCTRL);
++
++	pll_20nm_write_vco_rate(pll, pll->vco_rate);
++
++	/* the fixed byte path: indirect, N = 1; HR_OCLK2 /4 */
++	writel(BIT(7) | BIT(5) | 1, base + REG_PLL_POST_DIVIDER_CONTROL);
++	writel(3, base + REG_PLL_HR_OCLK2_DIVIDER);
++
++	/* reset state machine, VCO start, calibration */
++	writel(0x00, base + REG_PLL_KVCO_CODE);
++	writel(0x00, base + REG_PLL_VCO_TUNE);
++	writel(0x24, base + REG_PLL_RESETSM_CNTRL);
++	writel(0x07, base + REG_PLL_RESETSM_CNTRL2);
++	writel(0x03, base + REG_PLL_VCOTAIL_EN);
++	writel(0x02, base + REG_PLL_RESETSM_CNTRL3);
++	udelay(10);
++	writel(0x03, base + REG_PLL_RESETSM_CNTRL3);
++
++	if (!pll_20nm_poll_for_lock(pll)) {
++		DRM_DEV_ERROR(&pll->phy->pdev->dev, "DSI PLL %d did not lock (RESET_SM %#x)\n",
++			      pll->phy->id, readl(base + REG_PLL_RESET_SM));
++		return -ETIMEDOUT;
++	}
++
++	DBG("DSI PLL %d locked at %lu Hz", pll->phy->id, pll->vco_rate);
++	return 0;
++}
++
++static void pll_20nm_power_down(struct dsi_pll_20nm *pll)
++{
++	void __iomem *base = pll->phy->pll_base;
++
++	writel(0x00, base + REG_PLL_SYS_CLK_CTRL);
++	writel(0x01, base + REG_PLL_CMN_MODE);
++	writel(0x82, base + REG_PLL_VCOTAIL_EN);
++	writel(0x02, base + REG_PLL_BIAS_EN_CLKBUFLR_EN);
++	writel(0x06, base + REG_PLL_RESETSM_CNTRL3);
++}
++
++static int dsi_pll_20nm_vco_set_rate(struct clk_hw *hw, unsigned long rate,
++				     unsigned long parent_rate)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++
++	pll_20nm_write_vco_rate(pll, rate);
++
++	/* a new rate while running needs a new calibration and lock */
++	if (pll->phy->pll_on)
++		return pll_20nm_lock(pll);
++
++	return 0;
++}
++
++static unsigned long dsi_pll_20nm_vco_recalc_rate(struct clk_hw *hw,
++						  unsigned long parent_rate)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++	void __iomem *base = pll->phy->pll_base;
++	u32 dec, frac;
++	u64 rate;
++
++	dec = (readl(base + REG_PLL_DEC_START2) & 0x1) << 7;
++	dec |= readl(base + REG_PLL_DEC_START1) & 0x7f;
++	frac = (readl(base + REG_PLL_DIV_FRAC_START3) & 0x3f) << 14;
++	frac |= (readl(base + REG_PLL_DIV_FRAC_START2) & 0x7f) << 7;
++	frac |= readl(base + REG_PLL_DIV_FRAC_START1) & 0x7f;
++
++	rate = 2 * PLL_REF_RATE * dec + ((2 * PLL_REF_RATE * frac) >> 20);
++	pll->vco_rate = rate;
++
++	return rate;
++}
++
++static int dsi_pll_20nm_vco_prepare(struct clk_hw *hw)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++	int i, ret;
++
++	if (unlikely(pll->phy->pll_on))
++		return 0;
++
++	for (i = 0; i < 3; i++) {
++		ret = pll_20nm_lock(pll);
++		if (!ret) {
++			pll->phy->pll_on = true;
++			return 0;
++		}
++	}
++
++	return ret;
++}
++
++static void dsi_pll_20nm_vco_unprepare(struct clk_hw *hw)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++
++	if (unlikely(!pll->phy->pll_on))
++		return;
++
++	pll_20nm_power_down(pll);
++	pll->phy->pll_on = false;
++}
++
++static int dsi_pll_20nm_vco_is_enabled(struct clk_hw *hw)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++	u32 val = readl(pll->phy->pll_base + REG_PLL_RESET_SM);
++
++	return (val & (PLL_RESET_SM_LOCKED | PLL_RESET_SM_READY)) ==
++		(PLL_RESET_SM_LOCKED | PLL_RESET_SM_READY);
++}
++
++static long dsi_pll_20nm_vco_round_rate(struct clk_hw *hw, unsigned long rate,
++					unsigned long *parent_rate)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(hw);
++
++	return clamp_t(unsigned long, rate, pll->phy->cfg->min_pll_rate,
++		       pll->phy->cfg->max_pll_rate);
++}
++
++static const struct clk_ops clk_ops_dsi_pll_20nm_vco = {
++	.round_rate = dsi_pll_20nm_vco_round_rate,
++	.set_rate = dsi_pll_20nm_vco_set_rate,
++	.recalc_rate = dsi_pll_20nm_vco_recalc_rate,
++	.prepare = dsi_pll_20nm_vco_prepare,
++	.unprepare = dsi_pll_20nm_vco_unprepare,
++	.is_enabled = dsi_pll_20nm_vco_is_enabled,
++};
++
++static void dsi_20nm_pll_save_state(struct msm_dsi_phy *phy)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(phy->vco_hw);
++
++	pll->cached_hr_oclk3 = readl(phy->pll_base + REG_PLL_HR_OCLK3_DIVIDER);
++	pll->cached_vco_rate = clk_hw_get_rate(phy->vco_hw);
++}
++
++static int dsi_20nm_pll_restore_state(struct msm_dsi_phy *phy)
++{
++	struct dsi_pll_20nm *pll = to_pll_20nm(phy->vco_hw);
++
++	/* the VCO and the byte path are written again at the next prepare */
++	pll_20nm_write_vco_rate(pll, pll->cached_vco_rate);
++	writel(pll->cached_hr_oclk3, phy->pll_base + REG_PLL_HR_OCLK3_DIVIDER);
++
++	return 0;
++}
++
++static int pll_20nm_register(struct dsi_pll_20nm *pll, struct clk_hw **provided_clocks)
++{
++	char clk_name[32];
++	struct clk_init_data vco_init = {
++		.parent_data = &(const struct clk_parent_data) {
++			.fw_name = "ref", .name = "xo",
++		},
++		.num_parents = 1,
++		.name = clk_name,
++		.flags = CLK_IGNORE_UNUSED,
++		.ops = &clk_ops_dsi_pll_20nm_vco,
++	};
++	struct device *dev = &pll->phy->pdev->dev;
++	int id = pll->phy->id;
++	struct clk_hw *hw, *pixel_div;
++	int ret;
++
++	snprintf(clk_name, sizeof(clk_name), "dsi%dvco_clk", id);
++	pll->clk_hw.init = &vco_init;
++	ret = devm_clk_hw_register(dev, &pll->clk_hw);
++	if (ret)
++		return ret;
++
++	/* byte clock: VCO / 16 (N = 1, /2, HR_OCLK2 /4, /2) */
++	snprintf(clk_name, sizeof(clk_name), "dsi%dpllbyte", id);
++	hw = devm_clk_hw_register_fixed_factor_parent_hw(dev, clk_name,
++			&pll->clk_hw, CLK_SET_RATE_PARENT, 1, 16);
++	if (IS_ERR(hw))
++		return PTR_ERR(hw);
++	provided_clocks[DSI_BYTE_PLL_CLK] = hw;
++
++	/* pixel clock: VCO / HR_OCLK3 / 2 */
++	snprintf(clk_name, sizeof(clk_name), "dsi%dhr_oclk3", id);
++	pixel_div = devm_clk_hw_register_divider_parent_hw(dev, clk_name,
++			&pll->clk_hw, 0, pll->phy->pll_base + REG_PLL_HR_OCLK3_DIVIDER,
++			0, 8, 0, NULL);
++	if (IS_ERR(pixel_div))
++		return PTR_ERR(pixel_div);
++
++	snprintf(clk_name, sizeof(clk_name), "dsi%dpll", id);
++	hw = devm_clk_hw_register_fixed_factor_parent_hw(dev, clk_name,
++			pixel_div, CLK_SET_RATE_PARENT, 1, 2);
++	if (IS_ERR(hw))
++		return PTR_ERR(hw);
++	provided_clocks[DSI_PIXEL_PLL_CLK] = hw;
++
++	return 0;
++}
++
++static int dsi_pll_20nm_init(struct msm_dsi_phy *phy)
++{
++	struct platform_device *pdev = phy->pdev;
++	struct dsi_pll_20nm *pll;
++	int ret;
++
++	if (!pdev)
++		return -ENODEV;
++
++	pll = devm_kzalloc(&pdev->dev, sizeof(*pll), GFP_KERNEL);
++	if (!pll)
++		return -ENOMEM;
++
++	pll->phy = phy;
++
++	ret = pll_20nm_register(pll, phy->provided_clocks->hws);
++	if (ret) {
++		DRM_DEV_ERROR(&pdev->dev, "failed to register PLL: %d\n", ret);
++		return ret;
++	}
++
++	phy->vco_hw = &pll->clk_hw;
++	dev_info(&pdev->dev, "DSI PLL %d: VCO %lu Hz at probe%s\n", phy->id,
++		 clk_hw_get_rate(&pll->clk_hw),
++		 dsi_pll_20nm_vco_is_enabled(&pll->clk_hw) ? ", locked" : "");
++
++	return 0;
++}
++
+ static void dsi_20nm_dphy_set_timing(struct msm_dsi_phy *phy,
+ 		struct msm_dsi_dphy_timing *timing)
+ {
+@@ -140,7 +519,12 @@
+ 	.ops = {
+ 		.enable = dsi_20nm_phy_enable,
+ 		.disable = dsi_20nm_phy_disable,
++		.pll_init = dsi_pll_20nm_init,
++		.save_pll_state = dsi_20nm_pll_save_state,
++		.restore_pll_state = dsi_20nm_pll_restore_state,
+ 	},
++	.min_pll_rate = VCO_MIN_RATE,
++	.max_pll_rate = VCO_MAX_RATE,
+ 	.io_start = { 0xfd998500, 0xfd9a0500 },
+ 	.num_dsi_phy = 2,
+ };
