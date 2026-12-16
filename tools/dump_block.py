@@ -7,8 +7,12 @@ is refused if any partition of it is mounted. The phone pipes `dd` through `tee`
 the two SHA-256 values prove the copy matches what the phone read.
 
 Usage:
-    .venv/Scripts/python tools/dump_block.py <device on the phone> <output file>
+    .venv/Scripts/python tools/dump_block.py [--ntfsclone] <device on the phone> <output file>
     e.g.  MSYS_NO_PATHCONV=1 .venv/Scripts/python tools/dump_block.py /dev/mmcblk1 backups/x/emmc.img
+
+--ntfsclone streams `ntfsclone --save-image` of an NTFS partition instead of `dd`: only the clusters
+in use, in ntfsclone's image format (restore with `ntfsclone --restore-image`). It runs in the Alpine
+tools chroot (tools/phone/alt.sh, unpacked at /tmp/alt), and the size is not known in advance.
 
 Writes <output file>.sha256 (sha256sum format) when both hashes agree, and exits 1 otherwise.
 """
@@ -30,10 +34,14 @@ def phone(cmd: str, timeout: float = 20.0) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    clone = args[:1] == ["--ntfsclone"]
+    if clone:
+        args = args[1:]
+    if len(args) != 2:
         print(__doc__)
         return 2
-    dev, out = sys.argv[1], sys.argv[2]
+    dev, out = args
     name = os.path.basename(dev)
     if not dev.startswith("/dev/") or "/" in name:
         raise SystemExit(f"dump: {dev!r} is not a /dev node")
@@ -52,10 +60,18 @@ def main() -> int:
         raise SystemExit(f"dump: could not set {dev} read-only: {ro!r}")
     print(f"dump: {dev} {size} bytes ({size / 2**30:.2f} GiB), read-only={ro[-1]}", flush=True)
 
+    if clone:
+        if phone("test -x /tmp/alt/usr/sbin/ntfsclone -a -f /tmp/t/alt.sh && echo ok") != "ok":
+            raise SystemExit("dump: no /tmp/alt/usr/sbin/ntfsclone or /tmp/t/alt.sh on the phone")
+        reader = f"sh /tmp/t/alt.sh ntfsclone --save-image --output - {dev}"
+        size = None
+    else:
+        reader = f"dd if={dev} bs=4M"
+
     tag = f"/tmp/dump-{name}"
     phone(f"killall nc 2>/dev/null; rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done; mkfifo {tag}.fifo")
     phone(f"(sha256sum < {tag}.fifo > {tag}.sha) </dev/null >/dev/null 2>&1 &")
-    phone(f"((dd if={dev} bs=4M 2>{tag}.err | tee {tag}.fifo | nc -l -p {PORT}); touch {tag}.done)"
+    phone(f"((({reader}; echo $? > {tag}.rc) 2>{tag}.err | tee {tag}.fifo | nc -l -p {PORT}); touch {tag}.done)"
           f" </dev/null >/dev/null 2>&1 &")
 
     s = None
@@ -73,7 +89,7 @@ def main() -> int:
     got = 0
     t0 = last = time.time()
     with s, open(out + ".part", "wb") as f:
-        while got < size:
+        while size is None or got < size:
             try:
                 chunk = s.recv(CHUNK)
             except socket.timeout:
@@ -85,7 +101,10 @@ def main() -> int:
             h.update(chunk)
             got += len(chunk)
             now = time.time()
-            if now - last >= 10:
+            if now - last >= 10 and size is None:
+                print(f"dump: {got / 2**30:6.2f} GiB  {got / (now - t0) / 1e6:5.1f} MB/s", flush=True)
+                last = now
+            elif now - last >= 10:
                 rate = got / (now - t0) / 1e6
                 eta = (size - got) / (got / (now - t0)) if got else 0
                 print(f"dump: {got / 2**30:6.2f} / {size / 2**30:.2f} GiB  {rate:5.1f} MB/s  eta {eta:4.0f} s",
@@ -101,9 +120,12 @@ def main() -> int:
         if len(remote) == 64:
             break
         time.sleep(1)
-    err = phone(f"cat {tag}.err")
-    print(f"dump: phone dd: {' / '.join(err.splitlines()[-2:])}", flush=True)
-    phone(f"rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done")
+    err = phone(f"tr '\\r' '\\n' < {tag}.err | grep -v 'percent completed' | tail -3")
+    rc = phone(f"cat {tag}.rc 2>/dev/null")
+    print(f"dump: phone reader exit {rc or '?'}: {' / '.join(err.splitlines()[-3:])}", flush=True)
+    phone(f"rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done {tag}.rc")
+    if clone:
+        size = got if rc == "0" else -1
 
     print(f"dump: sha256 phone {remote or '(none)'}", flush=True)
     print(f"dump: sha256 pc    {local}", flush=True)

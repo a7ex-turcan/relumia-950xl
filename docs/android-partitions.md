@@ -1,7 +1,8 @@
 # Android on the eMMC next to Windows 10 Mobile: the partition plan (#8, #29)
 
-Written 17 Dec 2026. A proposal: **nothing has been written**. Shrinking `Data` and changing the GPT
-need the owner's OK; `Data` has never been written so far.
+Written 17 Dec 2026. **Status:** the owner OK'd it (17 Dec, ~00:12). Steps 1–3 done 17 Dec 00:13–00:21
+(`docs/log.md`): `Data` is 8 GiB, its copy is on the PC, and 18.2 GiB are free behind it. Step 4, the
+W10M boot check, is next, and nothing Android is written before it passes.
 
 ## What is there now (*Live*, 17 Dec, read only)
 
