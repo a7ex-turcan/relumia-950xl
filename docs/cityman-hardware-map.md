@@ -15,10 +15,10 @@ GPIO controllers in the ACPI map: **`GIO0` = SoC TLMM** (`&tlmm` pin numbers), *
 | **Touchscreen** | `TSC1` (MSHW1003) | I2C1 @ **0x4B**, IRQ TLMM **77**, reset TLMM **38** | `rmi4-i2c-dev@4b` `syna,rmi4-i2c`, irq 77, 1440×2560 | ✅ present, **matches ACPI exactly** |
 | **Display panel (DSI/MDSS)** | `DISP` (MSHW1004), `MON0` | TE TLMM **10**, reset TLMM **78** | *(none)* | ❌ **GAP — top priority** (no display = blind boot) |
 | **Audio amp** | `AUDD` | I2C2 @ 0x40, GPIO GIO0 0x44/0x48, PM01 0x658 | `tas2553@40` `ti,tas2552` | ✅ present |
-| **Magnetometer** | *(sensor)* | — | `ak09912@c` `asahi-kasei,ak09912` | ✅ present |
-| **Accel/gyro** | *(sensor)* | — | `mpu6050@68` `invensense,mpu6500` | ✅ present |
-| **Barometer** | *(sensor)* | — | `zpa2326@5c` `murata,zpa2326` | ✅ present |
-| **Prox/ALS** | *(sensor)* | — | `qpdst900@39` `avago,apds9930` | ✅ present |
+| **Magnetometer** | *(sensor)* | — | `ak09912@c` `asahi-kasei,ak09912` | ✅ present, **reads** (Live 16 Dec, `ak8975`) |
+| **Accel/gyro** | *(sensor)* | — | `mpu6050@68` `invensense,mpu6500` | ⚠️ **wrong part:** WHO_AM_I 0xab at bank-0 reg 0x00, an InvenSense ICM-20x4x; ours: `invensense,icm20x4x` (`cityman-sensors.dtsi`, patch 0200), **reads** (Live 16 Dec) |
+| **Barometer** | *(sensor)* | — | `zpa2326@5c` `murata,zpa2326` | ✅ present, **reads** (Live 16 Dec); its DT interrupt (TLMM 74) never fires, so ours polls |
+| **Prox/ALS** | *(sensor)* | — | `qpdst900@39` `avago,apds9930` | ✅ present, probes and reads (`tsl2772`, Live 16 Dec; ALS not yet checked under light) |
 | **Cap buttons** | `BTNS` (ACPI0011) | PMIC PM01 pins (0x40/0x41 vol) | `sideinteraction@2c` `adi,ad7147_captouch` + `gpio-keys` | ✅ present |
 | **NFC** | *(see QCOM24xx)* | — | `pn547@28` `nxp,pn544-i2c` | ✅ present |
 | **FM radio** | `FMSL` (QCOM24B1) | IC11 @ **0x11**, IRQ GIO0 9 | `si4705@11` `silabs,si470x` | ✅ present, **matches ACPI** |

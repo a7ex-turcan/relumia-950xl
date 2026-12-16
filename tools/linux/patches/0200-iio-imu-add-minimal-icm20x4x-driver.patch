@@ -1,0 +1,331 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0200] iio: imu: add a minimal driver for the InvenSense ICM-20x4x family (#13)
+
+The Lumia 950 XL's IMU at I2C 0x68 (BLSP1 I2C5) is not the MPU6500 that
+msm8994-msft-lumia-octagon.dtsi names: it answers WHO_AM_I 0xab in bank 0
+register 0x00, with LP_CONFIG 0x40 and PWR_MGMT_1 0x41 at reset, the
+bank-switched register map of the ICM-20648/ICM-20948 family (bank 2 holds
+GYRO_CONFIG_1 0x01 and ACCEL_CONFIG 0x01 = +-250 dps, +-2 g). Windows 10
+Mobile drives it from the ADSP sensor core with InvenSense's "dd_invn_ICM"
+driver. Mainline has no driver for this family (inv_mpu6050 reads
+WHO_AM_I at 0x75 and gets 0x00).
+
+inv_icm20x4x: direct reads of accel, gyro and temperature at the reset full
+scales (checked at probe), "invensense,icm20x4x". No FIFO, DMP or interrupt.
+
+diff -urN a/drivers/iio/imu/Kconfig b/drivers/iio/imu/Kconfig
+--- a/drivers/iio/imu/Kconfig
++++ b/drivers/iio/imu/Kconfig
+@@ -94,6 +94,17 @@
+ 	  To compile this driver as module, choose M here: the module will
+ 	  be called kmx61.
+ 
++config INV_ICM20X4X
++	tristate "InvenSense ICM-20x4x (ICM-20648/20948 family) IMU, minimal"
++	depends on I2C
++	help
++	  Minimal driver for the bank-switched InvenSense ICM-20x4x 6-axis
++	  IMUs: accelerometer, gyroscope and temperature by direct reads, at
++	  the reset full scales. No FIFO, DMP or interrupt.
++
++	  This driver can also be built as a module. If so, the module will
++	  be called inv_icm20x4x.
++
+ source "drivers/iio/imu/inv_icm42600/Kconfig"
+ source "drivers/iio/imu/inv_mpu6050/Kconfig"
+ source "drivers/iio/imu/st_lsm6dsx/Kconfig"
+diff -urN a/drivers/iio/imu/Makefile b/drivers/iio/imu/Makefile
+--- a/drivers/iio/imu/Makefile
++++ b/drivers/iio/imu/Makefile
+@@ -22,6 +22,7 @@
+ obj-$(CONFIG_FXOS8700_I2C) += fxos8700_i2c.o
+ obj-$(CONFIG_FXOS8700_SPI) += fxos8700_spi.o
+ 
++obj-$(CONFIG_INV_ICM20X4X) += inv_icm20x4x.o
+ obj-y += inv_icm42600/
+ obj-y += inv_mpu6050/
+ 
+diff -urN a/drivers/iio/imu/inv_icm20x4x.c b/drivers/iio/imu/inv_icm20x4x.c
+--- a/drivers/iio/imu/inv_icm20x4x.c
++++ b/drivers/iio/imu/inv_icm20x4x.c
+@@ -0,0 +1,280 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal driver for InvenSense ICM-20x4x 6-axis IMUs: the bank-switched
++ * family of the ICM-20648/ICM-20948 (WHO_AM_I in bank 0 register 0x00,
++ * REG_BANK_SEL at 0x7f), which inv_mpu6050 does not handle.
++ *
++ * Written for the Lumia 950 XL (cityman), whose IMU answers WHO_AM_I 0xab at
++ * I2C address 0x68. Windows 10 Mobile drives it from the ADSP sensor core
++ * (InvenSense "dd_invn_ICM" driver, register set REG_LP_CONFIG,
++ * REG_PWR_MGMT_1/2, REG_ACCEL_SMPLRT_DIV_1/2, REG_GYRO_CONFIG_1/2...); the
++ * exact part name is not known.
++ *
++ * Direct reads only: accelerometer, gyroscope and temperature at the reset
++ * full scales (+-2 g, +-250 dps), which are checked at probe. No FIFO, no DMP,
++ * no interrupt.
++ */
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/iio/iio.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/regulator/consumer.h>
++
++#define ICM_REG_BANK_SEL	0x7f
++#define ICM_BANK(b)		((b) << 4)
++
++/* bank 0 */
++#define ICM_WHO_AM_I		0x00
++#define ICM_PWR_MGMT_1		0x06
++#define ICM_PWR_MGMT_1_RESET	BIT(7)
++#define ICM_PWR_MGMT_1_SLEEP	BIT(6)
++#define ICM_PWR_MGMT_1_CLK_AUTO	0x01
++#define ICM_PWR_MGMT_2		0x07
++#define ICM_ACCEL_XOUT_H	0x2d
++#define ICM_GYRO_XOUT_H		0x33
++#define ICM_TEMP_OUT_H		0x39
++
++/* bank 2 */
++#define ICM_GYRO_CONFIG_1	0x01
++#define ICM_ACCEL_CONFIG	0x14
++#define ICM_FS_SEL_MASK		GENMASK(2, 1)
++
++struct icm_chip {
++	u8 whoami;
++	const char *name;
++};
++
++static const struct icm_chip icm_chips[] = {
++	{ 0xe0, "icm20648" },
++	{ 0xe1, "icm20649" },
++	{ 0xea, "icm20948" },
++	{ 0xab, "icm20x4x" },	/* Lumia 950 XL; part name unknown */
++};
++
++struct icm_data {
++	struct i2c_client *client;
++	struct mutex lock;	/* bank selection + multi-byte reads */
++	struct regulator_bulk_data supplies[2];
++	int bank;
++};
++
++static int icm_select_bank(struct icm_data *icm, int bank)
++{
++	int ret;
++
++	if (icm->bank == bank)
++		return 0;
++	ret = i2c_smbus_write_byte_data(icm->client, ICM_REG_BANK_SEL, ICM_BANK(bank));
++	if (ret)
++		return ret;
++	icm->bank = bank;
++	return 0;
++}
++
++static int icm_read(struct icm_data *icm, int bank, u8 reg)
++{
++	int ret = icm_select_bank(icm, bank);
++
++	return ret ? ret : i2c_smbus_read_byte_data(icm->client, reg);
++}
++
++static int icm_write(struct icm_data *icm, int bank, u8 reg, u8 val)
++{
++	int ret = icm_select_bank(icm, bank);
++
++	return ret ? ret : i2c_smbus_write_byte_data(icm->client, reg, val);
++}
++
++#define ICM_CHAN(_type, _mod, _reg) {				\
++	.type = _type,							\
++	.modified = 1,							\
++	.channel2 = _mod,						\
++	.address = _reg,						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
++	.scan_index = -1,						\
++}
++
++static const struct iio_chan_spec icm_channels[] = {
++	ICM_CHAN(IIO_ACCEL, IIO_MOD_X, ICM_ACCEL_XOUT_H),
++	ICM_CHAN(IIO_ACCEL, IIO_MOD_Y, ICM_ACCEL_XOUT_H + 2),
++	ICM_CHAN(IIO_ACCEL, IIO_MOD_Z, ICM_ACCEL_XOUT_H + 4),
++	ICM_CHAN(IIO_ANGL_VEL, IIO_MOD_X, ICM_GYRO_XOUT_H),
++	ICM_CHAN(IIO_ANGL_VEL, IIO_MOD_Y, ICM_GYRO_XOUT_H + 2),
++	ICM_CHAN(IIO_ANGL_VEL, IIO_MOD_Z, ICM_GYRO_XOUT_H + 4),
++	{
++		.type = IIO_TEMP,
++		.address = ICM_TEMP_OUT_H,
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |
++				      BIT(IIO_CHAN_INFO_SCALE) |
++				      BIT(IIO_CHAN_INFO_OFFSET),
++		.scan_index = -1,
++	},
++};
++
++static int icm_read_raw(struct iio_dev *indio_dev,
++			struct iio_chan_spec const *chan,
++			int *val, int *val2, long mask)
++{
++	struct icm_data *icm = iio_priv(indio_dev);
++	u8 buf[2];
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		/* one burst, so both bytes come from the same sample */
++		mutex_lock(&icm->lock);
++		ret = icm_select_bank(icm, 0);
++		if (!ret)
++			ret = i2c_smbus_read_i2c_block_data(icm->client, chan->address,
++							    sizeof(buf), buf);
++		mutex_unlock(&icm->lock);
++		if (ret < 0)
++			return ret;
++		if (ret != sizeof(buf))
++			return -EIO;
++		*val = sign_extend32((buf[0] << 8) | buf[1], 15);
++		return IIO_VAL_INT;
++	case IIO_CHAN_INFO_SCALE:
++		switch (chan->type) {
++		case IIO_ACCEL:		/* +-2 g: 9.80665 / 16384 m/s^2 */
++			*val = 0;
++			*val2 = 598550;
++			return IIO_VAL_INT_PLUS_NANO;
++		case IIO_ANGL_VEL:	/* +-250 dps: (pi / 180) / 131 rad/s */
++			*val = 0;
++			*val2 = 133231;
++			return IIO_VAL_INT_PLUS_NANO;
++		case IIO_TEMP:		/* 333.87 LSB per degree C, in milli-C */
++			*val = 2;
++			*val2 = 995177;
++			return IIO_VAL_INT_PLUS_MICRO;
++		default:
++			return -EINVAL;
++		}
++	case IIO_CHAN_INFO_OFFSET:	/* 0 LSB = 21 degrees C */
++		*val = 7011;
++		*val2 = 270000;
++		return IIO_VAL_INT_PLUS_MICRO;
++	}
++	return -EINVAL;
++}
++
++static const struct iio_info icm_info = {
++	.read_raw = icm_read_raw,
++};
++
++static void icm_power_off(void *data)
++{
++	struct icm_data *icm = data;
++
++	mutex_lock(&icm->lock);
++	icm_write(icm, 0, ICM_PWR_MGMT_1, ICM_PWR_MGMT_1_SLEEP | ICM_PWR_MGMT_1_CLK_AUTO);
++	mutex_unlock(&icm->lock);
++}
++
++static void icm_regulators_off(void *data)
++{
++	struct icm_data *icm = data;
++
++	regulator_bulk_disable(ARRAY_SIZE(icm->supplies), icm->supplies);
++}
++
++static int icm_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	const struct icm_chip *chip = NULL;
++	struct iio_dev *indio_dev;
++	struct icm_data *icm;
++	int ret, i, gyro, accel;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*icm));
++	if (!indio_dev)
++		return -ENOMEM;
++	icm = iio_priv(indio_dev);
++	icm->client = client;
++	icm->bank = -1;
++	mutex_init(&icm->lock);
++
++	icm->supplies[0].supply = "vdd";
++	icm->supplies[1].supply = "vddio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(icm->supplies), icm->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "supplies\n");
++	ret = regulator_bulk_enable(ARRAY_SIZE(icm->supplies), icm->supplies);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, icm_regulators_off, icm);
++	if (ret)
++		return ret;
++	msleep(100);	/* start-up time after power */
++
++	ret = icm_read(icm, 0, ICM_WHO_AM_I);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "WHO_AM_I read\n");
++	for (i = 0; i < ARRAY_SIZE(icm_chips); i++)
++		if (icm_chips[i].whoami == ret)
++			chip = &icm_chips[i];
++	if (!chip)
++		return dev_err_probe(dev, -ENODEV, "unknown WHO_AM_I 0x%02x\n", ret);
++
++	ret = icm_write(icm, 0, ICM_PWR_MGMT_1, ICM_PWR_MGMT_1_RESET);
++	if (ret)
++		return ret;
++	msleep(100);
++	icm->bank = -1;	/* the reset selected bank 0 behind our back */
++
++	gyro = icm_read(icm, 2, ICM_GYRO_CONFIG_1);
++	accel = icm_read(icm, 2, ICM_ACCEL_CONFIG);
++	if (gyro < 0 || accel < 0)
++		return gyro < 0 ? gyro : accel;
++	if ((gyro & ICM_FS_SEL_MASK) || (accel & ICM_FS_SEL_MASK))
++		return dev_err_probe(dev, -EINVAL,
++				     "unexpected full scale: gyro 0x%02x accel 0x%02x\n",
++				     gyro, accel);
++
++	ret = icm_write(icm, 0, ICM_PWR_MGMT_1, ICM_PWR_MGMT_1_CLK_AUTO);
++	if (!ret)
++		ret = icm_write(icm, 0, ICM_PWR_MGMT_2, 0);	/* accel + gyro on */
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, icm_power_off, icm);
++	if (ret)
++		return ret;
++	msleep(50);	/* gyro start-up */
++
++	indio_dev->name = chip->name;
++	indio_dev->info = &icm_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = icm_channels;
++	indio_dev->num_channels = ARRAY_SIZE(icm_channels);
++
++	dev_info(dev, "%s (WHO_AM_I 0x%02x), +-2 g, +-250 dps\n", chip->name, chip->whoami);
++	return devm_iio_device_register(dev, indio_dev);
++}
++
++static const struct of_device_id icm_of_match[] = {
++	{ .compatible = "invensense,icm20x4x" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, icm_of_match);
++
++static const struct i2c_device_id icm_id[] = {
++	{ "icm20x4x" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, icm_id);
++
++static struct i2c_driver icm_driver = {
++	.driver = {
++		.name = "inv_icm20x4x",
++		.of_match_table = icm_of_match,
++	},
++	.probe = icm_probe,
++	.id_table = icm_id,
++};
++module_i2c_driver(icm_driver);
++
++MODULE_DESCRIPTION("Minimal InvenSense ICM-20x4x IMU driver (direct reads)");
++MODULE_LICENSE("GPL");

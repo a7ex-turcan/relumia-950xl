@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * cityman: sensors (#13), fixes to the sensor nodes of msm8994-msft-lumia-octagon.dtsi.
+ * On Windows 10 Mobile these chips belong to the ADSP sensor core, so the ACPI does not
+ * describe them; what is below was read off the chips themselves (Live, 16 Dec).
+ */
+
+/*
+ * The IMU at 0x68 is not an MPU6500: WHO_AM_I 0xab sits in bank 0 register 0x00 of an
+ * InvenSense ICM-20x4x (ICM-20648/20948 family) register map, as W10M's ADSP driver
+ * ("dd_invn_ICM") also says. Patch 0200 drives it (direct reads; the interrupt is unused).
+ */
+&mpu6050 {
+	compatible = "invensense,icm20x4x";
+};
+
+/*
+ * The ZPA2326's interrupt, TLMM GPIO74 as octagon.dtsi has it, never fires: every
+ * one-shot conversion timed out. Without an interrupt the driver polls instead.
+ */
+&zpa2326 {
+	/delete-property/ interrupt-parent;
+	/delete-property/ interrupts;
+};

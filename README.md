@@ -33,7 +33,7 @@ All hardware claims in [docs/findings.md](docs/findings.md) remain pre-arrival r
 | USB-C & charging (PMI8994) | not started | **Safety gate:** no charger writes without owner OK |
 | Fuel gauge / battery level | not started | Read-only BMS / FG first |
 | Audio (SLIMbus / WCD9330) | not started | Verify codec & routing from ACPI/W10M |
-| Sensors (IMU, mag, ALS/prox, barometer) | in progress | Sensor bus up (PIO); AK09912, ZPA2326 and APDS-9930 IDs verified live; IMU at `0x68` not yet identified |
+| Sensors (IMU, mag, ALS/prox, barometer) | **all four read (Linux)** | Verified live 16 Dec, IIO modules (`tools/phone/sensors-up.sh`): AK09912 magnetometer, ZPA2326 barometer (≈1025 hPa, polled: its DT interrupt never fires), QPDS-T900 prox/ALS (`tsl2772`), and the IMU at `0x68`, which is an InvenSense ICM-20x4x, not the DT's MPU6500: our minimal `inv_icm20x4x` driver (patch 0200) reads accel/gyro/temp. Not yet: IMU calibration and mounting matrices, ALS under real light, Android HAL |
 | NFC | not started | Verify chip/bus from ACPI/W10M |
 | Cameras (20 MP PureView + front + triple-LED flash) | not started | CCI / CAMSS / flash controller |
 | Modem & GPS (MSM8994 MSS) | not started | Verify firmware/MBN from MainOS |

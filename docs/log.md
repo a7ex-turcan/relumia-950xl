@@ -814,3 +814,26 @@ Kernel #38: patches 0100 (MSM8994 QMP PCIe PHY, module) and 0101 (`qcom,pcie-msm
   - Battery soc 238 (93 %), 46 °C, both watchdog feeders running.
 - 04:50 Committed e4c3bb6, commented on #12.
 - 04:51 **MSI:** reloaded `ath10k_pci` without `irq_mode`: `pci irq msi oper_irq_mode 2`, the PCI-MSI vector counts, and a scan finds 47 BSS (2.4 GHz 25, 5 GHz 22), −91..−33 dBm. The DT's guessed MSI line, SPI 271 (just below INTA), is right. `wifi-up.sh` now defaults to MSI, with `IRQMODE=1` for legacy INTA.
+
+### 16 Dec — Sensors (#13)
+
+octagon.dtsi already describes the sensors and the I2C clients exist (Live: `2-000c` ak09912, `2-005c` zpa2326, `2-0068` mpu6500 on BLSP1 I2C5 = `i2c-2`; `4-0039` apds9930 on BLSP2 I2C1), but no IIO support was configured. On W10M these chips belong to the ADSP sensor core (`qcSensors8994.dll` is only a client), so the ACPI does not describe them. The ADSP image (`qcadsp8994.mbn`) names the drivers: AK09911/AK09912, "Murata ZPA2326-0331A", InvenSense `dd_invn_ICM`, plus Bosch BMI160/BMA2x2/BMG160 and an HSCDTD008 for other variants.
+- 04:53 Config: IIO and the drivers as modules. IIO buffers made `CONFIG_DMA_SHARED_BUFFER=y` built in, and `industrialio.ko` imports dma-buf, so the modules need a new kernel: #40.
+- 04:54:34–04:54:36 `efiesp-cityman-sensors.bin` (sha256 `15d9db57…`, from `efiesp-cityman-wifi.bin`: only `vmlinuz.efi` `de8d3d73…` replaced, DTB unchanged, other 154 entries identical, SbcpFlightPolicy present) written, `--expect-current 85b6ec6a…`, verified. Battery soc 238, 46 °C. Reboot.
+- 04:55:31 up on #40, PMIC watchdog armed. 04:55:43 `sh sensors-up.sh` (`tools/phone/sensors-up.sh`):
+  - **AK09912 magnetometer works:** raw (−152, 329, 183), scale about 0.0017 G/LSB, so about (−0.26, 0.57, 0.30) G. Its interrupt (TLMM 26) fires.
+  - **QPDS-T900 prox/ALS** (`tsl2772` as `avago,apds9930`) probes: proximity 88, both light channels 0 (night, room dark; not verified against a light change yet).
+  - **ZPA2326 barometer** probes (WHO_AM_I checked by the driver), but every one-shot read fails with `ETIME`: its interrupt, TLMM GPIO74 per octagon.dtsi, never fired (0 counts, pin low with its pull-down).
+  - **The "MPU6500" is not one:** `inv-mpu6050` reads WHO_AM_I 0x00 at 0x75.
+- 04:57 Identified the IMU with read-only `i2cget`/`i2cdump`:
+  - Register 0x00 = **0xab**, 0x05 = 0x40, 0x06 = 0x41, the space mirrors every 0x80, and only 0x0c, 0x5c and 0x68 answer on the bus (`i2cdetect -r`).
+  - That is bank 0 of the InvenSense **ICM-20x4x** map (ICM-20648/20948 family: WHO_AM_I at 0x00, LP_CONFIG and PWR_MGMT_1 reset values). W10M's ADSP driver uses the same register names.
+  - Bank 2 (`REG_BANK_SEL` 0x7f = 0x20) reads GYRO_CONFIG_1 0x01 and ACCEL_CONFIG 0x01, i.e. ±250 dps and ±2 g at reset.
+  - Woken by hand (PWR_MGMT_1 = 0x01, PWR_MGMT_2 = 0x00, the IMU's own power registers): accel (716, −188, 17956) ≈ (0.04, −0.01, 1.10) g, gravity on Z with the phone flat on the desk; gyro (176, −74, 142) ≈ 1 dps zero-rate offsets; temperature raw 3760 ≈ 32 °C.
+- Patch **0200**: a minimal `inv_icm20x4x` IIO driver (direct reads, reset full scales checked at probe; there is no mainline driver for this family). `cityman-sensors.dtsi` gives the 0x68 node that compatible and drops the barometer's dead interrupt so `zpa2326` polls.
+- 05:00:44–05:00:47 `efiesp-cityman-sensors2.bin` (sha256 `740b7e3e…`, from `efiesp-cityman-sensors.bin`: `vmlinuz.efi` `029c8889…` (#41) and `cityman.dtb` `2f18ef24…` replaced, other 154 entries identical, SbcpFlightPolicy present) written, `--expect-current 15d9db57…`, verified. Battery soc 239, 45 °C. Reboot.
+- 05:01:44 up on #41, PMIC watchdog armed. 05:01:59 `sh sensors-up.sh`:
+  - **IMU:** "inv_icm20x4x 2-0068: icm20x4x (WHO_AM_I 0xab), +-2 g, +-250 dps". Accel (752, −208, 17936) → Z ≈ 10.7 m/s² (1.10 g; offset vs scale not yet separable, that needs the phone in other orientations); gyro (148, −74, 74) ≈ 1 dps at rest; temperature 32.1 °C.
+  - **Barometer:** "no interrupt found, running in polling mode"; **pressure 102.47 kPa (1024.7 hPa)**, 32.5 °C, which agrees with the IMU's temperature.
+  - **Magnetometer:** (−148, 335, 197) raw, as before.
+  - **Prox/ALS:** proximity 76, light 0 (dark room).
