@@ -882,3 +882,44 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - Ping to the gateway: 3/3, avg 5.0 ms. Ping to 1.1.1.1: 3/3, avg 4.2 ms. DNS resolves.
   - HTTP from `deb.debian.org`: 8.69 MB in 0.69 s and 11.24 MB in 0.83 s, all bytes received. That is **≈ 108 Mbit/s**.
 - 47 °C. **Wi-Fi works end to end.** Still to do: a stable MAC address, building it in rather than as modules, and the Android side.
+
+## 16 Dec — Two unexplained resets on #42 (open)
+
+- **~09:04:45, reset 1.** Wi-Fi had been associated since 09:01:53 (downloads done by 09:02:26), the light sensor was being recorded every 0.5 s, and the PMIC watchdog feeder was running.
+  - It happened during `push.py` of two small scripts: the first arrived, the second did not.
+  - Back in Linux by itself at 09:05:43 (uptime 0). PON_REASON1 `0x21`, **POFF_REASON1 `0x02` (PS_HOLD)**: a kernel panic → `panic=5` → PSCI reset, the same signature as the deliberate panic on 15 Dec. RAM did not survive, so no log.
+- **After reset 1:**
+  - 09:07:20 PMIC watchdog armed (`watchdog -T 60 -t 5 /dev/watchdog1`).
+  - `panic_on_oops` 0 and `softlockup_panic` 0, so an oops in process context would leave the phone running.
+  - The phone serves `/dev/kmsg` on TCP 5555 and the PC streams it to `out/kmsg-stream.log` (new `tools/kmsg_stream.py`; the PC connects out, so no firewall listener).
+- **09:08:18, reset 2.** It happened while pushing again (25 modules arrived, then the firmware push failed). **Wi-Fi was not loaded this time.**
+  - The kernel log stream shows **nothing** after the watchdog probe at 09:07:32; then the connection aborts at 09:08:18.
+  - That is about 60 s after the feeder started, which may be a coincidence. With `panic_on_oops` 0 this was not a plain process-context oops. It could be one in IRQ context, an SError, a watchdog bite, or a USB-side failure.
+- **Not back after 8 min:** no ping, and the PC sees no USB device from the 950 XL at all (the Lumia 830 is unaffected). A normal reboot takes ~1 min. Before 09:00 no unexplained reset had been seen. The desk camera was busy, so the owner was asked what the screen shows.
+- **09:20 the owner saw the screen:** kernel log text ending in "Rebooting in 5 seconds..", frozen. So reset 2 was a panic whose reboot hung, and the PMIC watchdog (armed 09:07:20) did not end it either, in about 15 min. No photo. 09:26 the owner forced a restart with power + volume down (next boot: PON_REASON1 `0xa0`, POFF_REASON1 `0x08`, the key combination). The phone was at 60 °C after sitting in the panic loop.
+- **Hypothesis 1, the watchdog feeders stop on their own: ruled out.**
+  - New PC-side monitor (`out/feeder-mon.sh`, local) polls both `watchdog` feeders every 2 s: state, wait channel and voluntary context switches.
+  - 09:35:52 stress run: pushes of the 16 MB / 21-file `wpa` bundle in rounds, with a ping from the PC alongside.
+  - Both feeders woke every 5 s right up to 09:36:13. Then the whole phone stopped answering, in round 6.
+  - The USB link vanished at 09:37:15 (POFF_REASON1 `0x02`, a panic about 60 s into the hang, presumably the APSS watchdog's bark).
+  - Reset 3 (09:31:10, during the small-file pushes after 8 such rounds) had POFF_REASON1 **`0x04`, the PMIC watchdog**. So the phone hangs hard, and the watchdogs only react.
+- **Hypothesis 2, CPU idle: confirmed.**
+  - **All 8 CPUs, `cpu-spc` (standalone power collapse) disabled at runtime:**
+    - 09:39:55: 24 rounds plus 6 small-file rounds, no hang.
+    - 09:42:06: 48 more rounds plus small files, no hang.
+  - **A53 `cpu-spc` back on (CPU0-3):** 09:46:15, 32 rounds, no hang. The A53 cores entered power collapse about 10,000 times.
+  - **A57 `cpu-spc` on only (CPU4-7):** 09:49:03, **hung in round 4**, then a panic and a reboot (POFF `0x02`).
+  - With A57 power collapse on, it hung 5 times in 50 min (resets 1–4 and this one). With it off, 104 rounds (~1.7 GB) and no hang. Retention stays on for both clusters.
+- **Fix:** `cityman-idle.dtsi` now marks `cpu-spc-a57` `linux,bringup-disabled` (patch 0012). It is registered but off at boot, and can be switched on in sysfs for later work.
+  - The cause inside the A57 power-collapse path (hypervisor `Psci_CpuSuspend` → TZ `TERMINATE_PC`, L2 on) is not known.
+  - Until the new DTB is live, the state is disabled by hand after each boot.
+- **Still open:**
+  - Why reset 2's panic reboot hung, and why the armed PMIC watchdog did not reset it.
+  - The light sensor test (its recording was lost in reset 1).
+  - Power-key wake from s2idle.
+- **Kernel #43, idle fix deployed:**
+  - Build (only the DTB changed; vmlinuz `613b4074…` relinked as #43; dtb `c3ceecad…`).
+  - `efiesp-cityman-idlefix.bin` `075f0340b994ea612974ef8385c4de8daa8ea5ee46b44fdb21884ff736b4e379`, repacked from the live `efiesp-cityman-nfc.bin`. Only `vmlinuz.efi` and `cityman.dtb` differ; the other 154 files are identical, BCD and `SbcpFlightPolicy.p7b` included.
+  - 09:52:46–09:52:49 written from Linux with `write_efiesp.py --expect-current 7916aaa9…`, read back and verified. Battery soc 214 (84 %), 53 °C.
+  - 09:52:55 `reboot -f`; up on **#43** at 09:53:52. At boot: `cpu-spc-a53` enabled and `cpu-spc-a57` disabled.
+- **09:54:02–09:56:42 stress on #43 defaults** (ping alongside): 32 rounds of 16 MB plus small-file bursts, **no hang**. The A53 cores entered power collapse about 11,000 times, the A57 cores 0 times. 58 °C.

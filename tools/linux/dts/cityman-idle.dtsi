@@ -24,7 +24,8 @@
  *
  * Tested switched off first (linux,bringup-disabled, patch 0012) and enabled per CPU by hand,
  * then under a bursty SHA-256 load (36,657 entries in 60 s, no bad hash): on by default since
- * 15 Dec. Give any new, untried state linux,bringup-disabled first.
+ * 15 Dec, except the A57 standalone power collapse, off again since 16 Dec (see that node).
+ * Give any new, untried state linux,bringup-disabled first.
  */
 
 / {
@@ -70,6 +71,16 @@
 				exit-latency-us = <300>;
 				min-residency-us = <4500>;
 				local-timer-stop;
+				/*
+				 * Off since 16 Dec: with it on, sustained USB traffic hangs the phone
+				 * hard (5 hangs in 50 min while pushing files: three within 4-9 rounds of
+				 * 16 MB, two during small pushes), followed by an APSS-watchdog panic or
+				 * a PMIC-watchdog reset. With this state off: 104 rounds (~1.7 GB), no
+				 * hang, also with the A53 standalone collapse on (32 of them). Cause
+				 * unknown (the hypervisor/TZ power-collapse path on the A57 cluster?).
+				 * Can be switched on per CPU in sysfs (cpuidle/state2/disable) for tests.
+				 */
+				linux,bringup-disabled;
 			};
 		};
 	};
