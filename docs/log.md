@@ -1009,3 +1009,36 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - The Android AIDL vibrator HAL, which #10 needs before it can close.
   - The short-circuit and play interrupts (SID 3 `0xC0`, IRQs 0 and 1; unused in direct mode).
   - Building it in once it has had more runtime.
+
+## 16 Dec — Battery telemetry: read-only PMI8994 fuel gauge driver (#11)
+
+- **Read-only audit (~10:37, kernel #46; reads only, through the `0-02` regmap debugfs):**
+  - FG peripherals at SID 2: SOC `0x4000` (type `0d`, subtype `09`), BATT `0x4100` (`0a`), ADC_USR/BCL `0x4200` (`0b`), memory interface `0x4400` (`0c`, **digital revision 2** at `0x4401`).
+  - The memory interface's data registers were skipped, because reading them can advance its address.
+- **The firmware leaves the battery-current-limit monitor on** (`0x4246` = `0x80`), so `0x4254` (VBAT) and `0x4255` (IBAT), 8-bit signed, can be read without any write.
+  - With the downstream `bcl_peripheral` formula (39 mV/39 mA steps) and this unit's trims (`0x4260` = `0xED`, BATFET gain/offset `0x22`/`0xE0`, `0x4265` = 0 selects BATFET), 115 / −6 decode to **4.38 V, about −0.3 A**. Negative means charging.
+  - **Charging:** `MONOTONIC_SOC` rose from 84 % to 87 % in a few minutes. So under kernel #46 the PMI8994 was charging the battery from the PC's USB at idle, on the firmware's charger settings (Linux has no charger code).
+- **Memory interface state:** `MEM_INTF_CFG` `0x4440` = 0 (nobody holds access). The address register still held **`0x05CC`**, the voltage/current SRAM word, so something before Linux (most likely UEFI) used this same read path.
+- **Owner approval (16 Dec, ~10:40):** for SRAM reads through the memory interface, with writes limited to `0x4440`–`0x4443` (access request, CTL, address). No SRAM writes, no gauge settings, no SMBCHG.
+- **Driver, patch 0203** (`drivers/power/supply/qcom_pmi8994_fg.c`, `CONFIG_BATTERY_QCOM_PMI8994_FG=m`, overlay `cityman-battery.dtsi`):
+  - Registers a `power_supply` "battery".
+  - Capacity comes from `MONOTONIC_SOC`, mapped as in qpnp-fg.
+  - Voltage, OCV, current and temperature come from SRAM words `0x550`/`0x588`/`0x58C`/`0x5CC`/`0x5D0`, with the qpnp-fg scales: 152.587 µV/µA per LSB, 0.0625 K per LSB.
+  - The read: set `0x4440` bit 7, poll MEM_AVAIL (`0x4410` bit 0, ≤ 3 s), write CTL = 0, then for each word write the 2-byte address and read `0x444C`–`0x444F`, then clear bit 7. Values are cached for 1 s.
+  - All writes go through one helper that refuses anything outside `0x4440`–`0x4443`.
+  - It refuses to probe on the wrong peripheral types or a revision-3 (IMA) interface.
+- **10:47:55** `write_efiesp.py efiesp-cityman-battery.bin` (sha256 `d018d4c784ed4dd91f923027b0fb06930508b48b6b3bd3e984959db3b0b4a24d`, from `efiesp-cityman-haptics2.bin`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept). Kernel #48 up at 10:48:54.
+- **Live results:**
+  - Probe: `memif rev 2: 88 %, 4236 mV (OCV 4244 mV), -52 mA, 40.2 C`; access released afterwards (`0x4440` = 0, MEM_AVAIL 0).
+  - **Sign check:** the FG counts discharge as positive, and the driver flips it to the power_supply convention (+ = charging).
+    - **Idle:** −40 to −58 mA. Voltage below OCV, and the BCL IBAT register at +2 (its sign also means discharging).
+    - **8 busy loops on all cores:** −1.10 to −1.35 A, voltage down to 3.84–3.90 V, BCL IBAT 15–34 (≈0.6–1.4 A). The battery warmed from 40.2 to 41.0 °C.
+    - Back to −62 mA right after the load.
+  - **30 reads one second apart:** no errors, ≈0.46 s per read on average (waiting for MEM_AVAIL, up to ~1.4 s, about one FG cycle). `0x4440` = 0 afterwards, and `MONOTONIC_SOC` kept updating.
+  - New `tools/phone/battery.sh`: one line of charge, voltage, OCV, current and temperature (`88% 4233 mV (OCV 4244 mV) -40 mA 40.2 C Discharging`).
+- **Observation:** after this reboot the phone is not charging at idle (about −45 mA with USB connected), unlike under #46 just before. That is the firmware-configured charger's behaviour (input limit or charger state after boot), not investigated. Reading SMBCHG status registers would explain it (reads only).
+- **Not done yet:**
+  - Status is derived from the current (±20 mA), not from the charger.
+  - No charge counter or cycle count (they need the battery profile's nominal capacity).
+  - Reads block for up to about 1.5 s.
+  - The Android health HAL.

@@ -1,0 +1,399 @@
+From: relumia-950xl
+Subject: [PATCH 0203] power: supply: add a read-only Qualcomm PMI8994 fuel gauge driver
+
+The Lumia 950 XL's battery is measured by the PMI8994 fuel gauge (SID 2,
+0x4000 SOC, 0x4400 memory interface); mainline has no driver for it. This
+one registers a power_supply "battery" with the charge (MONOTONIC_SOC) and,
+read from the gauge's SRAM through the memory interface (digital revision
+1-2, the conventional path), the battery voltage, current, OCV and
+temperature, at the SRAM words and scales of the downstream qpnp-fg driver
+(msm-3.18).
+
+It only reads. The only registers it writes are the memory interface's
+access request bit (MEM_INTF_CFG), MEM_INTF_CTL and the two SRAM address
+bytes (0x4440-0x4443), which the UEFI firmware also uses; never the
+gauge's settings, its SRAM or the charger. The owner approved exactly these
+writes on 16 Dec (#11).
+
+diff -urN a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -999,6 +999,17 @@
+ 	  device is off or suspended, the functionality of this driver is
+ 	  limited to reporting capacity only.
+ 
++config BATTERY_QCOM_PMI8994_FG
++	tristate "Qualcomm PMI8994 fuel gauge (read-only)"
++	depends on MFD_SPMI_PMIC || COMPILE_TEST
++	help
++	  Say Y to report the battery state (charge, voltage, current and
++	  temperature) from the fuel gauge of the Qualcomm PMI8994 PMIC. The
++	  driver only reads: it never changes the gauge or the charger.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called qcom_pmi8994_fg.
++
+ config CHARGER_QCOM_SMB2
+ 	tristate "Qualcomm PMI8998 PMIC charger driver"
+ 	depends on MFD_SPMI_PMIC
+diff -urN a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -116,4 +116,5 @@
+ obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
+ obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
+ obj-$(CONFIG_CHARGER_QCOM_SMB2)	+= qcom_smbx.o
++obj-$(CONFIG_BATTERY_QCOM_PMI8994_FG)	+= qcom_pmi8994_fg.o
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_pmi8994_fg.c
+--- a/drivers/power/supply/qcom_pmi8994_fg.c
++++ b/drivers/power/supply/qcom_pmi8994_fg.c
+@@ -0,0 +1,348 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only battery monitor for the fuel gauge (FG) of the Qualcomm PMI8994 PMIC, as a
++ * power_supply "battery". Written for the bring-up of the Lumia 950 XL (cityman).
++ *
++ * It reads the state of charge from the SOC peripheral (MONOTONIC_SOC) and, through the FG
++ * memory interface, the SRAM words the downstream qpnp-fg driver (msm-3.18) reads for battery
++ * voltage, current, open-circuit voltage and temperature. Only memory interfaces of digital
++ * revision 1 or 2 are handled (the conventional access path; revision 3 needs IMA).
++ *
++ * The only registers it ever writes are the memory interface's MEM_INTF_CFG (the access request
++ * bit, set and cleared), MEM_INTF_CTL (single read) and the two SRAM address bytes. It never
++ * writes the gauge's settings, its SRAM or the charger: charging stays with the firmware's
++ * configuration of the hardware.
++ */
++#include <linux/bits.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/unaligned.h>
++
++#define PERIPH_TYPE		0x04
++#define PERIPH_SUBTYPE		0x05
++#define FG_TYPE			0x0d
++#define FG_SOC_SUBTYPE		0x09
++#define FG_MEMIF_SUBTYPE	0x0c
++
++#define SOC_MONOTONIC_SOC	0x09
++
++#define MEMIF_DIG_MAJOR		0x01
++#define MEMIF_INT_RT_STS	0x10
++#define MEMIF_MEM_AVAIL		BIT(0)
++#define MEMIF_CFG		0x40
++#define MEMIF_RIF_ACCESS_REQ	BIT(7)
++#define MEMIF_CTL		0x41
++#define MEMIF_ADDR_LSB		0x42
++#define MEMIF_ADDR_MSB		0x43
++#define MEMIF_RD_DATA0		0x4c
++
++/* SRAM words (byte address, 4-byte aligned) and fields, from qpnp-fg's fg_data[] */
++#define SRAM_BATT_TEMP		0x550	/* bytes 2-3 */
++#define SRAM_OCV		0x588	/* byte 3 + byte 0 of the next word */
++#define SRAM_VOLTAGE		0x5cc	/* bytes 1-2 */
++#define SRAM_CURRENT		0x5cc	/* byte 3 + byte 0 of the next word */
++
++#define LSB_16B_NUMRTR		152587	/* 152.587 uV (uA) per LSB */
++#define LSB_16B_DENMTR		1000
++#define TEMP_LSB_16B		625	/* 0.0625 K per LSB, in deci-units */
++#define DECIKELVIN		2730
++
++#define FULL_SOC_RAW		0xff
++#define CACHE_MS		1000
++#define ACCESS_TIMEOUT_US	3000000
++
++struct pmi8994_fg {
++	struct device *dev;
++	struct regmap *regmap;
++	struct power_supply *psy;
++	struct mutex lock;
++	u32 soc_base;
++	u32 memif_base;
++	unsigned long updated;		/* jiffies of the last SRAM read */
++	bool valid;
++	int voltage_uv;
++	int ocv_uv;
++	int current_ua;			/* power_supply sign: positive = charging */
++	int temp_dc;
++};
++
++/*
++ * The only writes this driver makes: the memory interface's CFG, CTL and address registers.
++ * Always written (never skipped as unchanged): writing the address starts the SRAM fetch.
++ */
++static int fg_memif_write(struct pmi8994_fg *fg, unsigned int reg, const u8 *val, size_t n)
++{
++	if (WARN_ON(!n || reg < MEMIF_CFG || reg + n - 1 > MEMIF_ADDR_MSB))
++		return -EPERM;
++	return regmap_bulk_write(fg->regmap, fg->memif_base + reg, val, n);
++}
++
++static int fg_memif_request(struct pmi8994_fg *fg, bool on)
++{
++	unsigned int cfg;
++	u8 val;
++	int ret;
++
++	ret = regmap_read(fg->regmap, fg->memif_base + MEMIF_CFG, &cfg);
++	if (ret)
++		return ret;
++	val = on ? cfg | MEMIF_RIF_ACCESS_REQ : cfg & ~MEMIF_RIF_ACCESS_REQ;
++	return fg_memif_write(fg, MEMIF_CFG, &val, 1);
++}
++
++static int fg_sram_read(struct pmi8994_fg *fg, const u16 *addr, u32 *word, int n)
++{
++	static const u8 single_read;
++	unsigned int sts;
++	u8 buf[4], a[2];
++	int ret, rel, i;
++
++	ret = fg_memif_request(fg, true);
++	if (ret)
++		return ret;
++
++	ret = regmap_read_poll_timeout(fg->regmap, fg->memif_base + MEMIF_INT_RT_STS, sts,
++				       sts & MEMIF_MEM_AVAIL, 5000, ACCESS_TIMEOUT_US);
++	if (ret) {
++		dev_err(fg->dev, "SRAM access not granted: %d\n", ret);
++		goto release;
++	}
++
++	ret = fg_memif_write(fg, MEMIF_CTL, &single_read, 1);	/* read, no burst */
++	for (i = 0; !ret && i < n; i++) {
++		a[0] = addr[i] & 0xff;
++		a[1] = addr[i] >> 8;
++		ret = fg_memif_write(fg, MEMIF_ADDR_LSB, a, 2) ?:
++		      regmap_bulk_read(fg->regmap, fg->memif_base + MEMIF_RD_DATA0, buf, 4);
++		if (!ret)
++			word[i] = get_unaligned_le32(buf);
++	}
++
++release:
++	rel = fg_memif_request(fg, false);
++	return ret ?: rel;
++}
++
++static int fg_update(struct pmi8994_fg *fg)
++{
++	static const u16 addr[] = { SRAM_BATT_TEMP, SRAM_OCV, SRAM_OCV + 4,
++				    SRAM_VOLTAGE, SRAM_CURRENT + 4 };
++	u32 w[ARRAY_SIZE(addr)];
++	unsigned int raw;
++	int ret;
++
++	if (fg->valid && time_before(jiffies, fg->updated + msecs_to_jiffies(CACHE_MS)))
++		return 0;
++
++	ret = fg_sram_read(fg, addr, w, ARRAY_SIZE(addr));
++	if (ret)
++		return ret;
++
++	raw = (w[0] >> 16) & 0xffff;
++	fg->temp_dc = (int)(raw * TEMP_LSB_16B / 1000) - DECIKELVIN;
++	raw = (w[1] >> 24) | ((w[2] & 0xff) << 8);
++	fg->ocv_uv = div_u64((u64)raw * LSB_16B_NUMRTR, LSB_16B_DENMTR);
++	raw = (w[3] >> 8) & 0xffff;
++	fg->voltage_uv = div_u64((u64)raw * LSB_16B_NUMRTR, LSB_16B_DENMTR);
++	raw = (w[3] >> 24) | ((w[4] & 0xff) << 8);
++	/* The FG counts discharge as positive (checked live: negative while charging on USB) */
++	fg->current_ua = -(int)div_s64((s64)(s16)raw * LSB_16B_NUMRTR, LSB_16B_DENMTR);
++
++	fg->updated = jiffies;
++	fg->valid = true;
++	return 0;
++}
++
++static int fg_capacity(struct pmi8994_fg *fg, int *cap)
++{
++	unsigned int msoc;
++	int ret;
++
++	ret = regmap_read(fg->regmap, fg->soc_base + SOC_MONOTONIC_SOC, &msoc);
++	if (ret)
++		return ret;
++
++	/* As qpnp-fg: 0 and 0xff are 0 and 100 %, the rest maps to 1..99 % */
++	if (msoc == 0)
++		*cap = 0;
++	else if (msoc == FULL_SOC_RAW)
++		*cap = 100;
++	else
++		*cap = DIV_ROUND_CLOSEST((msoc - 1) * 98, FULL_SOC_RAW - 2) + 1;
++	return 0;
++}
++
++static const enum power_supply_property fg_props[] = {
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_VOLTAGE_OCV,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++};
++
++static int fg_get_property(struct power_supply *psy, enum power_supply_property psp,
++			   union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++	int ret = 0, cap;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		return fg_capacity(fg, &val->intval);
++	default:
++		break;
++	}
++
++	mutex_lock(&fg->lock);
++	ret = fg_update(fg);
++	if (ret)
++		goto out;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_STATUS:
++		/* Derived from the current: the charger's own status is not read */
++		if (fg->current_ua > 20000)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (fg->current_ua < -20000)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (!fg_capacity(fg, &cap) && cap == 100)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = fg->voltage_uv;
++		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_OCV:
++		val->intval = fg->ocv_uv;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		val->intval = fg->current_ua;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		val->intval = fg->temp_dc;
++		break;
++	default:
++		ret = -EINVAL;
++	}
++out:
++	mutex_unlock(&fg->lock);
++	return ret;
++}
++
++static const struct power_supply_desc fg_desc = {
++	.name = "battery",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = fg_props,
++	.num_properties = ARRAY_SIZE(fg_props),
++	.get_property = fg_get_property,
++};
++
++static int fg_check_periph(struct pmi8994_fg *fg, u32 base, unsigned int subtype)
++{
++	unsigned int type, sub;
++	int ret;
++
++	ret = regmap_read(fg->regmap, base + PERIPH_TYPE, &type) ?:
++	      regmap_read(fg->regmap, base + PERIPH_SUBTYPE, &sub);
++	if (ret)
++		return ret;
++	if (type != FG_TYPE || sub != subtype)
++		return dev_err_probe(fg->dev, -ENODEV, "0x%04x: type %02x subtype %02x, not the FG\n",
++				     base, type, sub);
++	return 0;
++}
++
++static int pmi8994_fg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct power_supply_config cfg = {};
++	struct pmi8994_fg *fg;
++	unsigned int rev, req;
++	u32 reg[2];
++	int ret, cap;
++
++	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
++	if (!fg)
++		return -ENOMEM;
++	fg->dev = dev;
++	mutex_init(&fg->lock);
++
++	fg->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!fg->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap\n");
++
++	ret = device_property_read_u32_array(dev, "reg", reg, 2);
++	if (ret)
++		return dev_err_probe(dev, ret, "need the SOC and memory interface bases\n");
++	fg->soc_base = reg[0];
++	fg->memif_base = reg[1];
++
++	ret = fg_check_periph(fg, fg->soc_base, FG_SOC_SUBTYPE) ?:
++	      fg_check_periph(fg, fg->memif_base, FG_MEMIF_SUBTYPE);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(fg->regmap, fg->memif_base + MEMIF_DIG_MAJOR, &rev) ?:
++	      regmap_read(fg->regmap, fg->memif_base + MEMIF_CFG, &req);
++	if (ret)
++		return ret;
++	if (rev != 1 && rev != 2)
++		return dev_err_probe(dev, -ENODEV, "memory interface revision %u needs IMA\n", rev);
++	if (req & MEMIF_RIF_ACCESS_REQ)
++		dev_warn(dev, "SRAM access already requested at probe\n");
++
++	mutex_lock(&fg->lock);
++	ret = fg_update(fg);
++	mutex_unlock(&fg->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "first SRAM read failed\n");
++	if (fg_capacity(fg, &cap))
++		cap = -1;
++
++	dev_info(dev, "memif rev %u: %d %%, %d mV (OCV %d mV), %d mA, %d.%d C\n", rev, cap,
++		 fg->voltage_uv / 1000, fg->ocv_uv / 1000, fg->current_ua / 1000,
++		 fg->temp_dc / 10, abs(fg->temp_dc % 10));
++
++	cfg.drv_data = fg;
++	cfg.fwnode = dev_fwnode(dev);
++	fg->psy = devm_power_supply_register(dev, &fg_desc, &cfg);
++	if (IS_ERR(fg->psy))
++		return dev_err_probe(dev, PTR_ERR(fg->psy), "failed to register\n");
++
++	return 0;
++}
++
++static const struct of_device_id pmi8994_fg_of_match[] = {
++	{ .compatible = "qcom,pmi8994-fg" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi8994_fg_of_match);
++
++static struct platform_driver pmi8994_fg_driver = {
++	.probe = pmi8994_fg_probe,
++	.driver = {
++		.name = "qcom-pmi8994-fg",
++		.of_match_table = pmi8994_fg_of_match,
++	},
++};
++module_platform_driver(pmi8994_fg_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI8994 fuel gauge (read-only battery monitor)");
++MODULE_LICENSE("GPL");
