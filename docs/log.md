@@ -1439,3 +1439,19 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - **A second suspend is refused after any resume:** `msm_kms_pm_prepare [msm] returns -22`, "not prepared for power transition". `drm_mode_config_helper_suspend()`'s disable-all commit fails after one resume.
   - The `mdp5_ctl_set_cursor: unsupported configuration` and `panel …: reading ID1 (da) failed: 0` errors (#23) also appear at every boot's display-up (with `msm_dsi_host_cmd_rx: Invalid response cmd`), not only after resume.
   - 21:40, #80: one display-up on a fresh boot reset the phone with POFF `0x02` (PS_HOLD), with no kernel log (listener not armed). It was the boot right after the PMIC watchdog reset, and the 8 display-ups around it passed (#25).
+
+## 16 Dec — Display (#9): every suspend after the first was refused (patch 0038)
+
+- **Symptom (#81):** after one s2idle cycle, every later `echo freeze > /sys/power/state` failed at once: `msm_kms_pm_prepare [msm] returns -22`, "not prepared for power transition" (`suspend-test.sh` reports `rc=1`).
+- **Traced** with a debug build of `drm_kms_helper.ko` (prints in `drm_atomic_helper_suspend()`, loaded through display-up, tree restored byte-identical after). The state duplicate worked; **the disable-all commit failed its atomic check with -EINVAL**:
+  - `WARNING … mdp5_pipe.c:138 mdp5_pipe_release`, from `mdp5_plane_atomic_check` ← `drm_atomic_helper_disable_all` ← `drm_atomic_helper_suspend`.
+- **Cause:**
+  - The suspend's disable-all releases each plane's hwpipe (and its SMP blocks) in the mdp5 global state.
+  - `drm_atomic_helper_resume()` commits the saved plane states. They still point at those hwpipes, so the plane check kept them without taking them back in the global state.
+  - The next disable released a pipe that nobody owned.
+- **Fix, patch 0038:** in a duplicated state (`drm_atomic_state.duplicated`), the plane check drops the hwpipes that the plane no longer owns, so it assigns them again. Mixers are not released at disable and need nothing.
+- **22:08, kernel #82's modules (msm.ko only changed) on the running #81 kernel, no flash:** display-up, then 4 s2idle cycles in a row.
+  - Each one entered (`rc=0`, ~33 lost pings, USB back in 1 s), with no mdp5 WARN.
+  - gltest DRAWN CORRECTLY after each.
+  - After the 4th: kmscube 59.78 frames/s on the panel (camera), 0 SMMU faults.
+- **Still at every suspend:** the known `gcc_usb30_master_clk status stuck at 'on'` WARN (clk-branch.c:87). Harmless so far; now tracked as an issue.

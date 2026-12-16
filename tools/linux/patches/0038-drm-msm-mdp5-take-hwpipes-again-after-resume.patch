@@ -1,0 +1,102 @@
+From: relumia-950xl
+Subject: [PATCH 0038] drm/msm/mdp5: take the hwpipes again when resume restores a plane
+
+msm suspends KMS with drm_mode_config_helper_suspend(). It saves the
+current plane states with drm_atomic_helper_duplicate_state(), then
+commits a disable-all, which releases every plane's hwpipe (and its SMP
+blocks) in the mdp5 global state. drm_atomic_helper_resume() commits the
+saved states again. Their hwpipe/r_hwpipe pointers name the same pipes,
+so mdp5_plane_atomic_check_with_state() saw nothing to (re)assign and
+kept them, but the global state no longer said the plane owned them.
+
+The next suspend's disable-all then released a pipe nobody owned:
+
+  WARNING: ... at drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c:138 mdp5_pipe_release+0xbc/0xcc [msm]
+   mdp5_plane_atomic_check+0x334/0x440 [msm]
+   ...
+   drm_atomic_helper_disable_all+0x1d8/0x1e8 [drm_kms_helper]
+   drm_atomic_helper_suspend+0xb8/0x1bc4 [drm_kms_helper]
+  msm_mdp fd901000.display-controller: PM: device_prepare(): msm_kms_pm_prepare [msm] returns -22
+
+so on msm8994 (Lumia 950 XL) every suspend after the first one was
+refused. The pipes' SMP blocks were also free for other planes while
+being scanned out.
+
+In a duplicated state (state->duplicated, which is meant for such
+fixups), drop the hwpipes that the plane no longer owns, so the check
+assigns them again. Mixers need nothing: they are not released when a
+CRTC is disabled.
+---
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
+@@ -38,6 +38,8 @@
+ 		     struct mdp5_hw_pipe **hwpipe,
+ 		     struct mdp5_hw_pipe **r_hwpipe);
+ int mdp5_pipe_release(struct drm_atomic_state *s, struct mdp5_hw_pipe *hwpipe);
++int mdp5_pipe_drop_unowned(struct drm_atomic_state *s, struct drm_plane *plane,
++			   struct mdp5_hw_pipe **hwpipe);
+ 
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+@@ -151,6 +151,30 @@
+ 	return 0;
+ }
+ 
++/*
++ * Forget *hwpipe if @plane does not own it in @s's global state: see
++ * mdp5_plane_atomic_check_with_state().
++ */
++int mdp5_pipe_drop_unowned(struct drm_atomic_state *s, struct drm_plane *plane,
++			   struct mdp5_hw_pipe **hwpipe)
++{
++	struct mdp5_global_state *state;
++
++	if (!*hwpipe)
++		return 0;
++
++	state = mdp5_get_global_state(s);
++	if (IS_ERR(state))
++		return PTR_ERR(state);
++
++	if (state->hwpipe.hwpipe_to_plane[(*hwpipe)->idx] != plane) {
++		DBG("%s: no longer owned by plane %s", (*hwpipe)->name, plane->name);
++		*hwpipe = NULL;
++	}
++
++	return 0;
++}
++
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+ 		uint32_t reg_offset, uint32_t caps)
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
+@@ -216,6 +216,26 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * drm_atomic_helper_resume() commits the plane states saved at
++	 * suspend. They still name the hwpipes that the suspend's disable-all
++	 * commit released, so the plane would scan out of them without owning
++	 * them (or their SMP blocks), and the next disable failed with
++	 * -EINVAL in mdp5_pipe_release(). Forget the hwpipes the plane no
++	 * longer owns: it is assigned new ones below.
++	 */
++	if (state->state->duplicated) {
++		ret = mdp5_pipe_drop_unowned(state->state, plane,
++					     &mdp5_state->hwpipe);
++		if (ret)
++			return ret;
++
++		ret = mdp5_pipe_drop_unowned(state->state, plane,
++					     &mdp5_state->r_hwpipe);
++		if (ret)
++			return ret;
++	}
++
+ 	if (plane_enabled(state)) {
+ 		unsigned int rotation;
+ 		const struct msm_format *format;
