@@ -1512,3 +1512,17 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
 
   The 148 MHz figure (760 mV) is from the soak. The quick step read 810 mV just after a power-up at the top OPP.
 - **Soak at the lowered levels:** 148 MHz × 15000 frames (124 s), 303 × 15000 (62 s), 388 × 15000 (50 s). All correct, 0 GPU or SMMU faults.
+
+## 16 Dec — Display (#23): panel reads go over DSI1; no cursor error on the mixer pair
+
+- **Panel ID read**, traced with a debug build of `panel-microsoft-cityman.ko` (tree restored byte-identical). It read DCS 0x0A (power mode) and 0xDA on each link in LP and HS mode at prepare:
+  - **DSI0: no response in either mode** (`msm_dsi_host_cmd_rx: Invalid response cmd`, 0 bytes).
+  - **DSI1: both modes work**: power mode `0x9c` (booster on, awake, normal mode, display on, as the firmware left it), ID1 `0xfe`.
+  - Patch 0021: the driver now reads over DSI1. At display-up: `panel ID fe 87 dc: Sergej`, the configuration it was already defaulting to, so the init sequence does not change.
+- **`mdp5_ctl_set_cursor … unsupported configuration`** at every display enable: `mdp5_crtc_atomic_enable()` clears the LM cursor on CRTCs without a cursor plane, and `mdp5_ctl_set_cursor()` refuses any pipeline with a right mixer (our split display, patch 0022), even to clear. Patch 0039 returns 0 for a disable there; enabling is still refused.
+- **22:48, kernel #85's modules on the running #84 kernel (no flash):**
+  - display-up clean: no cursor error, no read failure.
+  - gltest 445 fps, correct.
+  - fb0 blank/unblank OK.
+  - s2idle rc=0, console back (camera).
+  - Still there: `pp done time out, lm=2` around blanking (#24), and the USB clock WARN at suspend (#26).

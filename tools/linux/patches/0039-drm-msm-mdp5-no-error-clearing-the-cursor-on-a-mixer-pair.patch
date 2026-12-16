@@ -1,0 +1,30 @@
+From: relumia-950xl
+Subject: [PATCH 0039] drm/msm/mdp5: no error for clearing the LM cursor on a mixer pair
+
+A CRTC without a cursor plane uses the layer mixer's cursor, and
+mdp5_crtc_atomic_enable() clears it (mdp5_ctl_set_cursor(..., false))
+at every enable. mdp5_ctl_set_cursor() refuses any pipeline with a right
+mixer, so on the Lumia 950 XL's split display (two mixers, patch 0022)
+every display power-up logged
+
+  [drm:mdp5_ctl_set_cursor [msm]] *ERROR* unsupported configuration
+
+The cursor can never have been enabled on a pair, so there is nothing to
+clear: return 0 for a disable. Enabling it there is still refused.
+---
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_ctl.c
+@@ -277,6 +277,13 @@
+ 	}
+ 
+ 	if (pipeline->r_mixer) {
++		/*
++		 * The LM cursor is never enabled on a mixer pair, so there is
++		 * nothing to clear (mdp5_crtc_atomic_enable() clears it at every
++		 * enable when the CRTC has no cursor plane).
++		 */
++		if (!enable)
++			return 0;
+ 		DRM_DEV_ERROR(ctl_mgr->dev->dev, "unsupported configuration");
+ 		return -EINVAL;
+ 	}
