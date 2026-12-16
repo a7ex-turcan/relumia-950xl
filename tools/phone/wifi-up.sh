@@ -5,8 +5,7 @@
 # 1. insmod the MSM8994 QMP PCIe PHY (patch 0100): the built-in pcie-qcom controller, deferred
 #    since boot, then probes: WLAN_EN up, PERST#, PHY table, link training, PCI scan.
 # 2. cfg80211, mac80211 (crypto helpers first: busybox has no modprobe), ath, ath10k_core,
-#    ath10k_pci in legacy INTx mode (irq_mode=1: the INTx lines come from the ACPI; the MSI
-#    line in the DT is a guess).
+#    ath10k_pci (MSI; IRQMODE=1 for legacy INTA, which works too).
 # Firmware, from fwdir/ath10k/QCA6174/hw3.0/: firmware-6.bin and board-2.bin from
 # linux-firmware, board.bin = W10M's bdwlan30.bin (the endpoint's subsystem IDs are 0:0, so
 # board-2.bin has no entry for it).
@@ -32,7 +31,7 @@ done
 
 for m in libaes aes_generic libarc4 ecb ctr ccm crypto_null gcm gf128mul ghash-generic cmac \
 	cfg80211 mac80211 ath ath10k_core; do ld $m; done
-ld ath10k_pci irq_mode=1
+ld ath10k_pci ${IRQMODE:+irq_mode=$IRQMODE}
 i=0; while [ $i -lt 20 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 1; i=$((i + 1)); done
 sleep 2
 dmesg | grep -iE 'ath10k|cfg80211|wlan|firmware' | tail -30 | mask

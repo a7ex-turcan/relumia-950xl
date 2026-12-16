@@ -16,9 +16,9 @@
  *   (WAKE#) and votes LDO30 and the PMIC-GPIO discrete supply (see
  *   cityman-bt.dtsi: LDO30 is always-on, PM8994 GPIO9 already high).
  * - _ON caps the link at Gen1 (Link Control 2) and drops L0s.
- * The MSI line is not in the ACPI (Windows uses INTx): SPI 271, just below INTA,
- * is an unverified guess, so ath10k is loaded with irq_mode=1 (legacy INTA works,
- * verified live 16 Dec).
+ * The MSI line is not in the ACPI (Windows uses INTx). SPI 271, just below INTA as
+ * in other Qualcomm PCIe blocks, was a guess, verified live 16 Dec: ath10k runs
+ * in MSI mode (legacy INTA with irq_mode=1 works too).
  *
  * The controller (pcie-qcom, built in) defers until its PHY appears, and the
  * PHY driver (patch 0100) is a module: nothing here touches the hardware until

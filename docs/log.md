@@ -812,3 +812,5 @@ Kernel #38: patches 0100 (MSM8994 QMP PCIe PHY, module) and 0101 (`qcom,pcie-msm
 - 04:49 **Scan: 43 BSS (2.4 GHz 24, 5 GHz 19), signal −90..−34 dBm** (counts only; no names or BSSIDs recorded). Also live:
   - Wi-Fi + BT up together, INTx (3534 interrupts so far).
   - Battery soc 238 (93 %), 46 °C, both watchdog feeders running.
+- 04:50 Committed e4c3bb6, commented on #12.
+- 04:51 **MSI:** reloaded `ath10k_pci` without `irq_mode`: `pci irq msi oper_irq_mode 2`, the PCI-MSI vector counts, and a scan finds 47 BSS (2.4 GHz 25, 5 GHz 22), −91..−33 dBm. The DT's guessed MSI line, SPI 271 (just below INTA), is right. `wifi-up.sh` now defaults to MSI, with `IRQMODE=1` for legacy INTA.

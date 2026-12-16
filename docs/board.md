@@ -30,7 +30,7 @@ ACPI = live `PLAT` `DSDT`/`SSDT` (byte-identical to the stock FFU's, verified 15
 | UART8 (BLSP2) | `0xF995E000` | `UAR8` QCOM2424 | `serial@f995e000` (serdev `serial0` since 16 Dec) | probed (PIO, `dmas` dropped) | Bluetooth (ACPI `BTH0` → `uart@UAR8`), works |
 | SPMI (PMIC arbiter v2) | `0xFC4C0000` | `SPMI` QCOM2404 | `spmi@fc4cf000` | works: **216 peripherals** read across SIDs 0–3 (`dumps/audit/spmi-ids.txt`). **Reading SID 0 peripheral `0x00` resets the SoC**: start sweeps at `0x01`. SID 2 `0xF9`/`0xFA` return `transaction denied` | PM8994 (`PM01`, SIDs 0/1), PMI8994 (`PM02`, SIDs 2/3) |
 | SLIMbus | `0xFE12F000`, `0xFE1AF000` | `SLM1`, `SLM2` | TBD | TBD | WCD9330 codec (Windows `qcslimbus8994`) |
-| PCIe1 | PARF `0xFC528000`, DBI `0xF8800000`, PHY `0xFC52E000`, window `0xF8A00000` | `PCI0` PNP0A08 | `pcie@fc528000` + `phy@fc52e000` (`cityman-wifi.dtsi`, since 16 Dec) | **works** (16 Dec): PHY module (patch 0100), Gen1 x1 link, legacy INTA = SPI 272 | Wi-Fi QCA6174 `168c:003e` hw3.2 (ACPI `PCI0.RP1.ENDP`), Windows `qcwlan8994.sys` |
+| PCIe1 | PARF `0xFC528000`, DBI `0xF8800000`, PHY `0xFC52E000`, window `0xF8A00000` | `PCI0` PNP0A08 | `pcie@fc528000` + `phy@fc52e000` (`cityman-wifi.dtsi`, since 16 Dec) | **works** (16 Dec): PHY module (patch 0100), Gen1 x1 link, MSI = SPI 271 and legacy INTA = SPI 272 both verified | Wi-Fi QCA6174 `168c:003e` hw3.2 (ACPI `PCI0.RP1.ENDP`), Windows `qcwlan8994.sys` |
 | CCI / CAMSS | `0xFDA0C000`, `0xFDA00000` | `CAMP` QCOM245E | TBD | TBD | rear (`CAMS`), front (`CAMF`), tertiary/iris (`CAMT`) sensors |
 | SDC1 | `0xF9824900` | `SDC1` QCOM24BF | `mmc@f9824900` | **eMMC HS200 (192 MHz actual), 8-bit, 1.8 V, `HBG4a` 29.1 GiB, 40 GPT partitions** | eMMC |
 | SDC2 | `0xF98A4900` | `SDC2` QCOM2466 | `mmc@f98a4900` | microSD UHS DDR50, 4-bit, 1.8 V; card detect PM8994 GPIO7 | microSD |
@@ -48,7 +48,7 @@ ACPI = live `PLAT` `DSDT`/`SSDT` (byte-identical to the stock FFU's, verified 15
 | UART8 (BLSP2) | `0xF995E000` | `UAR8` QCOM2424 | `serial@f995e000` (ttyMSM1) | probed | Bluetooth (ACPI `BTH0` → `uart@UAR8`) |
 | SPMI | `0xFC4C0000` | `SPMI` QCOM2404 | `spmi@fc4cf000` | works: PM8994 + PMI8994 regmaps readable, PMI GPIO 8–10 driven | PM8994 (`PM01`), PMI8994 (`PM02`) |
 | SLIMbus | `0xFE12F000`, `0xFE1AF000` | `SLM1`, `SLM2` | TBD | TBD | WCD9330 codec (Windows `qcslimbus8994`) |
-| PCIe1 | PARF `0xFC528000`, DBI `0xF8800000`, PHY `0xFC52E000`, window `0xF8A00000` | `PCI0` PNP0A08 | `pcie@fc528000` + `phy@fc52e000` (`cityman-wifi.dtsi`, since 16 Dec) | **works** (16 Dec): PHY module (patch 0100), Gen1 x1 link, legacy INTA = SPI 272 | Wi-Fi QCA6174 `168c:003e` hw3.2 (ACPI `PCI0.RP1.ENDP`), Windows `qcwlan8994.sys` |
+| PCIe1 | PARF `0xFC528000`, DBI `0xF8800000`, PHY `0xFC52E000`, window `0xF8A00000` | `PCI0` PNP0A08 | `pcie@fc528000` + `phy@fc52e000` (`cityman-wifi.dtsi`, since 16 Dec) | **works** (16 Dec): PHY module (patch 0100), Gen1 x1 link, MSI = SPI 271 and legacy INTA = SPI 272 both verified | Wi-Fi QCA6174 `168c:003e` hw3.2 (ACPI `PCI0.RP1.ENDP`), Windows `qcwlan8994.sys` |
 | CCI / CAMSS | `0xFDA0C000`, `0xFDA00000` | `CAMP` QCOM245E | TBD | TBD | rear (`CAMS`), front (`CAMF`), tertiary/iris (`CAMT`) sensors |
 | SDC1 | `0xF9824900` | `SDC1` QCOM24BF | `mmc@f9824900` | **eMMC HS200, `HBG4a` 29.1 GiB, 40 GPT partitions** | eMMC |
 | SDC2 | `0xF98A4900` | `SDC2` QCOM2466 | `mmc@f98a4900` | microSD UHS DDR50 | microSD |
