@@ -856,3 +856,29 @@ octagon.dtsi already describes the sensors and the I2C clients exist (Live: `2-0
   - **`nfcup`: `DEV_UP nfc0: ok`.** The NCI core's CORE_RESET and CORE_INIT were answered; powered 1, protocols `0x7e` (Jewel, MIFARE, FeliCa, ISO 14443-A, NFC-DEP, ISO 14443-B).
   - `nfcup down` ok. **NFC works** (controller level; reading a tag still needs a tag and the owner).
   - Battery soc 237, 45 °C.
+
+## 16 Dec — Wi-Fi joins the home network; light sensor checks (#12, #13)
+
+Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog armed throughout. Times are PC time (phone uptime 13984 = 09:00:23).
+
+**Light sensor (APDS-9930 on I2C7 `0x39`, ACPI `APS1` `MSHW1016`):**
+- 08:27 `sensors-up.sh`. With the driver's default 2.73 ms integration it reads 38 lux from 2 counts on ch0. 0 lux at night, so it does see ambient light.
+- The ACPI PEP D0 for `APS1` votes S4, LVS2 and L18 (2.85 V), and the IRQ is TLMM 40 (edge, low), the same as the DT. The W10M driver is `AlsPrxAlphamon.dll` (not extracted).
+- 08:27–08:37 and 08:40–08:45: two recordings (0.5 s period) while the owner covered the sensor and shone a light on it.
+  - Both were flat: ch0 ±1 count, proximity 61–110 (noise around the crosstalk level, no cover event).
+  - Both recordings had already finished when the owner replied, so the tests most likely fell after them. **Inconclusive**, not a failure.
+- With 0.2 s integration it reads ch0 158, ch1 35 (24 lux).
+- Black or white frames written to `/dev/fb0` do not change it.
+- Raw check: AGAIN 8× raises ch0 7.8× (1229), and the status register shows fresh ALS and proximity data, so the ADC converts live.
+- 09:00: a one-hour recording started (`/tmp/als3.txt`) for the owner to repeat the test at any time.
+
+**Wi-Fi association:**
+- 09:01 `wifi-up.sh` (MSI); the scan finds 40 BSS (20 at 2.4 GHz, 20 at 5 GHz).
+- `tools/phone/wifi-connect.sh`, new: Debian bookworm's arm64 `wpa_supplicant` 2.10 and `wpa_cli`, with their libraries copied by `ldd`, run through the bundled dynamic loader (the initramfs has no `/lib`). Then busybox `udhcpc`.
+  - The network and key are in a config written to the phone's RAM only. The SSID, key, addresses and BSSID are not recorded here.
+- 09:01:53 **associated** to the owner's AP on 5 GHz (5180 MHz), Wi-Fi 5, WPA2-PSK, CCMP/CCMP. `wpa_state=COMPLETED` after 5 s. The AP limits TX power to 20 dBm.
+- DHCP lease received; the default route goes via `wlan0`, and the `usb0` 172.16.43.0/24 route is untouched.
+- Results:
+  - Ping to the gateway: 3/3, avg 5.0 ms. Ping to 1.1.1.1: 3/3, avg 4.2 ms. DNS resolves.
+  - HTTP from `deb.debian.org`: 8.69 MB in 0.69 s and 11.24 MB in 0.83 s, all bytes received. That is **≈ 108 Mbit/s**.
+- 47 °C. **Wi-Fi works end to end.** Still to do: a stable MAC address, building it in rather than as modules, and the Android side.
