@@ -89,6 +89,12 @@
 &CPU6 { #cooling-cells = <2>; };
 &CPU7 { #cooling-cells = <2>; };
 
+/*
+ * Two passive trips per CPU zone. At 80 C step_wise takes the cluster down one OPP per 50 ms
+ * poll. At 90 C it drops at once to at least cooling state 4 on the A53 (960 MHz) and 8 on
+ * the A57 (960 MHz): with the full OPP tables (13 A57 steps from 1958.4 MHz) one step per
+ * poll let a cold start under 8-core load overshoot to 93 C (Live, 16 Dec, kernel #90).
+ */
 / {
 	thermal-zones {
 		cpu0-thermal {
@@ -99,6 +105,11 @@
 			trips {
 				cpu0_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu0_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -114,6 +125,10 @@
 					trip = <&cpu0_alert>;
 					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu0_hot>;
+					cooling-device = <&CPU0 4 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -125,6 +140,11 @@
 			trips {
 				cpu1_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu1_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -140,6 +160,10 @@
 					trip = <&cpu1_alert>;
 					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu1_hot>;
+					cooling-device = <&CPU0 4 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -151,6 +175,11 @@
 			trips {
 				cpu2_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu2_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -166,6 +195,10 @@
 					trip = <&cpu2_alert>;
 					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu2_hot>;
+					cooling-device = <&CPU0 4 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -177,6 +210,11 @@
 			trips {
 				cpu3_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu3_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -192,6 +230,10 @@
 					trip = <&cpu3_alert>;
 					cooling-device = <&CPU0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu3_hot>;
+					cooling-device = <&CPU0 4 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -203,6 +245,11 @@
 			trips {
 				cpu4_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu4_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -218,6 +265,10 @@
 					trip = <&cpu4_alert>;
 					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu4_hot>;
+					cooling-device = <&CPU4 8 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -229,6 +280,11 @@
 			trips {
 				cpu5_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu5_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -244,6 +300,10 @@
 					trip = <&cpu5_alert>;
 					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu5_hot>;
+					cooling-device = <&CPU4 8 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -255,6 +315,11 @@
 			trips {
 				cpu6_alert: alert {
 					temperature = <80000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
+				cpu6_hot: hot {
+					temperature = <90000>;
 					hysteresis = <3000>;
 					type = "passive";
 				};
@@ -270,6 +335,10 @@
 					trip = <&cpu6_alert>;
 					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
+				map1 {
+					trip = <&cpu6_hot>;
+					cooling-device = <&CPU4 8 THERMAL_NO_LIMIT>;
+				};
 			};
 		};
 
@@ -284,6 +353,11 @@
 					hysteresis = <3000>;
 					type = "passive";
 				};
+				cpu7_hot: hot {
+					temperature = <90000>;
+					hysteresis = <3000>;
+					type = "passive";
+				};
 				cpu7_crit: crit {
 					temperature = <110000>;
 					hysteresis = <1000>;
@@ -295,6 +369,10 @@
 				map0 {
 					trip = <&cpu7_alert>;
 					cooling-device = <&CPU4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map1 {
+					trip = <&cpu7_hot>;
+					cooling-device = <&CPU4 8 THERMAL_NO_LIMIT>;
 				};
 			};
 		};

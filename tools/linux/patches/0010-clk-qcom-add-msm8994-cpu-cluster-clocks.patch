@@ -10,9 +10,9 @@ diff -Naur a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
 +	depends on ARM64 || COMPILE_TEST
 +	help
 +	  Clocks for the two MSM8994 CPU clusters (Cortex-A53 and Cortex-A57),
-+	  for use with cpufreq-dt. This version switches only the cluster muxes
-+	  and the PLL post-divider: each cluster offers its boot PLL rate and
-+	  half and a quarter of it. Say M for bring-up testing.
++	  for use with cpufreq-dt. Each cluster's PLL0 is relocked between
++	  1209.6 and 1996.8 MHz and divided by 1, 2 or 4 through the cluster
++	  muxes. Say M for bring-up testing.
 +
  config QCOM_CLK_APCC_MSM8996
  	tristate "MSM8996 CPU Clock Controller"
@@ -31,7 +31,7 @@ diff -Naur a/drivers/clk/qcom/Makefile b/drivers/clk/qcom/Makefile
 diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 --- a/drivers/clk/qcom/clk-cpu-8994.c	1970-01-01 00:00:00.000000000 +0000
 +++ b/drivers/clk/qcom/clk-cpu-8994.c	2026-12-15 15:26:35.679526313 +0000
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,439 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * MSM8994 CPU cluster clocks: cluster 0 (Cortex-A53, CPU0-3) and cluster 1 (Cortex-A57, CPU4-7).
@@ -41,11 +41,20 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 + * live in the cluster's L2 clock controller. Register layout from the downstream
 + * clock-cpu-8994.c (8994 v2 clock tree).
 + *
-+ * This first version leaves the PLL itself as the boot firmware left it (locked, cityman: VCO
-+ * 1536 MHz) and only moves the muxes and the post-divider, so each cluster offers VCO, VCO/2
-+ * and VCO/4. The post-divider may only change while its output is not in use, so the LF mux
-+ * is parked on XO around the change (downstream does the same). Probe refuses any hardware
-+ * state it does not recognise instead of guessing.
++ * PLL0 keeps the configuration the boot firmware gave it (CONFIG_CTL, TEST_CTL, the USER_CTL
++ * outputs). Only its L value changes, within the downstream range 1209.6-1996.8 MHz (L 63-104,
++ * no fractional part). A rate keeps the current L whenever VCO, VCO/2 or VCO/4 gives it
++ * exactly. Otherwise the cluster is parked on XO through the LF mux while PLL0 is switched
++ * off, given the new L and brought back up (bypass off, reset released, lock, output on):
++ * about 0.1 ms on cityman (Live, 16 Dec).
++ *
++ * Downstream wants VDD_MX at nominal while a cluster PLL runs above 1593.6 MHz. The driver
++ * votes its power domain to the level of its required-opps for as long as either PLL0 is above
++ * that; without a power domain it keeps both PLLs at or below 1593.6 MHz.
++ *
++ * The post-divider may only change while its output is not in use, so the LF mux is parked
++ * on XO around the change (downstream does the same). Probe refuses any hardware state it does
++ * not recognise instead of guessing.
 + */
 +
 +#include <linux/bitfield.h>
@@ -55,11 +64,16 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +#include <linux/module.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_opp.h>
 +#include <linux/spinlock.h>
 +
 +#define PLL_MODE		0x00
 +#define PLL_MODE_LOCK_DET	BIT(31)
++#define PLL_MODE_RESET_N	BIT(2)
++#define PLL_MODE_BYPASSNL	BIT(1)
 +#define PLL_MODE_OUTCTRL	BIT(0)
++#define PLL_MODE_ON		(PLL_MODE_RESET_N | PLL_MODE_BYPASSNL | PLL_MODE_OUTCTRL)
 +#define PLL_L_VAL		0x04
 +#define PLL_ALPHA		0x08
 +#define PLL_ALPHA_U		0x0c
@@ -77,13 +91,24 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +#define MUX_HF_PLL0		3
 +
 +#define XO_RATE			19200000UL
-+#define VCO_MIN			1209600000UL
-+#define VCO_MAX			1996800000UL
++#define L_MIN			63	/* 1209.6 MHz */
++#define L_MAX			104	/* 1996.8 MHz */
++#define L_MX_NOM		83	/* above 1593.6 MHz downstream wants VDD_MX at nominal */
++#define LOCK_POLL_US		1000
++
++struct cpu8994_priv {
++	struct device *dev;
++	int mx_level;		/* VDD_MX performance state for a PLL above L_MX_NOM, 0: none */
++	unsigned long mx_need;	/* one bit per cluster whose PLL0 is above L_MX_NOM */
++	bool mx_voted;
++};
 +
 +struct cpu8994_cluster {
 +	struct clk_hw hw;
 +	void __iomem *pll;
 +	void __iomem *mux;
++	struct cpu8994_priv *priv;
++	unsigned int id;
 +};
 +
 +static DEFINE_SPINLOCK(cpu8994_lock);
@@ -93,9 +118,14 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	return container_of(hw, struct cpu8994_cluster, hw);
 +}
 +
++static unsigned int cluster_l(struct cpu8994_cluster *c)
++{
++	return readl(c->pll + PLL_L_VAL) & 0xff;
++}
++
 +static unsigned long cluster_vco(struct cpu8994_cluster *c)
 +{
-+	return (readl(c->pll + PLL_L_VAL) & 0xff) * XO_RATE;
++	return cluster_l(c) * XO_RATE;
 +}
 +
 +/* USER_CTL post-divider field: 0 = /1, 1 = /2, 3 = /4 */
@@ -107,6 +137,11 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	case 3: return 4;
 +	default: return 0;
 +	}
++}
++
++static u32 div_to_postdiv(unsigned int div)
++{
++	return div == 4 ? 3 : div == 2 ? 1 : 0;
 +}
 +
 +static unsigned long cpu8994_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
@@ -130,17 +165,73 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	return 0;
 +}
 +
++/*
++ * L and divider for a rate: the current L if VCO, VCO/2 or VCO/4 gives the rate exactly;
++ * otherwise the highest rate not above the request (the lowest L on a tie), or the lowest
++ * rate there is (L_MIN / 4) for a request below it.
++ */
++static unsigned long cluster_pick(struct cpu8994_cluster *c, unsigned long rate,
++				  unsigned int *pl, unsigned int *pdiv)
++{
++	unsigned int l_max = c->priv->mx_level ? L_MAX : L_MX_NOM;
++	unsigned int cur = cluster_l(c), div, l, best_l = L_MIN, best_div = 4;
++	unsigned long best = 0, r;
++
++	for (div = 1; div <= 4; div *= 2) {
++		if (cur * XO_RATE / div == rate) {
++			*pl = cur;
++			*pdiv = div;
++			return rate;
++		}
++	}
++	for (div = 1; div <= 4; div *= 2) {
++		l = min_t(unsigned long, rate * div / XO_RATE, l_max);
++		if (l < L_MIN)
++			continue;
++		r = l * XO_RATE / div;
++		if (r > best || (r == best && l < best_l)) {
++			best = r;
++			best_l = l;
++			best_div = div;
++		}
++	}
++	if (!best)
++		best = L_MIN * XO_RATE / 4;
++	*pl = best_l;
++	*pdiv = best_div;
++	return best;
++}
++
 +static int cpu8994_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 +{
-+	unsigned long vco = cluster_vco(to_cluster(hw));
-+	unsigned long best = vco / 4;
-+	unsigned int div;
++	unsigned int l, div;
 +
-+	/* the highest of VCO/4, VCO/2, VCO that does not exceed the request */
-+	for (div = 4; div >= 1; div /= 2)
-+		if (vco / div <= req->rate)
-+			best = vco / div;
-+	req->rate = best;
++	req->rate = cluster_pick(to_cluster(hw), req->rate, &l, &div);
++	return 0;
++}
++
++/* VDD_MX vote: on while either cluster's PLL0 runs above L_MX_NOM. Runs under prepare_lock. */
++static int mx_update(struct cpu8994_cluster *c, unsigned int l)
++{
++	struct cpu8994_priv *p = c->priv;
++	unsigned long need = p->mx_need;
++	bool want;
++	int ret;
++
++	if (l > L_MX_NOM)
++		need |= BIT(c->id);
++	else
++		need &= ~BIT(c->id);
++	want = need;
++	if (p->mx_level && want != p->mx_voted) {
++		ret = dev_pm_genpd_set_performance_state(p->dev, want ? p->mx_level : 0);
++		if (ret) {
++			dev_err(p->dev, "VDD_MX vote %s failed: %d\n", want ? "up" : "down", ret);
++			return ret;
++		}
++		p->mx_voted = want;
++	}
++	p->mx_need = need;
 +	return 0;
 +}
 +
@@ -151,24 +242,73 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	udelay(5);	/* downstream: hardware-mandated delay after a mux switch */
 +}
 +
++/* PLL0 to a new L. The cluster must not be running from PLL0 (parked on XO). */
++static int pll_relock(struct cpu8994_cluster *c, unsigned int l)
++{
++	u32 mode = readl(c->pll + PLL_MODE) & ~(PLL_MODE_ON | PLL_MODE_LOCK_DET);
++	int i;
++
++	writel(mode, c->pll + PLL_MODE);	/* output off, bypass on, reset asserted */
++	mb();
++	writel(l, c->pll + PLL_L_VAL);
++	mb();
++	writel(mode | PLL_MODE_BYPASSNL, c->pll + PLL_MODE);
++	mb();
++	udelay(10);	/* downstream: at least 5 us between bypass off and reset release */
++	writel(mode | PLL_MODE_BYPASSNL | PLL_MODE_RESET_N, c->pll + PLL_MODE);
++	mb();
++	udelay(50);	/* past the early transient locks downstream saw ~16 us in */
++	for (i = 0; i < LOCK_POLL_US; i++) {
++		if ((readl(c->pll + PLL_MODE) & PLL_MODE_LOCK_DET)) {
++			udelay(1);
++			if (readl(c->pll + PLL_MODE) & PLL_MODE_LOCK_DET) {
++				writel(mode | PLL_MODE_ON, c->pll + PLL_MODE);
++				mb();
++				udelay(5);
++				return 0;
++			}
++		}
++		udelay(1);
++	}
++	return -ETIMEDOUT;
++}
++
 +static int cpu8994_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent_rate)
 +{
 +	struct cpu8994_cluster *c = to_cluster(hw);
-+	unsigned long vco = cluster_vco(c), flags;
-+	u32 mux, user, field;
++	unsigned int l, div, old_l = cluster_l(c);
++	unsigned long flags;
++	u32 mux, old_mux, user, field;
++	int ret = 0, back = 0;
 +
-+	if (rate == vco) {
-+		field = 0;
-+	} else if (rate == vco / 2) {
-+		field = 1;
-+	} else if (rate == vco / 4) {
-+		field = 3;
-+	} else {
++	if (cluster_pick(c, rate, &l, &div) != rate)
 +		return -EINVAL;
++	field = div_to_postdiv(div);
++
++	if (l != old_l && l > L_MX_NOM) {
++		ret = mx_update(c, l);	/* up before the PLL goes above 1593.6 MHz */
++		if (ret)
++			return ret;
 +	}
 +
 +	spin_lock_irqsave(&cpu8994_lock, flags);
-+	mux = readl(c->mux + L2CCC_MUX);
++	mux = old_mux = readl(c->mux + L2CCC_MUX);
++
++	if (l != old_l) {
++		/* park the cluster on XO: LF mux to XO, then the HF mux to the LF mux */
++		mux = (mux & ~MUX_LF) | FIELD_PREP(MUX_LF, MUX_LF_XO);
++		mux_write(c, mux);
++		mux = (mux & ~MUX_HF) | FIELD_PREP(MUX_HF, MUX_HF_LF);
++		mux_write(c, mux);
++		ret = pll_relock(c, l);
++		if (ret) {
++			/* the old L, and the old mux setting with it; else stay on XO */
++			back = pll_relock(c, old_l);
++			if (!back)
++				mux_write(c, old_mux);
++			goto out;
++		}
++	}
 +
 +	if (!field) {
 +		/* PLL0 direct; PLL0 and its post-divided output are both running */
@@ -194,7 +334,14 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	mux_write(c, (mux & ~MUX_HF) | FIELD_PREP(MUX_HF, MUX_HF_LF));
 +out:
 +	spin_unlock_irqrestore(&cpu8994_lock, flags);
-+	return 0;
++
++	if (ret)
++		dev_err(c->priv->dev, "%s: PLL0 did not lock at L %u; %s\n", clk_hw_get_name(hw), l,
++			back ? "it did not relock at the old L either, the cluster runs from XO" :
++			       "back at the old rate");
++	/* down once nothing above 1593.6 MHz is left (keeps the vote if the PLL is stuck high) */
++	mx_update(c, cluster_l(c));
++	return ret;
 +}
 +
 +static const struct clk_ops cpu8994_ops = {
@@ -217,20 +364,20 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +{
 +	u32 mode = readl(c->pll + PLL_MODE), user = readl(c->pll + PLL_USER_CTL);
 +	u32 mux = readl(c->mux + L2CCC_MUX);
-+	unsigned long vco = cluster_vco(c);
++	unsigned int l = cluster_l(c);
 +
-+	if ((mode & (PLL_MODE_LOCK_DET | PLL_MODE_OUTCTRL)) != (PLL_MODE_LOCK_DET | PLL_MODE_OUTCTRL) ||
++	if ((mode & (PLL_MODE_LOCK_DET | PLL_MODE_ON)) != (PLL_MODE_LOCK_DET | PLL_MODE_ON) ||
 +	    readl(c->pll + PLL_ALPHA) || readl(c->pll + PLL_ALPHA_U) ||
 +	    (user & (USER_CTL_EARLY_EN | USER_CTL_MAIN_EN)) != (USER_CTL_EARLY_EN | USER_CTL_MAIN_EN) ||
-+	    vco < VCO_MIN || vco > VCO_MAX ||
++	    l < L_MIN || l > L_MAX ||
 +	    !postdiv_to_div(FIELD_GET(USER_CTL_POSTDIV, user)) ||
 +	    !(FIELD_GET(MUX_HF, mux) == MUX_HF_PLL0 ||
 +	      (FIELD_GET(MUX_HF, mux) == MUX_HF_LF && FIELD_GET(MUX_LF, mux) == MUX_LF_PLL0_DIV))) {
 +		dev_err(dev, "%s: unexpected state mode=%#x l=%#x user=%#x mux=%#x, not touching it\n",
-+			name, mode, readl(c->pll + PLL_L_VAL), user, mux);
++			name, mode, l, user, mux);
 +		return -ENODEV;
 +	}
-+	dev_info(dev, "%s: PLL0 VCO %lu MHz, running %lu MHz\n", name, vco / 1000000,
++	dev_info(dev, "%s: PLL0 VCO %lu MHz, running %lu MHz\n", name, cluster_vco(c) / 1000000,
 +		 cpu8994_recalc_rate(&c->hw, 0) / 1000000);
 +	return 0;
 +}
@@ -242,12 +389,26 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +	static const char * const mux_res[] = { "c0_mux", "c1_mux" };
 +	struct device *dev = &pdev->dev;
 +	struct clk_hw_onecell_data *data;
++	struct cpu8994_priv *p;
 +	int i, ret;
 +
++	p = devm_kzalloc(dev, sizeof(*p), GFP_KERNEL);
 +	data = devm_kzalloc(dev, struct_size(data, hws, 2), GFP_KERNEL);
-+	if (!data)
++	if (!p || !data)
 +		return -ENOMEM;
++	p->dev = dev;
 +	data->num = 2;
++
++	if (dev->pm_domain) {
++		/* genpd set the required-opps level when it attached: keep it only while needed */
++		ret = of_get_required_opp_performance_state(dev->of_node, 0);
++		if (ret <= 0)
++			return dev_err_probe(dev, ret ?: -EINVAL, "no VDD_MX level (required-opps)\n");
++		p->mx_level = ret;
++		p->mx_voted = true;
++	} else {
++		dev_info(dev, "no VDD_MX power domain: PLLs stay at or below 1593.6 MHz\n");
++	}
 +
 +	for (i = 0; i < 2; i++) {
 +		struct clk_init_data init = {
@@ -263,14 +424,30 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +		c->mux = map(pdev, mux_res[i]);
 +		if (IS_ERR(c->pll) || IS_ERR(c->mux))
 +			return -EINVAL;
++		c->priv = p;
++		c->id = i;
 +		c->hw.init = &init;
 +		ret = cluster_check(dev, c, names[i]);
 +		if (ret)
 +			return ret;
++		if (cluster_l(c) > L_MX_NOM && !p->mx_level) {
++			dev_err(dev, "%s: PLL0 above 1593.6 MHz without a VDD_MX vote\n", names[i]);
++			return -ENODEV;
++		}
++		if (cluster_l(c) > L_MX_NOM)
++			p->mx_need |= BIT(i);
 +		ret = devm_clk_hw_register(dev, &c->hw);
 +		if (ret)
 +			return ret;
 +		data->hws[i] = &c->hw;
++	}
++
++	/* drop the attach-time VDD_MX level unless a PLL already runs above 1593.6 MHz */
++	if (p->mx_level && !p->mx_need) {
++		ret = dev_pm_genpd_set_performance_state(dev, 0);
++		if (ret)
++			return dev_err_probe(dev, ret, "VDD_MX vote down failed\n");
++		p->mx_voted = false;
 +	}
 +
 +	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
@@ -292,5 +469,5 @@ diff -Naur a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
 +};
 +module_platform_driver(cpu8994_driver);
 +
-+MODULE_DESCRIPTION("MSM8994 CPU cluster clock driver (mux/post-divider only)");
++MODULE_DESCRIPTION("MSM8994 CPU cluster clock driver");
 +MODULE_LICENSE("GPL");

@@ -27,9 +27,11 @@
 
 
 /*
- * Cluster clocks: driver clk-cpu-8994 (patch 0010), with cpufreq-dt. Both were tested as
- * modules first and are built in since 15 Dec evening.
- * Rates are the UEFI PLL0 VCO (1536 MHz) and its /2 and /4 post-divider outputs.
+ * Cluster clocks: driver clk-cpu-8994 (patch 0010), with cpufreq-dt.
+ * The driver relocks each cluster's PLL0 between 1209.6 and 1996.8 MHz and divides it by 1, 2
+ * or 4. Above 1593.6 MHz downstream wants VDD_MX at nominal (VDD_DIG_FMAX_MAP2 of a5x_pll0 in
+ * clock-cpu-8994.c, vdd-dig = pm8994_s2_corner_ao): the driver votes VDD_MX_AO to the level
+ * of required-opps only while a PLL is up there.
  * The A53 L2CCC (0xf900d000) is also inside the APCS mailbox node; the driver maps it
  * without claiming it.
  */
@@ -40,18 +42,25 @@
 		      <0xf900d000 0x100>, <0xf900f000 0x100>;
 		reg-names = "c0_pll", "c1_pll", "c0_mux", "c1_mux";
 		#clock-cells = <1>;
+		power-domains = <&rpmpd MSM8994_VDDMX_AO>;
+		required-opps = <&rpmpd_opp_nom>;
 	};
 };
 
 /*
- * Voltages are the downstream per-corner ceilings (cpr-voltage-ceiling-override, angler v2)
- * for each rate, open loop, the way UEFI runs them:
- *   A53: 1536 MHz <= 1555.2 MHz corner 13: 1.180 V; 768 MHz corner 7: 1.000 V; 384 MHz is
- *        kept at 1.000 V too, so the A53 never leaves fuse corners 3-4, whose mem-acc setting is
- *        the same (mem-acc is TZ-only, Linux cannot change it).
- *   A57: 1536 MHz corner 12: 1.160 V; 768 MHz corner 6: 1.000 V; 384 MHz corner 5: 0.900 V
- *        (the UEFI hand-off point).
- * All three points per cluster passed SHA-256 stress by hand on 15 Dec (docs/log.md).
+ * The rates are the downstream 8994 v2 plans for this unit's speed bin (qcom,a53-speedbin0-v0,
+ * qcom,a57-speedbin0-v0; the bin is QFPROM 0xfc4b80b0 bits 2:0, read 0, Live). Each runs open
+ * loop at the downstream ceiling of its CPR corner (cpr-voltage-ceiling-override), as UEFI does:
+ *   A53, corners 3-13: 384 (c3), 672 (c6), 768 (c7): 1.000 V; 864 (c8), 960 (c9): 1.115 V;
+ *        1248 (c10), 1344, 1478.4, 1555.2 (c13): 1.180 V. Nothing goes below 1.000 V, so the
+ *        A53 stays in fuse corners 3-4, whose mem-acc setting is the same (mem-acc is TZ-only).
+ *   A57: 384, 633.6 (c5): 0.900 V; 768 (c6), 864, 960 (c8): 1.000 V;
+ *        1248 (c9) to 1632 (c13): 1.160 V; 1728 (c14), 1824 (c16), 1958.4 (c17): 1.225 V.
+ *        Every A57 rate from 1248 MHz is fuse corner 4, as 1536 MHz was since 15 Dec, so the
+ *        higher rates change neither mem-acc nor the VDD_MX map of the CPR.
+ * 384 MHz (PLL0 at 1536 MHz) is the suspend OPP: genpd drops the VDD_MX vote in suspend_noirq.
+ * Left out: A53 460.8 and 600 MHz, A57 480 MHz (460.8 and 480 need a PLL above 1593.6 MHz,
+ * and so VDD_MX at nominal, for a low rate; 600 needs the AUX source).
  */
 / {
 	cityman_a53_opp: opp-table-a53 {
@@ -60,18 +69,49 @@
 
 		opp-384000000 {
 			opp-hz = /bits/ 64 <384000000>;
+			opp-suspend;
 			opp-microvolt = <1000000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-672000000 {
+			opp-hz = /bits/ 64 <672000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <200000>;
 		};
 		opp-768000000 {
 			opp-hz = /bits/ 64 <768000000>;
 			opp-microvolt = <1000000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
 		};
-		opp-1536000000 {
-			opp-hz = /bits/ 64 <1536000000>;
+		opp-864000000 {
+			opp-hz = /bits/ 64 <864000000>;
+			opp-microvolt = <1115000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			opp-microvolt = <1115000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1248000000 {
+			opp-hz = /bits/ 64 <1248000000>;
 			opp-microvolt = <1180000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			opp-microvolt = <1180000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1478400000 {
+			opp-hz = /bits/ 64 <1478400000>;
+			opp-microvolt = <1180000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1555200000 {
+			opp-hz = /bits/ 64 <1555200000>;
+			opp-microvolt = <1180000>;
+			clock-latency-ns = <200000>;
 		};
 	};
 
@@ -81,18 +121,69 @@
 
 		opp-384000000 {
 			opp-hz = /bits/ 64 <384000000>;
+			opp-suspend;
 			opp-microvolt = <900000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-633600000 {
+			opp-hz = /bits/ 64 <633600000>;
+			opp-microvolt = <900000>;
+			clock-latency-ns = <200000>;
 		};
 		opp-768000000 {
 			opp-hz = /bits/ 64 <768000000>;
 			opp-microvolt = <1000000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-864000000 {
+			opp-hz = /bits/ 64 <864000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-960000000 {
+			opp-hz = /bits/ 64 <960000000>;
+			opp-microvolt = <1000000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1248000000 {
+			opp-hz = /bits/ 64 <1248000000>;
+			opp-microvolt = <1160000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1344000000 {
+			opp-hz = /bits/ 64 <1344000000>;
+			opp-microvolt = <1160000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1440000000 {
+			opp-hz = /bits/ 64 <1440000000>;
+			opp-microvolt = <1160000>;
+			clock-latency-ns = <200000>;
 		};
 		opp-1536000000 {
 			opp-hz = /bits/ 64 <1536000000>;
 			opp-microvolt = <1160000>;
-			clock-latency-ns = <100000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1632000000 {
+			opp-hz = /bits/ 64 <1632000000>;
+			opp-microvolt = <1160000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1728000000 {
+			opp-hz = /bits/ 64 <1728000000>;
+			opp-microvolt = <1225000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1824000000 {
+			opp-hz = /bits/ 64 <1824000000>;
+			opp-microvolt = <1225000>;
+			clock-latency-ns = <200000>;
+		};
+		opp-1958400000 {
+			opp-hz = /bits/ 64 <1958400000>;
+			opp-microvolt = <1225000>;
+			clock-latency-ns = <200000>;
 		};
 	};
 };

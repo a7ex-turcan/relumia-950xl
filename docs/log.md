@@ -1542,3 +1542,44 @@ Setup (kernel #65 on): `CONFIG_QCOM_IOMMU=y` with passthrough as the default dom
   - EFIESP has 995,840 B free next to the 4,952,576 B kernel, so it does not fit. Filed #29: Android's kernel and ramdisk go on an XBOOTLDR partition (systemd-boot 257 on EFIESP supports it).
   - Kept in `out/android-88/`.
 - 23:24 build #89 without `ANDROID`: its `.config` is identical to #86's and `vmlinuz.efi` is again 4,952,576 B, so `out/day1-efi/modules` match the live #84 kernel again. EFIESP unchanged (gpu24).
+
+## 16 Dec 2026 (late): CPU clocks to the full downstream plan, A57 up to 1958.4 MHz (#19)
+
+- **The plan (downstream angler `msm8994-v2.dtsi`, `clock-cpu-8994.c`, `msm8994-regulator.dtsi`):**
+  - A57 speed bin = QFPROM `0xfc4b80b0` bits 2:0 = 0 (*Live*, the register read for the GPU plan), so `qcom,a57-speedbin0-v0`: 384 MHz to 1958.4 MHz. A53: `speedbin0-v0`, 384 MHz to 1555.2 MHz.
+  - Cluster PLL0: 19.2 MHz × L for 1209.6–1996.8 MHz; lower rates come from its /2 and /4 post-divider.
+  - Downstream wants the cluster clock's vdd-dig (`pm8994_s2_corner_ao` = VDD_MX) at nominal above a 1593.6 MHz VCO.
+  - Every A57 rate from 1248 MHz is CPR fuse corner 4, like 1536 MHz before, so the new top rates change neither mem-acc nor the CPR's MX map.
+- **~23:29, a reset (POFF_REASON1 `0x02`, PS_HOLD):** one command read the start of the PM8994 SID 1 regmap debugfs file and single registers by `dd` (S2/S8/S11 VSET). The same command's `devmem` reads of the PLL TEST_CTL registers each passed alone afterwards (TEST_CTL_LO `0x80000000`, HI `0x00000001` on both clusters). So a SID 1 regmap read did it; logged on #27. Live PLL0 state: MODE `0x80000007`, L 80, CONFIG_CTL `0x004d6968` (downstream writes `0x000D6968`), so the relock keeps UEFI's config.
+- **23:33–23:36, `tools/phone/kmod/pll_relock`** (new test module; both policies pinned at 384 MHz, so both clusters ran PLL0/4):
+  - Sequence: park the LF mux on XO; MODE output/bypass/reset off; write L; bypass off; 10 µs; reset released; 50 µs; poll lock twice; output on; LF mux back.
+  - 9 relocks between L 63 and 83 on both clusters, all locked in 63–105 µs. `mhz` measured VCO/4 each time (L 63 → 300 MHz, 70 → 334, 83 → 396, 80 → 382). Both left at L 80.
+  - Busybox `insmod` retries `init_module` when `finit_module` fails, so a test module that returns `-EAGAIN` runs twice.
+- **Patch 0010 rewritten** (`clk-cpu-8994`):
+  - It relocks PLL0 for any L 63–104 and keeps the current L when VCO, /2 or /4 already gives the rate.
+  - It votes its power domain (VDD_MX_AO, `required-opps` = nominal) only while a PLL runs above L 83.
+  - A failed lock goes back to the old L, or leaves the cluster on XO.
+- **`cityman-cpufreq.dtsi`:** OPPs at the downstream corner ceilings, open loop:
+  - A53 384/672/768 (1.000 V), 864/960 (1.115 V), 1248/1344/1478.4/1555.2 (1.180 V);
+  - A57 384/633.6 (0.900 V), 768/864/960 (1.000 V), 1248–1632 (1.160 V), 1728/1824/1958.4 (1.225 V);
+  - 384 MHz is `opp-suspend`.
+- **Kernel #90** (both drivers as modules): vmlinuz `486914449cf461a9…`, dtb `a9b31488a788e3f5…`. **`efiesp-cityman-cpu1.bin`** `f3c5526c24508aa439ed03b87fb0f9e7199bca3860d8d146662bc2ac2dbb31c8` (from gpu24: 156 files, only `vmlinuz.efi` and `cityman.dtb` differ, `SbcpFlightPolicy.p7b` present). Written from Linux 23:39:08–23:39:15 with `--expect-current 6c2b2b73…`, verified; battery 96 %. Up 23:40:23.
+- **23:40:45** `insmod clk-cpu-8994.ko cpufreq-dt.ko`: both clusters probe (PLL0 1536 MHz), and the policies list all 9 and 13 rates.
+- **23:40:56 / 23:41:24, every rate** (`cpufreq-test.sh`: rail read back, `mhz` measured):
+  - All set with the right rail.
+  - The A53 measures within 0.3 % at every rate (1551 at 1555.2).
+  - The A57 measures within 0.5 % up to 1632 MHz, but below the PLL at the top: 1698 at 1728, 1759 at 1824, 1871 at 1958.4. Six repeats at 1958.4 gave 1957, 1957, 1883, 1925, 1919, 1921 (1632: steady 1630). The PLL runs at 1958.4 and something takes cycles away intermittently: possibly the LMh hardware (TrustZone's limits management, `qcom,lmh` at `0xF9117000` in downstream v2); not checked. Filed #30.
+  - `pm_genpd_summary`: `mx_ao` level 4 at 1958.4 MHz, 0 back at 384.
+- **23:42:01 DVFS torture**, 8 cores, every hop a relock: stopped by its 80 °C guard after 6 hops (87 °C); 8 hashes OK. `tools/phone/dvfs-torture.sh` now takes per-cluster hop lists and `CPUS`.
+- **23:43:00 DVFS torture, CPUs 1 and 5, 120 s:** 162 hops, 75 hashes all correct, no lock failure; the guard stopped it at 86 °C.
+- **23:45:22 schedutil + throttling, 8 cores, 60 s:**
+  - **340 hashes** (281 with the 3-step plan on 15 Dec), all correct.
+  - Settled at 79–81 °C with the A53 at 768–864 MHz and the A57 at 384–633.6 MHz.
+  - From a cold start it peaked at **93 °C**: step_wise takes one state per 50 ms poll down from the new top.
+- **23:47:11 s2idle** OK. genpd drops the VDD_MX vote in `suspend_noirq`, so 384 MHz became the suspend OPP. A second passive trip at 90 °C now puts each cluster at once to ≤ 960 MHz (cooling state ≥ 4 on the A53, ≥ 8 on the A57).
+- **Kernel #91** (both drivers built in again): vmlinuz `086dfa839a9598f9…`, dtb `ed9042bd9609bb33…`. **`efiesp-cityman-cpu2.bin`** `3defe2e7dac4cec94378ff4d5b1d51f0c0e52d8738071bb3ee112c16178d8cdb` (from cpu1: 156 files, only the two differ, policy present). Written 23:49:42–23:49:44 with `--expect-current f3c5526c…`, verified; battery 95 %. Up 23:50:48. Both drivers probe at 0.76 s; schedutil; `mx_ao` 0 at idle.
+- **23:51:06** every rate again, all set; A57 top measured 1672/1748/1821 (warmer phone, charging at 1200 mA).
+- **23:51:54 schedutil + throttling, 8 cores, 60 s, from 57 °C:** **328 hashes OK**; one 1 s sample at **92 °C**, otherwise 77–85 °C, then 80 °C sustained.
+- **23:53–23:56, three s2idle cycles** OK:
+  - With `scaling_min_freq` pinned at 1958.4 MHz, cpufreq cannot take the suspend OPP (`__cpufreq_driver_target` clamps it to min). The PLL stayed at 1958.4 through suspend without the MX vote, without a problem.
+  - Under the performance governor the A57 went to 384 MHz around suspend: its `time_in_state` grew by 60 ms (s2idle stops the clocks the stats count with).
