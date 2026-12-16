@@ -1,0 +1,31 @@
+From: relumia-950xl
+Subject: [PATCH 0023] clk: qcom: alpha-pll: give voted PLLs 2 ms to become active
+
+wait_for_pll() polls the PLL mode register 200 times, about 200 us. That
+is enough for a PLL enabled by hand, but not for one enabled through its
+FSM vote: on the Lumia 950 XL (MSM8994), MMPLL0, the MDP core clock's PLL,
+reports ACTIVE again 720-790 us after its APCS vote is restored (measured
+live, 6 cycles). Every display resume then failed with "mmpll0_early
+failed to enable!", the MDP core clock stayed off, and the next MDP
+register access hung the bus.
+
+Poll up to 2000 times. A PLL that locks in time is not slowed down; only
+the time before a real failure is reported grows.
+---
+diff -ruN a/drivers/clk/qcom/clk-alpha-pll.c b/drivers/clk/qcom/clk-alpha-pll.c
+--- a/drivers/clk/qcom/clk-alpha-pll.c
++++ b/drivers/clk/qcom/clk-alpha-pll.c
+@@ -352,7 +352,12 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	for (count = 200; count > 0; count--) {
++	/*
++	 * 200 polls (~200 us) are plenty for a PLL enabled by hand, but a PLL
++	 * enabled through its FSM vote can take much longer: MSM8994's MMPLL0
++	 * reports ACTIVE again 720-790 us after its vote comes back. Allow 2 ms.
++	 */
++	for (count = 2000; count > 0; count--) {
+ 		ret = regmap_read(pll->clkr.regmap, PLL_MODE(pll), &val);
+ 		if (ret)
+ 			return ret;

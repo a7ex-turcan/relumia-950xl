@@ -1167,3 +1167,36 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - No underruns or pingpong timeouts.
   - Left over: the legacy cursor can't use a mixer pair (`mdp5_ctl_set_cursor: unsupported configuration`, harmless), and the `mmpll0` FSM timeout in `mdp5_kms_init`'s core clock rate change.
 - **13:04 — from a cold boot:** `bash tools/session-up.sh`, then **`bash tools/display-up.sh`** (new; it loads drm, `mdss_hold`, msm and the panel in that order) → `card0-DSI-1: connected, 1440x2560`, backlight 128/255, fbcon on the full panel, no errors.
+
+## 16 Dec — Display (#9): why msm's power-down hung the phone, and the fix (patches 0023/0024)
+
+Goal: drop the `mdss_hold` stopgap. Experiments ran with the kernel log streamed over the network (`printk_delay` 20 ms) and `mdss_hold` gaining `mask`/`pin` parameters. Each hang was reset by the PMIC watchdog, and each time the phone came back on its own. All on kernel #53 until 14:08.
+- **13:36 reboot.** Then two runs with only part of the hold:
+  - **E1 (13:38), hold only `mmpll0`:** hung after msm's second `mdss_runtime_suspend`, the same place as 12:30.
+  - **E2 (13:40), all five MDSS clocks held, `MDSS_GDSC` free:** hung at the same place. So the trigger is the power domain, not the clocks.
+- **13:42 — E4, `MDSS_GDSC` pinned on, only `mmpll0` held:** msm and the panel came up, survived 3 blank/unblank cycles, and the test pattern was correct. Two separate problems remained.
+- **13:46 reboot. New diagnostic module `tools/phone/kmod/mdss_probe`:** it touches only the always-on MMSS clock controller, never MDSS, unless a test asks it to.
+  - **`mmpll0` FSM restart, measured** (vote dropped and restored, 6 cycles): ACTIVE drops at once and **comes back after 721–787 µs**. LOCK_DET follows 17–561 µs later. Mainline's `wait_for_pll()` gives up after 200 polls (~200 µs). So every re-enable of the MDP core clock "failed", and msm then wrote MDP registers with the clock off.
+  - **13:47, `MDSS_GDSC` collapsed and restored by hand, 4 times** (off in ≤ 1 µs, on in 13–17 µs), first with UEFI's display still running: no hang. The MDSS interrupt (GIC SPI 83) never went pending.
+- **13:49–14:02: a read of MDSS `HW_VERSION` after any such cycle hangs the phone.** It reads `0x10090000` fine on a fresh boot. Each run below cycled the domain, then read the register:
+  - 13:49: power cycles from earlier on the same boot → hang.
+  - 13:53: this run crashed on a bug in `mdss_probe` (it read past its mapping), not a hang. Fixed.
+  - 13:55: DSI byte/pixel/escape branches gated before the cycle → hang.
+  - 13:57: async-reset (ARES, CBCR bit 2) pulse on MDP/AHB/AXI after power-up, the sequence in the ACPI PEP's `PSTATE_SET 0` → hang.
+  - 14:00: UEFI quiesced first (PP0 auto-refresh `0x80000001` → 0, VBIF AXI halt; the port was already idle, `CTRL1 0x30`) → hang.
+  - 14:02: clocks off before the collapse and on after the power-up (the driver order) → hang.
+  - 14:04: dump of MMCC `0x2300`–`0x235C`. Before and after a cycle it matches except the DSI byte/pixel CLK_OFF bits (their PLL died with the domain); the BCR is 0.
+- **Cause, from the Nexus 6P's MSM8994 downstream kernel (`mdss_mdp.c`):** a GDSC enable notifier calls **`scm_restore_sec_cfg(SEC_DEVICE_MDSS = 1, 0)`** with the AHB, AXI and MDP core clocks on. TrustZone controls access to the MDSS registers, and a power collapse resets that configuration.
+- **14:06: with `qcom_scm_restore_sec_cfg(1, 0)` after each power-up, `HW_VERSION` reads `0x10090000` after 6 of 6 cycles,** and TrustZone returns 0.
+- **Fix:**
+  - **Patch 0023** (`clk-alpha-pll`): `wait_for_pll()` polls 2000 times instead of 200.
+  - **Patch 0024** (`msm_mdss`): for `qcom,msm8994-mdss`, every runtime resume of the MDSS device restores the secure configuration, with the MDP core clock (`core`) on. genpd always powers the GDSC on before that callback runs.
+  - `cityman-display.dtsi`: the MDSS node becomes `"qcom,msm8994-mdss", "qcom,mdss"` and gets `MDSS_MDP_CLK` as `core`.
+  - `tools/display-up.sh` no longer loads `mdss_hold`; the module is removed.
+- **Kernel #55** (vmlinuz `b69b025b…`, dtb `daadaa9c…`) → **`efiesp-cityman-display2.bin`** (sha256 `d1e8fabb…`, from `display1`: only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` present). Written at 14:08:40 with `--expect-current 9a373dc0…`, read back and verified. Reboot.
+- **14:10 — msm and the panel with no hold at all.**
+  - During probe the MDSS device suspends and resumes 7 times, with real collapses: the DSI PLL reads "VCO 0 Hz at probe" because the collapse reset it.
+  - Split display came up, the PLL locked, and the quadrant pattern was correct.
+  - **15 blank/unblank cycles** (5, then 10). All 15 came back On. `MDSS_GDSC` was **off** while blanked in 8 samples; the rest were taken before msm's autosuspend ran.
+  - No "failed to enable", no secure-config failure, no underrun or timeout.
+- **14:15 — cold boot, official path:** `tools/session-up.sh`, then `tools/display-up.sh`, with no `mdss_hold` anywhere → `card0-DSI-1: connected, 1440x2560`, fbcon on the whole panel, 0 errors.

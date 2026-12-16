@@ -1,0 +1,93 @@
+From: relumia-950xl
+Subject: [PATCH 0024] drm/msm/mdss: restore the MSM8994 secure configuration after power-up
+
+On MSM8994 TrustZone controls access to the MDSS registers, and a power
+collapse of MDSS_GDSC resets that configuration. Until TZ restores it,
+the first MDSS register access from Linux hangs the bus. On the Lumia
+950 XL this hung the phone on msm's first runtime suspend/resume cycle;
+pinning MDSS_GDSC on avoided it.
+
+Verified live by cycling MDSS_GDSC by hand: after any power-up a read of
+MDSS HW_VERSION hangs, whatever the clocks do and with the VBIF AXI port
+idle; with scm_restore_sec_cfg(MDSS) after each power-up it reads
+0x10090000 every time (6 cycles, TZ returns 0).
+
+The downstream driver asks TZ to restore the MDSS secure configuration
+from a GDSC enable notifier, with the AHB, AXI and MDP core clocks on. Do
+the same on every runtime resume of the MDSS device, which genpd always
+runs after powering the GDSC on, for MDSS nodes compatible with
+"qcom,msm8994-mdss"; the MDP core clock is taken from a "core" clock.
+---
+diff -ruN a/drivers/gpu/drm/msm/msm_mdss.c b/drivers/gpu/drm/msm/msm_mdss.c
+--- a/drivers/gpu/drm/msm/msm_mdss.c
++++ b/drivers/gpu/drm/msm/msm_mdss.c
+@@ -6,6 +6,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/interconnect.h>
+ #include <linux/irq.h>
+ #include <linux/irqchip.h>
+@@ -46,8 +47,13 @@
+ 	struct icc_path *mdp_path[2];
+ 	u32 num_mdp_paths;
+ 	struct icc_path *reg_bus_path;
++	struct clk *sec_cfg_clk;
++	bool restore_sec_cfg;
+ };
+ 
++/* TrustZone's device id for the MDSS in scm_restore_sec_cfg() (downstream SEC_DEVICE_MDSS) */
++#define MDSS_SEC_DEVICE_ID	1
++
+ static int msm_mdss_parse_data_bus_icc_path(struct device *dev,
+ 					    struct msm_mdss *msm_mdss)
+ {
+@@ -302,6 +308,25 @@
+ 	}
+ 
+ 	/*
++	 * genpd powered MDSS_GDSC on before this callback; if it had collapsed,
++	 * TrustZone's MDSS access configuration went with it. Have TZ restore it
++	 * (with the AHB, AXI and MDP core clocks on, as downstream does) before
++	 * anything touches an MDSS register.
++	 */
++	if (msm_mdss->restore_sec_cfg) {
++		ret = clk_prepare_enable(msm_mdss->sec_cfg_clk);
++		if (!ret) {
++			ret = qcom_scm_restore_sec_cfg(MDSS_SEC_DEVICE_ID, 0);
++			clk_disable_unprepare(msm_mdss->sec_cfg_clk);
++		}
++		if (ret) {
++			dev_err(msm_mdss->dev, "restoring the secure configuration failed: %d\n", ret);
++			clk_bulk_disable_unprepare(msm_mdss->num_clocks, msm_mdss->clocks);
++			return ret;
++		}
++	}
++
++	/*
+ 	 * Register access requires MDSS_MDP_CLK, which is not enabled by the
+ 	 * mdss on mdp5 hardware. Skip it for now.
+ 	 */
+@@ -464,6 +489,21 @@
+ 	msm_mdss->num_clocks = ret;
+ 	msm_mdss->is_mdp5 = is_mdp5;
+ 
++	/*
++	 * On MSM8994 TrustZone controls access to the MDSS registers, and a power
++	 * collapse of MDSS_GDSC resets that configuration: the first register
++	 * access after the next power-up hangs the bus unless TZ restores it.
++	 * The downstream driver does that from a GDSC enable notifier.
++	 */
++	if (of_device_is_compatible(pdev->dev.of_node, "qcom,msm8994-mdss")) {
++		if (!qcom_scm_is_available())
++			return ERR_PTR(-EPROBE_DEFER);
++		msm_mdss->sec_cfg_clk = devm_clk_get_optional(&pdev->dev, "core");
++		if (IS_ERR(msm_mdss->sec_cfg_clk))
++			return ERR_CAST(msm_mdss->sec_cfg_clk);
++		msm_mdss->restore_sec_cfg = true;
++	}
++
+ 	msm_mdss->dev = &pdev->dev;
+ 
+ 	irq = platform_get_irq(pdev, 0);

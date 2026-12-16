@@ -2,10 +2,9 @@
 # Take the display over from UEFI with mainline msm DRM (#9), BusyBox sh. Safe to run again.
 # Order matters:
 #  1. drm + helpers
-#  2. mdss_hold: holds the MDSS clocks/GDSC UEFI left on, because msm's runtime suspends hang
-#     this board when they really switch them off (docs/log.md, 16 Dec). Bring-up scaffolding.
-#  3. msm (MDP5 + bonded DSI + 20nm DSI PLL), VRAM carveout from CMA (no IOMMU driver)
-#  4. panel-microsoft-cityman: binds msm; fbcon moves from efifb to the msm framebuffer
+#  2. msm (MDP5 + bonded DSI + 20nm DSI PLL), VRAM carveout from CMA (no IOMMU driver); its
+#     runtime PM really powers MDSS down and up (patches 0023/0024 make that safe here)
+#  3. panel-microsoft-cityman: binds msm; fbcon moves from efifb to the msm framebuffer
 # Expects the modules in /tmp/t/mod (tools/display-up.sh pushes them). DRM_DEBUG=0x06 for logs.
 M=/tmp/t/mod
 grep -q '^panel_microsoft_cityman ' /proc/modules && { echo "display already up"; exit 0; }
@@ -15,7 +14,6 @@ for m in drm drm_kms_helper drm_display_helper drm_exec gpu-sched mdt_loader drm
 	if [ $m = drm ]; then insmod $M/drm.ko debug=${DRM_DEBUG:-0} || exit 1
 	else insmod $M/$m.ko || exit 1; fi
 done
-grep -q '^mdss_hold ' /proc/modules || insmod $M/mdss_hold.ko || exit 1
 grep -q '^msm ' /proc/modules || insmod $M/msm.ko vram=${VRAM:-64M} || exit 1
 insmod $M/panel-microsoft-cityman.ko || exit 1
 sleep 2
