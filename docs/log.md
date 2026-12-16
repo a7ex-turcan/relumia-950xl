@@ -837,3 +837,15 @@ octagon.dtsi already describes the sensors and the I2C clients exist (Live: `2-0
   - **Barometer:** "no interrupt found, running in polling mode"; **pressure 102.47 kPa (1024.7 hPa)**, 32.5 °C, which agrees with the IMU's temperature.
   - **Magnetometer:** (−148, 335, 197) raw, as before.
   - **Prox/ALS:** proximity 76, light 0 (dark room).
+
+### 16 Dec — NFC probe by hand (#15)
+
+- 05:03 The ACPI `NFC1` (`_HID` "PN547", SSDT) agrees with octagon.dtsi on the wiring: I2C6 (BLSP1 QUP6) `0x28`, IRQ TLMM GPIO29 (edge, active high), enable (VEN) TLMM GPIO30.
+  - A PN547 speaks NCI, so the DT's `nxp,pn544-i2c` (the HCI PN544 driver) is probably the wrong driver; `nxp,nxp-nci-i2c` should be the right one.
+  - No NFC support is configured; the pins were output-low (VEN, download pin GPIO94) and input pull-down (IRQ).
+- 05:03 By hand: VEN high (TLMM GPIO30 output register), then NCI `CORE_RESET_CMD` `20 00 01 01` written with `i2ctransfer`. The chip **ACKs the write**, but the IRQ never rises and the read is NACKed.
+  - The download pin stayed low the whole time, so the controller's firmware could not be touched.
+  - VEN put back low at 05:04.
+- Why: the PEP's NFC D0 votes **`CXO_BUFFERS_BBCLK2_A` in pin-control mode** and configures **PM8994 GPIO10 as a digital input**. That is the PN547's `CLK_REQ` to the PMIC, which gates its 19.2 MHz reference.
+  - GPIO10 is already an input (firmware), but nothing on Linux votes `bb_clk2_pin`, so the controller has no clock.
+  - Next: give the NFC node `clocks = <&rpmcc RPM_SMD_BB_CLK2_PIN>` and a driver that enables it (`nxp-nci` does not manage clocks), switch it to `nxp,nxp-nci-i2c`, and test as modules.
