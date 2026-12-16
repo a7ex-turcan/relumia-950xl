@@ -15,16 +15,19 @@
  *
  * GMEM is 1.5 MB of OCMEM (msm8994.dtsi's gmu_sram, OCMEM's "graphics" partition
  * downstream); OCMEM's RPM clock needs patch 0025 (the RPM accepts its requests, checked
- * by hand first). TrustZone here refuses OCMEM lock calls and guards the graphics MPU
- * window, which it set up at boot, as Windows' driver expects (ACPI OMEM.MEMI): Linux only
- * powers the macros (qcom,static-config, patch 0029).
+ * by hand first). TrustZone owns the graphics window: mainline's lock call works once it is
+ * a SiP call (patch 0033; before it, every lock failed and the GPU's GMEM accesses were
+ * dropped, so GMEM rendering came out black).
  *
- * No IOMMU: msm needs allow_vram_carveout=1 (display-up.sh), and without it the GPU fails to
- * bind and takes the display down with it. The GPU powers up and its registers answer, but
- * its first memory fetch resets the phone: its SMMU (ACPI MMU3, 0xfdb10000) is closed to the
- * OS on this firmware (every register access is an external abort), so never give msm the
- * A420 microcode until that is solved (tools/gpu-up.sh refuses). Nothing votes VDD_GFX yet
- * (bring-up: tools/phone/kmod/rpm_probe s2_corn=4 s2_en=1). Clocks and levels from the
+ * The GPU's SMMU (ACPI MMU3, 0xfdb10000) belongs to TrustZone: its global registers are
+ * closed to the OS (a read resets the phone), and until TrustZone restores its secure config
+ * (restore_sec_cfg, device 18, as downstream's kgsl_iommu and Windows' qcsmmu8994.sys) the
+ * GPU's first memory fetch resets the phone. TrustZone takes that restore only after it got
+ * its secure IOMMU page-table pool: patch 0031 does both, from qcom,iommu-secure-id. Then
+ * context bank 0 has translation off, and msm runs the GPU from its VRAM carveout
+ * (allow_vram_carveout=1, display-up.sh; without it the GPU fails to bind and takes the
+ * display down with it). Patch 0030 keeps msm's register dump out of the SMMU. Nothing votes
+ * VDD_GFX yet (bring-up: tools/phone/kmod/rpm_probe s2_corn=4 s2_en=1). Clocks and levels from the
  * downstream msm8994(-v2) GPU DT (27-600 MHz); 150 MHz at most until the rail's voltage at
  * each clock is known.
  */
@@ -34,10 +37,6 @@
 
 &pmi8994_spmi_regulators {
 	status = "disabled";
-};
-
-&ocmem {
-	qcom,static-config;
 };
 
 &soc {
@@ -58,6 +57,7 @@
 		sram = <&gmu_sram>;
 		/* GX's parent domain is OXILI_CX: both power up together */
 		power-domains = <&mmcc OXILI_GX_GDSC>;
+		qcom,iommu-secure-id = <18>;
 		operating-points-v2 = <&gpu_opp_table>;
 		#cooling-cells = <2>;
 

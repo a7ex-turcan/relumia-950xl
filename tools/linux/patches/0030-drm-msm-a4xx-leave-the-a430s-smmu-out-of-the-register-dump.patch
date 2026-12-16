@@ -1,0 +1,55 @@
+From: relumia-950xl
+Subject: [PATCH 0030] drm/msm/a4xx: leave the A430's SMMU out of the register dump
+
+a4xx_registers lists ranges from 0x4000 on, which on the A430 is not the
+GPU but its SMMU (GPU base + 0x10000). On msm8994 TrustZone keeps that
+SMMU's global space to itself: one read of it resets the SoC (Lumia 950
+XL). A read of the GPU's debugfs file, or the crash state msm captures on
+a GPU hang, walks this list. Dump the A430's own registers only.
+---
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+@@ -548,6 +548,29 @@
+ 	~0 /* sentinel */
+ };
+ 
++/*
++ * The A430's own registers end below 0x4000: what a4xx_registers lists from
++ * there on is its SMMU (GPU base + 0x10000), whose global space TrustZone may
++ * keep to itself (msm8994: a read resets the SoC). Dump the GPU only.
++ */
++static const unsigned int *a430_registers(struct device *dev)
++{
++	unsigned int *regs;
++	int n = 0;
++
++	while (a4xx_registers[n] != ~0 && a4xx_registers[n] < 0x4000)
++		n += 2;
++
++	regs = devm_kmalloc_array(dev, n + 1, sizeof(*regs), GFP_KERNEL);
++	if (!regs)
++		return NULL;
++
++	memcpy(regs, a4xx_registers, n * sizeof(*regs));
++	regs[n] = ~0;
++
++	return regs;
++}
++
+ static struct msm_gpu_state *a4xx_gpu_state_get(struct msm_gpu *gpu)
+ {
+ 	struct msm_gpu_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+@@ -695,6 +718,13 @@
+ 
+ 	adreno_gpu->registers = adreno_is_a405(adreno_gpu) ? a405_registers :
+ 							     a4xx_registers;
++	if (adreno_is_a430(adreno_gpu)) {
++		adreno_gpu->registers = a430_registers(&pdev->dev);
++		if (!adreno_gpu->registers) {
++			ret = -ENOMEM;
++			goto fail;
++		}
++	}
+ 
+ 	/* if needed, allocate gmem: */
+ 	ret = adreno_gpu_ocmem_init(&pdev->dev, adreno_gpu,

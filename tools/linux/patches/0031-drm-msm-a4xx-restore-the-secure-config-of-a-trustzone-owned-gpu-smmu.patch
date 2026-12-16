@@ -1,0 +1,126 @@
+From: relumia-950xl
+Subject: [PATCH 0031] drm/msm/a4xx: restore the secure config of a TrustZone-owned GPU SMMU
+
+On msm8994 TrustZone owns the A430's SMMU (ACPI MMU3 on the Lumia 950 XL,
+GPU base + 0x10000). Its registers are closed to the OS, and until
+TrustZone restores the SMMU's secure configuration the GPU's first memory
+access (the CP fetching its ring buffer) resets the SoC. TrustZone answers
+that restore (restore_sec_cfg, device 18) with an error until it has its
+secure IOMMU page-table pool; downstream's msm_iommu_sec and Windows'
+qcsmmu8994.sys both give it the pool once per boot, then restore.
+
+With "qcom,iommu-secure-id" on the GPU node: give TrustZone the pool when
+the GPU binds, and restore the secure config after every power-up, with
+the GPU's clocks on, as downstream does. Afterwards the SMMU's context
+banks read normally, and context bank 0 has translation off, so the GPU
+works from the VRAM carveout.
+---
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+@@ -3,6 +3,9 @@
+  */
+ #include "a4xx_gpu.h"
+ 
++#include <linux/dma-mapping.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++
+ #define A4XX_INT0_MASK \
+ 	(A4XX_INT0_RBBM_AHB_ERROR |        \
+ 	 A4XX_INT0_RBBM_ATB_BUS_OVERFLOW | \
+@@ -592,14 +595,68 @@
+ 	adreno_dump(gpu);
+ }
+ 
++/*
++ * On msm8994 TrustZone owns the GPU's SMMU (qcom,iommu-secure-id): its global
++ * registers are closed to the OS, and until TrustZone restores its secure
++ * configuration the GPU's first memory access resets the SoC. TrustZone takes
++ * the restore only once it has its secure IOMMU page-table pool, which
++ * downstream (msm_iommu_sec) and Windows (qcsmmu8994) give it once per boot.
++ */
++static int a4xx_smmu_secure_init(struct device *dev)
++{
++	static bool done;
++	size_t psize = 0;
++	dma_addr_t paddr;
++	void *cpu;
++	int ret;
++
++	if (done)
++		return 0;
++
++	ret = qcom_scm_iommu_secure_ptbl_size(0, &psize);
++	if (ret || !psize) {
++		dev_err(dev, "secure IOMMU page table size: %d\n", ret);
++		return ret ? ret : -EINVAL;
++	}
++
++	cpu = dma_alloc_attrs(dev, psize, &paddr, GFP_KERNEL,
++			      DMA_ATTR_NO_KERNEL_MAPPING);
++	if (!cpu)
++		return -ENOMEM;
++
++	ret = qcom_scm_iommu_secure_ptbl_init(paddr, psize, 0);
++	if (ret) {
++		/* TrustZone has its pool already, from an earlier load */
++		dev_info(dev, "secure IOMMU page table init: %d, kept\n", ret);
++		dma_free_attrs(dev, psize, cpu, paddr,
++			       DMA_ATTR_NO_KERNEL_MAPPING);
++	}
++
++	done = true;	/* the pool belongs to TrustZone from now on */
++
++	return 0;
++}
++
+ static int a4xx_pm_resume(struct msm_gpu *gpu) {
+ 	struct adreno_gpu *adreno_gpu = to_adreno_gpu(gpu);
++	struct a4xx_gpu *a4xx_gpu = to_a4xx_gpu(adreno_gpu);
+ 	int ret;
+ 
+ 	ret = msm_gpu_pm_resume(gpu);
+ 	if (ret)
+ 		return ret;
+ 
++	/* with the GPU's clocks on, as downstream's msm_iommu_sec_program_iommu() */
++	if (a4xx_gpu->smmu_secure) {
++		ret = qcom_scm_restore_sec_cfg(a4xx_gpu->smmu_sec_id, 0);
++		if (ret) {
++			DRM_DEV_ERROR(gpu->dev->dev,
++				      "GPU SMMU secure config not restored: %d\n", ret);
++			msm_gpu_pm_suspend(gpu);
++			return ret;
++		}
++	}
++
+ 	if (adreno_is_a430(adreno_gpu)) {
+ 		unsigned int reg;
+ 		int tries = 2000;	/* 10 ms */
+@@ -726,6 +783,14 @@
+ 		}
+ 	}
+ 
++	if (!of_property_read_u32(pdev->dev.of_node, "qcom,iommu-secure-id",
++				  &a4xx_gpu->smmu_sec_id)) {
++		ret = a4xx_smmu_secure_init(&pdev->dev);
++		if (ret)
++			goto fail;
++		a4xx_gpu->smmu_secure = true;
++	}
++
+ 	/* if needed, allocate gmem: */
+ 	ret = adreno_gpu_ocmem_init(&pdev->dev, adreno_gpu,
+ 				    &a4xx_gpu->ocmem);
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.h
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.h
+@@ -17,6 +17,10 @@
+ 
+ 	/* if OCMEM is used for GMEM: */
+ 	struct adreno_ocmem ocmem;
++
++	/* TrustZone's ID for the GPU's SMMU, if TrustZone owns it */
++	bool smmu_secure;
++	u32 smmu_sec_id;
+ };
+ #define to_a4xx_gpu(x) container_of(x, struct a4xx_gpu, base)
+ 

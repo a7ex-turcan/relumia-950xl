@@ -1,0 +1,34 @@
+From: relumia-950xl
+Subject: [PATCH 0033] firmware: qcom: scm: make the OCMEM calls SiP calls
+
+qcom_scm_ocmem_lock() and qcom_scm_ocmem_unlock() leave .owner at 0, so
+under the ARM SMC convention their function IDs carry the Arm
+architecture owner (0x00000f01) instead of the SiP owner every other
+Qualcomm call uses (0x02000f01). TrustZone rejects them with its generic
+error: on the Lumia 950 XL (msm8994, "smc arm 32") every OCMEM lock
+returned -EIO, while the same lock as a SiP call (as Windows'
+qcocmem8994.sys makes it) returns 0. __qcom_scm_is_call_available()
+probes the SiP ID, so the lock looked available all along. 32-bit SoCs
+on the legacy convention (msm8974) never see the owner.
+
+With the owner, the Adreno 430's GMEM in OCMEM works: before, every GPU
+access to it was dropped (rendering through GMEM came out black).
+---
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -1141,6 +1141,7 @@
+ 		.args[2] = size,
+ 		.args[3] = mode,
+ 		.arginfo = QCOM_SCM_ARGS(4),
++		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+ 
+ 	return qcom_scm_call(__scm->dev, &desc, NULL);
+@@ -1164,6 +1165,7 @@
+ 		.args[1] = offset,
+ 		.args[2] = size,
+ 		.arginfo = QCOM_SCM_ARGS(3),
++		.owner = ARM_SMCCC_OWNER_SIP,
+ 	};
+ 
+ 	return qcom_scm_call(__scm->dev, &desc, NULL);

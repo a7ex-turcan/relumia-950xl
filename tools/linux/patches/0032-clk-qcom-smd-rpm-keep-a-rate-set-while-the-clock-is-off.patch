@@ -1,0 +1,25 @@
+From: relumia-950xl
+Subject: [PATCH 0032] clk: qcom: smd-rpm: keep a rate set while the clock is off
+
+clk_smd_rpm_set_rate() on a disabled clock sends nothing, which is right,
+but it also skips recording the rate, so the next prepare sends the old
+one. A consumer that sets its rate before enabling the clock, as msm does
+for the GPU (dev_pm_opp_set_rate(), then clk_bulk_prepare_enable()), gets
+the boot handoff rate instead: INT_MAX, i.e. the RPM's highest GPU clock.
+Record the rate; prepare sends it.
+---
+--- a/drivers/clk/qcom/clk-smd-rpm.c
++++ b/drivers/clk/qcom/clk-smd-rpm.c
+@@ -347,8 +347,11 @@
+ 
+ 	mutex_lock(&rpm_smd_clk_lock);
+ 
+-	if (!r->enabled)
++	/* Not sent while the clock is off: prepare sends it. */
++	if (!r->enabled) {
++		r->rate = rate;
+ 		goto out;
++	}
+ 
+ 	to_active_sleep(r, rate, &this_rate, &this_sleep_rate);
+ 

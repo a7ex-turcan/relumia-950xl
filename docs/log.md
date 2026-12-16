@@ -1245,3 +1245,47 @@ Goal: drop the `mdss_hold` stopgap. Experiments ran with the kernel log streamed
   - **15:54:44 with `panic_on_oops` 0: `synchronous external abort` (ESR `0x96000010`), and the phone survives.** So every register of this SMMU is closed to the OS. The Lumia 830's same-family SMMU was open (its global space read `CR0 1`, bypass).
   - Windows' `qcsmmu8994.sys` makes no SMC or HVC call: MMIO only. It reads the ACPI methods `PTCA`, `AGPA`, `XPUE`, `VRTO`, `CTXI`, `OFFI` and `S2CB`. With `XPUE` set and a flagged bank (MMU3's `CTXI` flags bank 2) it takes a mode of its own (not yet read). The power engine `QCpep8994.sys` makes no `restore_sec_cfg` call.
 - **State:** the display path with the GPU bound is safe (`display-up.sh`). **Do not put the A420 microcode in the firmware path** (`tools/gpu-up.sh`): msm then powers the GPU up at the next open of a DRM file, and its first fetch resets the phone. Next: how Windows gets MMU3 working (the `XPUE` mode of `qcsmmu8994.sys`), then the GPU rail through `rpmpd` and the RPM clock order.
+
+## 16 Dec — GPU (#9): how Windows opens the GPU's SMMU, and the GPU's first fetch works
+
+- **Windows' route, from the drivers in the backup's MainOS** (`tools/windows/re/`):
+  - `qcsmmu8994.sys` makes no SMC itself. With ACPI `XPUE` set (MMU3: yes) it opens a device interface of `QcTree8994.sys` (the TrEE driver) and sends it IOCTL `0x568004`: a request for a raw TrustZone call, which `qcscm8994.sys` makes.
+  - The calls: **`IOMMU_SECURE_PTBL_SIZE(0)`** (SMC `0x02000c03`); a contiguous block of that size, aligned to 16 KB; **`IOMMU_SECURE_PTBL_INIT(addr, size, 0)`** (`0x02000c04`), once per boot; then **`restore_sec_cfg(id, 0)`** (`0x02000c02`) before it programs the SMMU, between a halt and a resume of the SMMU (`MICRO_MMU_CTRL`). It never touches `sCR0`.
+  - The ID comes from each SMMU's ACPI `GUID`. MMU3 (`9833c712-…`) maps to **18**, the same as downstream's `kgsl_iommu`. Downstream's `msm_iommu_sec` also gives TrustZone its page-table pool at boot, before any restore.
+- **16:08:49 (kernel #61, after `display-up.sh` and the rail vote):** `gpu_probe ptbl=1 step=2 sec_id=18 glob=1`:
+  - `PTBL_SIZE` → 0, 0x25000 bytes; `PTBL_INIT` → 0.
+  - **`restore_sec_cfg(18)` → 0** (before the pool: -22).
+  - The read of the SMMU's global `sCR0` at 16:08:53 **reset the phone at once**, even with `panic_on_oops` 0: the global space stays TrustZone's.
+- **16:10:08 (after the reboot): the same with `smmu=2` (context bank 0) instead.**
+  - `SCTLR` (`0xfdb18000`) reads `0x00000000` and `FSR` reads 0, with no abort. The context banks are open after the restore.
+  - Translation is off in bank 0, so the GPU's transactions should pass through untranslated, which is what msm's VRAM carveout expects.
+  - busybox ran the module's init a second time: `PTBL_INIT` → -22 (the pool is there already), and the restore → 0 again.
+- **16:11:13: `restore_sec_cfg(18)` again, then `tools/gpu-up.sh NOGL=1` (16:11:21).**
+  - msm loaded the microcode and powered the GPU up. It got through `a4xx_me_init`, the CP's first fetch from DDR, with no error and **no reset**.
+  - The same step reset the phone at 15:35 and 15:56, before the restore.
+- **~16:12, a read of msm's `gpu` debugfs file reset the phone.** msm's A4xx register dump list covers dword offsets 0x4000–0x6BEE, which on the A430 is the SMMU (GPU base + 0x10000), global space included. msm's crash-state capture after a GPU hang walks the same list. **Patch 0030** leaves the SMMU out for the A430.
+- **16:17:19, after `display-up.sh`:** page-table pool and restore → 0. Then `ALP=1 tools/gpu-up.sh` (the new Alpine 3.21 Mesa 24.2.8 chroot, 248 MB in `/tmp/alp`):
+  - The microcode loaded at 16:17:47; **the phone reset at 16:17:50**, with nothing more in the log.
+  - Likely cause: between the power-up and eglinfo's first submit, msm runtime-suspended the GPU. Collapsing the OXILI power domains loses TrustZone's SMMU config, as an `MDSS_GDSC` collapse loses MDSS's. The next power-up's first fetch then resets the phone. genpd had listed both OXILI domains off since the first power-up.
+  - Downstream redoes the restore at every GPU power-up: kgsl detaches and re-attaches its IOMMU on each power cycle, and the attach runs `msm_iommu_sec_program_iommu`.
+- **Patches 0030–0032, kernel #62:**
+  - **0031:** with `qcom,iommu-secure-id` on the GPU node (`cityman-gpu.dtsi`: 18), msm gives TrustZone its page-table pool when the GPU binds and restores the secure config after every power-up, with the clocks on.
+  - **0032:** `clk-smd-rpm` keeps a rate set while the clock is off. It used to drop it, so the GPU came up at the RPM's highest clock.
+- **16:21:53 `write_efiesp.py efiesp-cityman-gpu5.bin`** (sha256 `b182e6fe…`, from `display2`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept), `--expect-current 66ccf176…`, read back and verified. Reboot 16:22:02; **kernel #62** up (vmlinuz `21c363ca…`, dtb `a2415351…`).
+- **16:23 `display-up.sh` on #62:** msm bound the GPU and gave TrustZone its page-table pool, with no error.
+- **16:24:10 `ALP=1 tools/gpu-up.sh FRAMES=120`, rail voted by hand: the GPU runs.**
+  - Mesa: `OpenGL core profile renderer: FD430`, OpenGL 3.1 core, OpenGL ES 3.1, Mesa 24.2.8.
+  - `gltest` ran 120 frames of 3 full-screen blended layers (1440×2560) in 1.02 s, with no reset. **But the pixels read back black** (`centre 0,0,0 corner 0,0,0`).
+  - **16:24:47, `FD_MESA_DEBUG=sysmem`** (render straight to memory, no GMEM): `centre 255,0,0 corner 0,0,255: DRAWN CORRECTLY`, 96.8 frames/s. Through GMEM: black again. So the GPU renders, but its GMEM (OCMEM) accesses are lost.
+- **Windows' `qcocmem8994.sys`, read again:**
+  - The ACPI `OMEM.MEMI` flag (1 here) does not mean "the firmware set OCMEM up". With it set, Windows routes OCMEM through TrustZone calls, through TrEE like the SMMU driver: `restore_sec_cfg(5, 0)`, then **`OCMEM_LOCK` (`0x02000f01`)** with (client 1, offset, size, mode), the same arguments as Linux's `qcom_scm_ocmem_lock()`. So patch 0029's premise was wrong.
+  - **Cause:** mainline's `qcom_scm_ocmem_lock()` and `qcom_scm_ocmem_unlock()` have no `.owner = ARM_SMCCC_OWNER_SIP`. qcom_scm uses `convention: smc arm 32` on this phone, so they go out as `0x00000f01`, which TrustZone rejects (-EIO).
+- **16:27:44, `ocmem_lock sip=1` (SMC64 `0x42000f01`):** -1. This TrustZone takes SMC32 calls only.
+- **16:28:11, `ocmem_lock sip=1 smc32=1 keep=1` (`0x02000f01`, client 1, offset 0, 1.5 MB, wide): → 0.** busybox's second run got -2 (already locked). Right after, **gltest through GMEM: `centre 255,0,0 corner 0,0,255: DRAWN CORRECTLY`**, 60 frames in 0.51 s (117 frames/s).
+- **Patch 0033** makes both OCMEM calls SiP calls. Patch 0029 is dropped, along with `qcom,static-config`, so mainline's lock path runs. The GPU clock idles at 27 MHz (msm's slow rate) now that patch 0032 keeps rates set while the clock is off. Kernel **#63**: vmlinuz `6b6b2f87…`, dtb `807a5d86…`.
+- **16:30:12 `write_efiesp.py efiesp-cityman-gpu6.bin`** (sha256 `391e3f2b…`, from `display2`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept), `--expect-current b182e6fe…`, read back and verified. Reboot 16:30:21; **kernel #63** up at 16:31:16. session-up, then display-up: OCMEM `8 ports, 3 regions, 32 macros, interleaved`, the panel connected.
+- **16:31:32 `ALP=1 tools/gpu-up.sh FRAMES=300` on #63, nothing by hand except the rail vote (gpu-up.sh now loads `rpm_probe`):**
+  - Mesa reports FD430, OpenGL 3.1 core and ES 3.1.
+  - **`gltest` through GMEM: `centre 255,0,0 corner 0,0,255: DRAWN CORRECTLY`**, 300 frames of 3 full-screen blended layers (1440×2560) in 2.49 s (120 frames/s).
+  - Temperatures were unchanged (GPU zone 48 °C).
+- **16:33, `kmscube -D /dev/dri/card0 -c 1500`** (Alpine's kmscube, run in the chroot; its stdin must stay open, or it reads EOF as a key press and stops): **the spinning cube is on the panel** (desk camera), 1499 frames in 25.1 s = **59.8 frames/s** (vsync). The GPU renders and msm scans it out. No GPU fault, hang, recovery or underrun in the log; GPU zone 46 °C afterwards.

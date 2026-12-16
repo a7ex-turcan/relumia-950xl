@@ -17,7 +17,14 @@
  *   smmu=<n>    with the clocks on (step >= 2), read the first n of a list of the GPU SMMU's
  *               (ACPI MMU3, 0xfdb10000) context bank registers, one per line
  *   sec_id=<n>  call TZ's restore_sec_cfg(n, 0) once the clocks are on (18: the GPU SMMU,
- *               downstream's kgsl_iommu qcom,iommu-secure-id)
+ *               downstream's kgsl_iommu qcom,iommu-secure-id, and Windows' qcsmmu8994.sys
+ *               for ACPI MMU3)
+ *   ptbl=1      first give TZ its secure IOMMU page-table pool, once per boot, as downstream
+ *               (msm_iommu_sec_ptbl_init) and Windows' qcsmmu8994.sys do before any
+ *               restore_sec_cfg: IOMMU_SECURE_PTBL_SIZE(0), a 16 KB-aligned contiguous block
+ *               of that size, IOMMU_SECURE_PTBL_INIT(addr, size, 0). The block belongs to TZ
+ *               from then on and is never freed.
+ *   glob=<n>    like smmu, the first n of the SMMU's global registers (sCR0, IDR0-2)
  *   max=1       leave the core clock at what msm's order gives it: the RPM clock's
  *               starting rate, INT_MAX, i.e. the RPM's highest GPU clock
  *   force=1     go on to step 3 even if the GX GDSC reads off
@@ -26,13 +33,20 @@
  * set *after* the enable (an RPM clock ignores set_rate while off and starts at INT_MAX).
  * Every SMMU register is a synchronous external abort (ESR 0x96000010): with panic_on_oops 1
  * (our command line) that resets the phone; echo 0 > /proc/sys/kernel/panic_on_oops first.
+ * Later (kernel #61): ptbl=1 gets PTBL_SIZE 0x25000 and PTBL_INIT -> 0; then sec_id=18 -> 0
+ * (it was -EINVAL without the pool), and the context banks read: CB0 SCTLR 0 (translation
+ * off), FSR 0. The global space (glob) still resets the phone at the first read, even then:
+ * never use glob. A second PTBL_INIT gets -EINVAL. msm does both now (patch 0031).
  *
  * Clocks are turned off again at the end. Always returns -ENODEV.
  */
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/gfp.h>
 #include <linux/io.h>
+#include <linux/mm.h>
+#include <linux/sizes.h>
 #include <linux/module.h>
 #include <linux/of.h>
 
@@ -44,7 +58,9 @@
 #define RBBM_POWER_STATUS	(0x1b0 * 4)
 #define SP_TP_PWR_ON		BIT(20)
 
-static int step = 1, sec_id = -1, force, max, smmu;
+static int step = 1, sec_id = -1, force, max, smmu, glob, ptbl;
+module_param(glob, int, 0444);
+module_param(ptbl, int, 0444);
 module_param(smmu, int, 0444);
 module_param(max, int, 0444);
 module_param(step, int, 0444);
@@ -73,6 +89,25 @@ static int __init gpu_probe_init(void)
 	iounmap(mmcc);
 	say("1: CX GDSCR %08x (%s), GX GDSCR %08x (%s), GX CXC %08x", cx,
 	    cx & BIT(31) ? "on" : "off", gx, gx & BIT(31) ? "on" : "off", gxc);
+	if (ptbl) {
+		size_t psize = 0;
+		struct page *pg;
+		phys_addr_t pa;
+
+		ret = qcom_scm_iommu_secure_ptbl_size(0, &psize);
+		say("p: IOMMU_SECURE_PTBL_SIZE -> %d, size %zu (%#zx)", ret, psize, psize);
+		if (ret || !psize || psize > SZ_8M)
+			goto out;
+		/* as Windows: 16 KB more, then align the start to 16 KB; never freed */
+		pg = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(psize + SZ_16K));
+		if (!pg) {
+			say("p: no memory for %zu bytes", psize);
+			goto out;
+		}
+		pa = ALIGN(page_to_phys(pg), SZ_16K);
+		ret = qcom_scm_iommu_secure_ptbl_init(pa, psize, 0);
+		say("p: IOMMU_SECURE_PTBL_INIT(%pa, %#zx) -> %d", &pa, psize, ret);
+	}
 	if (step < 2)
 		goto out;
 
@@ -108,6 +143,16 @@ static int __init gpu_probe_init(void)
 	if (sec_id >= 0) {
 		ret = qcom_scm_restore_sec_cfg(sec_id, 0);
 		say("2: restore_sec_cfg(%d) -> %d", sec_id, ret);
+	}
+	if (glob) {
+		static const u16 gregs[] = { 0x0, 0x20, 0x24, 0x28 };
+		void __iomem *g = ioremap(0xfdb10000, 0x1000);
+
+		for (i = 0; i < ARRAY_SIZE(gregs) && i < glob; i++) {
+			say("g: reading %#06x", gregs[i]);
+			say("g: %#06x = %08x", gregs[i], readl(g + gregs[i]));
+		}
+		iounmap(g);
 	}
 	if (smmu) {
 		/* one register per line, the Lumia 830's known-good ones first */

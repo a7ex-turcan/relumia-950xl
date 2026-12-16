@@ -7,6 +7,9 @@
 FW=/tmp/t/fw; R=/tmp/alp
 temps() { for z in /sys/class/thermal/thermal_zone*; do printf '%s=%s ' "$(cat $z/type)" "$(( $(cat $z/temp) / 1000 ))"; done; echo; }
 grep -q '^msm ' /proc/modules || { echo "msm not loaded: run display-up.sh first"; exit 1; }
+# Nothing votes VDD_GFX (PMI8994 S2, the RPM's) yet: vote nominal corner by hand. Corner and
+# enable votes only: an RPM voltage request for S2 resets the phone (docs/log.md, 16 Dec).
+[ -f /tmp/t/mod/rpm_probe.ko ] && insmod /tmp/t/mod/rpm_probe.ko s2_corn=4 s2_en=1 2>/dev/null
 [ -f $FW/qcom/a420_pm4.fw ] || { echo "no $FW/qcom/a420_pm4.fw"; exit 1; }
 echo -n $FW > /sys/module/firmware_class/parameters/path
 ls /dev/dri/
@@ -23,9 +26,10 @@ grep -E 'oxili|gfx3d|ocmem' /sys/kernel/debug/clk/clk_summary | cut -c1-90
 grep -A1 oxili /sys/kernel/debug/pm_genpd/pm_genpd_summary | head -4
 [ "$NOGL" = 1 ] && exit 0
 [ -x $R/usr/bin/eglinfo ] || { echo "no chroot in $R"; exit 0; }
-mountpoint -q $R/dev || mount -o bind /dev $R/dev
-mountpoint -q $R/proc || mount -t proc proc $R/proc
-mountpoint -q $R/sys || mount -t sysfs sysfs $R/sys
+mounted() { grep -q " $1 " /proc/mounts; }
+mounted $R/dev || mount -o bind /dev $R/dev
+mounted $R/proc || mount -t proc proc $R/proc
+mounted $R/sys || mount -t sysfs sysfs $R/sys
 run() { chroot $R /usr/bin/env -i PATH=/usr/bin:/bin HOME=/root EGL_PLATFORM=surfaceless "$@"; }
 echo "--- eglinfo (surfaceless)"
 run /usr/bin/eglinfo -B -p surfaceless 2>&1 | grep -iE 'renderer|version|vendor|error|fail' | head -8
