@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): vibration motor on the PMI8994 haptics block (#10).
+ *
+ * ACPI HWN1 (QCOM24A4) names SPMI SID 3, base 0xC000. The boot firmware leaves it configured
+ * for an ERM motor in direct mode (VMAX 2088 mV, read back live 16 Dec), and the driver
+ * (patch 0202) keeps that configuration and never drives above that VMAX.
+ */
+
+&spmi_bus {
+	pmic@3 {
+		pmi8994_haptics: haptics@c000 {
+			compatible = "qcom,pmi8994-haptics";
+			reg = <0xc000>;
+			/*
+			 * Live 16 Dec, accelerometer jitter during 400 ms buzzes: 696 mV none,
+			 * 812 mV 24 mg (slow start), 928 mV 86 mg, 1276 mV 330 mg, 2088 mV
+			 * 522 mg. The smallest magnitude starts at 928 mV.
+			 */
+			qcom,vmax-min-microvolt = <928000>;
+		};
+	};
+};

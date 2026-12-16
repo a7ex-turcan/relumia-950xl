@@ -959,3 +959,53 @@ Kernel #42 (`efiesp-cityman-nfc.bin`), same boot as the NFC test; PMIC watchdog 
   - **Test A, 10:13:21:** normal settings (both feeders, `panic=5`), sysrq-c. Back at 10:14:16, i.e. reset about 1 s after the panic, POFF_REASON1 **`0x04` (PMIC_WD)**. Without the patch this setup reboots through PSCI (`0x02`).
   - **Test B, 10:14:31:** APSS watchdog off, `kernel.panic` 120 (as in experiment 1b, which took 60 s), sysrq-c. Back at 10:15:25 (54 s, i.e. a bite within about 1 s), POFF_REASON1 `0x04`.
   - **A panic now ends in a PMIC hard reset within about a second, without the PSCI path that hung in reset 2.** This holds whenever the PMIC feeder runs, which every test requires anyway.
+
+## 16 Dec — Vibration motor works: PMI8994 haptics driver (#10)
+
+- **Hardware:** ACPI `HWN1` (QCOM24A4, W10M `qchwnhaptics8994.sys`) is the PMI8994 haptics block, SPMI SID 3 `0xC000` (*ACPI*). Mainline 6.12 has no driver for it. The register layout comes from the downstream `qpnp-haptic.c` (msm-3.18, a LineageOS msm8996 tree, since those phones use the same PMI8994; *pre-arrival/web*).
+- **Read-only register dump at boot, before any driver (*Live*):** CFG1 `0x4C` = `01` (**ERM** motor, not an LRA), CFG2 `0x4D` = `01` (square wave), SEL `0x4E` = `00` (direct mode), VMAX `0x51` = `0x24` (code 18 → **2088 mV**), RATE `0x54/0x55` = `0x477` (5715 µs), INT_PWM `0x56` = `02` (739 kHz), BRAKE `0x5C` = `0x1B`. EN_CTL `0x46` and PLAY `0x70` = 0.
+- **Driver, patch 0202** (`drivers/input/misc/qcom-pmi8994-haptics.c`, `CONFIG_INPUT_QCOM_PMI8994_HAPTICS=m`, overlay `cityman-haptics.dtsi`):
+  - It is an input force-feedback device (`FF_RUMBLE`, via `ff-memless`), named `pmi8994-haptics`.
+  - It keeps the firmware's motor configuration and writes only VMAX (scaled by the effect's magnitude, never above the firmware's 2088 mV), EN_CTL bit 7 and PLAY bit 7, all inside `0xC000`–`0xC0FF`.
+  - To stop: PLAY off, wait while STATUS is busy, EN_CTL off, VMAX back to the firmware value.
+  - It refuses to probe unless the block is configured and in direct mode.
+- **Tools:**
+  - `tools/phone/vibrate.c`: `vibrate [ms] [strength 1-100]` plays one rumble effect.
+  - `tools/phone/imu-shake.c`: polls the accelerometer (`inv_icm20x4x`) at 1,000–2,000 samples/s and prints the per-axis standard deviation in 50 ms windows.
+  - This makes the test self-checking: the phone measures its own buzz. Nobody touched the phone.
+- **10:24:16** `write_efiesp.py efiesp-cityman-haptics.bin` (sha256 `eb3f7cb77070709f7883f38c904aa373011c6ce8ed3ef2b16cfba9b16d1c937b`, from `efiesp-cityman-idlefix.bin`; only `vmlinuz.efi` and `cityman.dtb` differ, 156 files, `SbcpFlightPolicy.p7b` kept). Battery soc 211 (83 %), 53 °C. Kernel #45 up at 10:25:17.
+  - `insmod ff-memless.ko qcom-pmi8994-haptics.ko`: probe logs `ERM, square wave, source 0, vmax 2088 mV, rate 5715 us, pwm 2`, then registers `input5`.
+- **10:25:36, first buzz (1 s at 100 %):**
+  - Accelerometer jitter at rest: 2–5 mg per axis.
+  - During the buzz: **z ≈ 500–555 mg, x ≈ 240 mg, y ≈ 45 mg** for exactly the 1.0 s window, back to the noise floor within one 50 ms window after.
+  - **The motor runs.**
+- **Strength sweep (400 ms each, kernel #45, linear magnitude → VMAX):**
+
+  | VMAX | z jitter |
+  |---|---|
+  | 696 mV | nothing |
+  | 812 mV | 24 mg (slow start) |
+  | 928 mV | 86 mg |
+  | 1044 mV | 174 mg |
+  | 1160 mV | 259 mg |
+  | 1276 mV | 330 mg |
+  | 2088 mV | 522 mg |
+
+  The ERM stalls below ~900 mV. So the driver gained `qcom,vmax-min-microvolt` (928 mV in the overlay): the smallest non-zero magnitude starts there.
+- **10:27:48** `write_efiesp.py efiesp-cityman-haptics2.bin` (sha256 `067821847b5105c0a58880a67264b641a77e71d60a4a6febc58c5c883de8992d`, from the `haptics` image; again only kernel and DTB differ, 156 files, policy kept). Kernel #46 up at 10:28:46; the probe logs `range 928-2088 mV`.
+  - **Sweep 1 / 25 / 50 / 75 / 100 %: 84 / 232 / 409 / 476 / 516 mg**, quiet windows 4.5 mg. Every strength now buzzes, rising steadily.
+  - **30 ms tap:** one 50 ms window, 35 mg peak (the motor barely spins up in 30 ms).
+  - **Early stop:** a 3 s buzz with `vibrate` killed after 0.5 s (closing the device stops the effect) gave a 0.55 s burst. EN_CTL and PLAY read 0 afterwards.
+  - **10:29:39, suspend mid-buzz:** a 4 s buzz, then 0.5 s later `suspend-test.sh s2idle 10` (`keep_in_suspend` set through sysfs).
+    - The driver's suspend callback stopped the motor in 23 ms. The RTC woke the phone at 10 s (`wakeup_irq` 26), USB was alive after 1 s, and EN_CTL and PLAY were 0 after resume.
+    - The only warning was the known `gcc_usb30_master_clk status stuck at 'on'` from USB (15 Dec), not haptics.
+  - **Robustness:** 40 taps of 20 ms at 25–100 %, no failures. `rmmod` during a 3 s buzz stopped the motor (registers 0). Reloading and playing again worked, with no errors or oopses in dmesg.
+- **One fix after testing (module only; the rebuilt vmlinuz differs only in its build number, so it was not deployed):**
+  - The probe takes the firmware's VMAX as the ceiling, but stopping used to leave VMAX at the last strength played. So a reload (or a warm reboot, if the firmware does not reprogram the block) would have lowered the ceiling.
+  - Stopping now restores the firmware's VMAX.
+  - Tested on #46: after a 25 % buzz VMAX reads `0x24` again, a reload logs `vmax 2088 mV`, and a 100 % buzz gives 531 mg.
+- **The vibration motor works under Linux** (as a module, on the firmware's configuration).
+- **Not done yet:**
+  - The Android AIDL vibrator HAL, which #10 needs before it can close.
+  - The short-circuit and play interrupts (SID 3 `0xC0`, IRQs 0 and 1; unused in direct mode).
+  - Building it in once it has had more runtime.

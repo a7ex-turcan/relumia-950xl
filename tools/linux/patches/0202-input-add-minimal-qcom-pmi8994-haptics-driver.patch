@@ -1,0 +1,308 @@
+From: relumia-950xl
+Subject: [PATCH 0202] Input: add a minimal Qualcomm PMI8994 haptics driver
+
+The PMI8994's haptics block (SID 3, 0xC000) drives the Lumia 950 XL's
+vibration motor; mainline has no driver for it. This one is an input
+force-feedback (rumble) device in direct mode. It keeps the motor
+configuration the boot firmware left in the registers (on cityman, read
+back live: an ERM, square wave, 5715 us rate, 739 kHz PWM, VMAX 2088 mV). It only sets VMAX, scaled by the effect's magnitude and never
+above the firmware's value, then EN_CTL and PLAY. The magnitude maps from
+an optional floor ("qcom,vmax-min-microvolt": the motor stalls below
+~900 mV) up to that value. Register layout from the downstream qpnp-haptic
+driver (msm-3.18). Stopping restores the firmware's VMAX, so a reload or a
+warm reboot reads the same limit.
+
+diff -urN a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -191,6 +191,18 @@
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pm8941-pwrkey.
+ 
++config INPUT_QCOM_PMI8994_HAPTICS
++	tristate "Qualcomm PMI8994 haptics"
++	depends on MFD_SPMI_PMIC || COMPILE_TEST
++	select INPUT_FF_MEMLESS
++	help
++	  Say Y to drive the vibration motor on the haptics block of the
++	  Qualcomm PMI8994 PMIC, as a force-feedback (rumble) input device.
++	  It keeps the motor configuration of the boot firmware.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called qcom-pmi8994-haptics.
++
+ config INPUT_PM8XXX_VIBRATOR
+ 	tristate "Qualcomm PM8XXX vibrator support"
+ 	depends on MFD_PM8XXX || MFD_SPMI_PMIC
+diff -urN a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -64,6 +64,7 @@
+ obj-$(CONFIG_INPUT_PCSPKR)		+= pcspkr.o
+ obj-$(CONFIG_INPUT_PM8941_PWRKEY)	+= pm8941-pwrkey.o
+ obj-$(CONFIG_INPUT_PM8XXX_VIBRATOR)	+= pm8xxx-vibrator.o
++obj-$(CONFIG_INPUT_QCOM_PMI8994_HAPTICS)	+= qcom-pmi8994-haptics.o
+ obj-$(CONFIG_INPUT_PMIC8XXX_PWRKEY)	+= pmic8xxx-pwrkey.o
+ obj-$(CONFIG_INPUT_POWERMATE)		+= powermate.o
+ obj-$(CONFIG_INPUT_PWM_BEEPER)		+= pwm-beeper.o
+diff -urN a/drivers/input/misc/qcom-pmi8994-haptics.c b/drivers/input/misc/qcom-pmi8994-haptics.c
+--- a/drivers/input/misc/qcom-pmi8994-haptics.c
++++ b/drivers/input/misc/qcom-pmi8994-haptics.c
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Minimal driver for the haptics block of the Qualcomm PMI8994 PMIC, as an input
++ * force-feedback (rumble) device. Written for the bring-up of the Lumia 950 XL (cityman).
++ *
++ * Register layout from the downstream qpnp-haptic driver (msm-3.18). The motor configuration
++ * (actuator type, wave shape, drive rate, PWM frequency, current limit, brake) stays as the boot
++ * firmware left it in the registers (on cityman, read back live: an ERM motor, square wave,
++ * direct mode, VMAX 2088 mV). The driver only sets VMAX, the drive amplitude, never above the
++ * firmware's value (or "qcom,vmax-microvolt" if that is lower), then plays in direct mode:
++ * EN_CTL bit 7 on, PLAY bit 7 on; to stop, PLAY
++ * off, a wait while the block reports busy, EN_CTL off, VMAX back to the firmware's value
++ * (so a reload or a warm reboot reads the same limit). The effect's magnitude maps linearly
++ * from "qcom,vmax-min-microvolt" (the smallest non-zero magnitude; default one 116 mV step)
++ * up to that limit: an ERM motor does not start below some voltage.
++ */
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/input.h>
++#include <linux/kernel.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++#include <linux/workqueue.h>
++
++#define HAP_STATUS		0x0a
++#define HAP_STATUS_BUSY		BIT(1)
++#define HAP_EN_CTL		0x46
++#define HAP_EN_BIT		BIT(7)
++#define HAP_CFG1		0x4c	/* bit 0: 1 = ERM, 0 = LRA */
++#define HAP_CFG2		0x4d	/* bit 0: 1 = square, 0 = sine */
++#define HAP_SEL			0x4e
++#define HAP_SEL_SOURCE		GENMASK(5, 4)	/* 0 = direct */
++#define HAP_VMAX		0x51
++#define HAP_VMAX_CODE		GENMASK(5, 1)	/* 116 mV steps */
++#define HAP_VMAX_STEP_UV	116000
++#define HAP_RATE_CFG1		0x54
++#define HAP_RATE_CFG2		0x55
++#define HAP_RATE_STEP_US	5
++#define HAP_INT_PWM		0x56
++#define HAP_PLAY		0x70
++#define HAP_PLAY_BIT		BIT(7)
++
++struct pmi8994_haptics {
++	struct device *dev;
++	struct regmap *regmap;
++	struct input_dev *input;
++	struct work_struct work;
++	u32 base;
++	unsigned int vmax_limit;	/* VMAX code, 1..31 */
++	unsigned int vmax_min;		/* VMAX code for the smallest magnitude */
++	unsigned int vmax_fw;		/* VMAX register as the firmware left it */
++	unsigned int rate_us;
++	u16 level;			/* requested magnitude, 0 = off */
++	bool playing;
++};
++
++static int hap_read(struct pmi8994_haptics *hap, unsigned int reg, unsigned int *val)
++{
++	return regmap_read(hap->regmap, hap->base + reg, val);
++}
++
++static int hap_write(struct pmi8994_haptics *hap, unsigned int reg, unsigned int val)
++{
++	return regmap_write(hap->regmap, hap->base + reg, val);
++}
++
++static void pmi8994_haptics_stop(struct pmi8994_haptics *hap)
++{
++	unsigned int sts;
++
++	hap_write(hap, HAP_PLAY, 0);
++	if (!hap_read(hap, HAP_STATUS, &sts) && (sts & HAP_STATUS_BUSY))
++		usleep_range(4 * hap->rate_us, 4 * hap->rate_us + 100);
++	hap_write(hap, HAP_EN_CTL, 0);
++	hap_write(hap, HAP_VMAX, hap->vmax_fw);
++	hap->playing = false;
++}
++
++static void pmi8994_haptics_work(struct work_struct *work)
++{
++	struct pmi8994_haptics *hap = container_of(work, struct pmi8994_haptics, work);
++	u16 level = READ_ONCE(hap->level);
++	unsigned int code;
++	int ret;
++
++	if (!level) {
++		if (hap->playing)
++			pmi8994_haptics_stop(hap);
++		return;
++	}
++
++	code = hap->vmax_min + (hap->vmax_limit - hap->vmax_min) * (level - 1) / 0xfffe;
++	ret = regmap_update_bits(hap->regmap, hap->base + HAP_VMAX, HAP_VMAX_CODE,
++				 FIELD_PREP(HAP_VMAX_CODE, code));
++	if (ret)
++		goto err;
++
++	if (!hap->playing) {
++		ret = hap_write(hap, HAP_EN_CTL, HAP_EN_BIT);
++		if (ret)
++			goto err;
++		ret = hap_write(hap, HAP_PLAY, HAP_PLAY_BIT);
++		if (ret)
++			goto err;
++		hap->playing = true;
++	}
++	return;
++
++err:
++	dev_err(hap->dev, "failed to start: %d\n", ret);
++	pmi8994_haptics_stop(hap);
++}
++
++static int pmi8994_haptics_play(struct input_dev *input, void *data, struct ff_effect *effect)
++{
++	struct pmi8994_haptics *hap = input_get_drvdata(input);
++	u16 level = max(effect->u.rumble.strong_magnitude, effect->u.rumble.weak_magnitude);
++
++	WRITE_ONCE(hap->level, level);
++	schedule_work(&hap->work);
++
++	return 0;
++}
++
++static void pmi8994_haptics_close(struct input_dev *input)
++{
++	struct pmi8994_haptics *hap = input_get_drvdata(input);
++
++	WRITE_ONCE(hap->level, 0);
++	cancel_work_sync(&hap->work);
++	if (hap->playing)
++		pmi8994_haptics_stop(hap);
++}
++
++static int pmi8994_haptics_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pmi8994_haptics *hap;
++	unsigned int cfg1, cfg2, sel, vmax, rate1, rate2, pwm;
++	u32 limit_uv;
++	int ret;
++
++	hap = devm_kzalloc(dev, sizeof(*hap), GFP_KERNEL);
++	if (!hap)
++		return -ENOMEM;
++	hap->dev = dev;
++
++	hap->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!hap->regmap)
++		return dev_err_probe(dev, -ENODEV, "no regmap\n");
++
++	ret = device_property_read_u32(dev, "reg", &hap->base);
++	if (ret)
++		return dev_err_probe(dev, ret, "no reg\n");
++
++	ret = hap_read(hap, HAP_CFG1, &cfg1) ?: hap_read(hap, HAP_CFG2, &cfg2) ?:
++	      hap_read(hap, HAP_SEL, &sel) ?: hap_read(hap, HAP_VMAX, &vmax) ?:
++	      hap_read(hap, HAP_RATE_CFG1, &rate1) ?: hap_read(hap, HAP_RATE_CFG2, &rate2) ?:
++	      hap_read(hap, HAP_INT_PWM, &pwm);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read the configuration\n");
++
++	hap->vmax_fw = vmax;
++	hap->rate_us = (((rate2 & 0x0f) << 8) | rate1) * HAP_RATE_STEP_US;
++	hap->vmax_limit = FIELD_GET(HAP_VMAX_CODE, vmax);
++	if (!device_property_read_u32(dev, "qcom,vmax-microvolt", &limit_uv)) {
++		unsigned int dt = limit_uv / HAP_VMAX_STEP_UV;
++
++		if (!hap->vmax_limit || dt < hap->vmax_limit)
++			hap->vmax_limit = dt;
++	}
++	hap->vmax_limit = min(hap->vmax_limit, (unsigned int)FIELD_MAX(HAP_VMAX_CODE));
++	hap->vmax_min = 1;
++	if (!device_property_read_u32(dev, "qcom,vmax-min-microvolt", &limit_uv))
++		hap->vmax_min = clamp(limit_uv / HAP_VMAX_STEP_UV, 1U, hap->vmax_limit ?: 1U);
++
++	dev_info(dev, "firmware setup: %s, %s wave, source %lu, vmax %u mV, rate %u us, pwm %u; range %u-%u mV\n",
++		 cfg1 & BIT(0) ? "ERM" : "LRA", cfg2 & BIT(0) ? "square" : "sine",
++		 FIELD_GET(HAP_SEL_SOURCE, sel), (unsigned int)FIELD_GET(HAP_VMAX_CODE, vmax) * 116,
++		 hap->rate_us, pwm & 3, hap->vmax_min * 116, hap->vmax_limit * 116);
++
++	if (!hap->vmax_limit || !hap->rate_us)
++		return dev_err_probe(dev, -ENODEV, "not configured by the firmware\n");
++	if (FIELD_GET(HAP_SEL_SOURCE, sel))
++		return dev_err_probe(dev, -ENODEV, "not in direct mode\n");
++
++	/* Off until asked */
++	hap_write(hap, HAP_PLAY, 0);
++	hap_write(hap, HAP_EN_CTL, 0);
++
++	INIT_WORK(&hap->work, pmi8994_haptics_work);
++
++	hap->input = devm_input_allocate_device(dev);
++	if (!hap->input)
++		return -ENOMEM;
++
++	hap->input->name = "pmi8994-haptics";
++	hap->input->id.bustype = BUS_HOST;
++	hap->input->close = pmi8994_haptics_close;
++	input_set_drvdata(hap->input, hap);
++	input_set_capability(hap->input, EV_FF, FF_RUMBLE);
++
++	ret = input_ff_create_memless(hap->input, NULL, pmi8994_haptics_play);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to create force feedback\n");
++
++	platform_set_drvdata(pdev, hap);
++
++	return input_register_device(hap->input);
++}
++
++static void pmi8994_haptics_remove(struct platform_device *pdev)
++{
++	struct pmi8994_haptics *hap = platform_get_drvdata(pdev);
++
++	WRITE_ONCE(hap->level, 0);
++	cancel_work_sync(&hap->work);
++	if (hap->playing)
++		pmi8994_haptics_stop(hap);
++}
++
++static int pmi8994_haptics_suspend(struct device *dev)
++{
++	struct pmi8994_haptics *hap = dev_get_drvdata(dev);
++
++	cancel_work_sync(&hap->work);
++	if (hap->playing)
++		pmi8994_haptics_stop(hap);
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(pmi8994_haptics_pm_ops, pmi8994_haptics_suspend, NULL);
++
++static const struct of_device_id pmi8994_haptics_of_match[] = {
++	{ .compatible = "qcom,pmi8994-haptics" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi8994_haptics_of_match);
++
++static struct platform_driver pmi8994_haptics_driver = {
++	.probe = pmi8994_haptics_probe,
++	.remove = pmi8994_haptics_remove,
++	.driver = {
++		.name = "qcom-pmi8994-haptics",
++		.of_match_table = pmi8994_haptics_of_match,
++		.pm = pm_sleep_ptr(&pmi8994_haptics_pm_ops),
++	},
++};
++module_platform_driver(pmi8994_haptics_driver);
++
++MODULE_DESCRIPTION("Qualcomm PMI8994 haptics (direct mode, force feedback)");
++MODULE_LICENSE("GPL");
