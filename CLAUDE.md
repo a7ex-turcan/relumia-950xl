@@ -89,6 +89,7 @@ This repository is authorized low-level bring-up of the owner's own Lumia 950 XL
 ## This PC & Tooling
 
 - **OS:** Windows 11 with PowerShell (`pwsh`), Git Bash, Python 3.12, Docker, and WSL2.
+- **Long jobs:** for long or background jobs, show progress with the progress tool (`mcp__job-progress__progress`): point watch at the output file if the job prints counts, or report the figures as you learn them.
 - **Python venv:** create local `.venv` per [tools/README.md](tools/README.md) (`comtypes` for `tools/mtp_info.py`, `opencv-python-headless` for `tools/cam.py`).
 - **Webcam:** `tools/cam.py` saves frames into `captures/` (ignored) and always restores auto-exposure on exit (`Cam.close()`). Look at one whole frame before relying on crops.
 - **Git Bash note:** write scripts as files, not shell heredocs (Git Bash mangles backslashes in heredocs); prefix Linux phone paths with `MSYS_NO_PATHCONV=1`.
