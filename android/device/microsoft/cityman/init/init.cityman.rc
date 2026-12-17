@@ -10,11 +10,12 @@ on early-init
     # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
     # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs-data)
     write /proc/sys/kernel/printk_devkmsg on
-    # The PM8994 PON watchdog, as early as /vendor allows. When something armed it before this
-    # kernel (the Linux shell's feeder, before a kexec), the driver finds it running and the
-    # kernel feeds it (WATCHDOG_HANDLE_BOOT_ENABLED, no open timeout) until userspace opens it, so
-    # a kernel hang resets the phone; with patch 0014 a panic does too, in about a second
-    exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules pm8916_wdt
+    # The PM8994 PON watchdog (pm8916_wdt) is built into the kernel: when something armed it
+    # before this kernel (the Linux shell's feeder, before a kexec), the driver finds it running
+    # and the kernel feeds it (WATCHDOG_HANDLE_BOOT_ENABLED) until userspace opens it, from first
+    # stage on, so a kernel hang resets the phone; with patch 0014 a panic does too, in about a
+    # second. watchdog.open_timeout=<s> on the command line ends that feeding after <s> seconds
+    # (a dead man's switch for unattended tests: tools/phone/kexec-android.sh)
 
 on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);

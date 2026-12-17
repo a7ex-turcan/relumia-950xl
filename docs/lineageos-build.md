@@ -113,6 +113,12 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
   - No recovery ramdisk yet.
   - `make-boot-files.sh` puts everything into `~/android-boot` in the distro: the raw `super.img`
     (sha `9862d08b…`, 1.2 GB on disk), the XBOOTLDR files and the loader entry.
+- **17 Dec 04:4x: kernel #95** (ANDROID=1): `pm8916_wdt` built in, since Android's first stage
+  has no `/vendor` to load it from and a kexec hands over an armed PMIC watchdog. It also has the
+  ARMv8 crypto options and patch 0041 (the EFI screen_info table survives kexec, so a kexec'd
+  kernel has efifb). `modules.load` and `init.cityman.rc` no longer load it, and
+  `build-day1-efi.sh` now collects only the modules in `modules.order` (a driver that went
+  built-in left its old `.ko` behind).
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the

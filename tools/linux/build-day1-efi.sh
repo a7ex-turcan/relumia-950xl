@@ -134,7 +134,11 @@ if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
 	echo "=== 3b. Compiling modules ==="
 	make -C "$SRC" O="$BUILD/kbuild" -j"$JOBS" modules
 	mkdir -p "$OUT/modules"
-	find "$BUILD/kbuild" -name '*.ko' -exec cp {} "$OUT/modules/" \;
+	# only what this config builds (modules.order): a driver that went built-in leaves its old .ko
+	# in the build dir (pm8916_wdt, 17 Dec)
+	sed 's/\.k\?o$/.ko/' "$BUILD/kbuild/modules.order" | while read -r m; do
+		cp "$BUILD/kbuild/$m" "$OUT/modules/"
+	done
 	# Out-of-tree tool modules (tools/phone/kmod/*), built in a scratch copy against this kernel
 	for d in "$REPO"/tools/phone/kmod/*/; do
 		[ -f "$d/Makefile" ] || continue

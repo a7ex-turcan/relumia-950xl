@@ -13,9 +13,14 @@
 #   sh kexec-android.sh load   load the kernel and check everything; changes nothing else
 #   sh kexec-android.sh go     load, then hand over: the charger back to the firmware's 500 mA, the
 #                              PMIC watchdog re-armed at its 127 s maximum, sync, kexec -e
-# After the jump the old kernel is gone: Android's kernel feeds the PMIC watchdog once pm8916_wdt
-# is loaded (init.cityman.rc, early-init) and a panic bites it (patch 0014), so a hang or a panic
-# resets the phone into the Linux shell. The command line adds oops=panic for the bring-up.
+#   OPEN_TIMEOUT=<s>           (default 300) the dead man's switch: Android's kernel feeds a running
+#                              watchdog for <s> seconds unless userspace opens it. Android's
+#                              watchdogd opens one of the two, so the other one resets the phone
+#                              <s> seconds into the boot, whatever Android does. 0: no switch.
+# After the jump the old kernel is gone. Android's kernel (#95 on) has pm8916_wdt and qcom_wdt built
+# in: both find their watchdog running and feed it from their probe on, and a panic bites the PMIC
+# one (patch 0014), so a hang or a panic resets the phone into the Linux shell. The command line
+# adds oops=panic for the bring-up.
 A=/tmp/alt/android
 die() { echo "!! $*"; exit 1; }
 [ -x /tmp/alt/sbin/kexec ] || [ -x /tmp/alt/usr/sbin/kexec ] || die "no kexec in /tmp/alt"
@@ -28,6 +33,8 @@ done
 # nothing that the new kernel must initialize first may be up already
 for m in msm ath10k_pci; do grep -q "^$m " /proc/modules && die "$m is loaded: reboot, session-up only, then this"; done
 CMD="$(cat $A/cmdline.txt) oops=panic"
+OPEN_TIMEOUT=${OPEN_TIMEOUT:-300}
+[ "$OPEN_TIMEOUT" -gt 0 ] && CMD="$CMD watchdog.open_timeout=$OPEN_TIMEOUT"
 echo "kernel  $(sha256sum $A/Image | cut -c1-16) $(wc -c < $A/Image) B"
 echo "ramdisk $(sha256sum $A/ramdisk.img | cut -c1-16) $(wc -c < $A/ramdisk.img) B"
 echo "cmdline $CMD"
