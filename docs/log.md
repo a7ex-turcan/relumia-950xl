@@ -1728,3 +1728,18 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - Added to `cityman_day1.config`: the Cortex-A53 errata workarounds 819472, 824069, 826319 and 827319.
   - The rest is errata for other CPUs, ARMv8.1+ features, HID/mouse drivers, and the tick/preemption choices made on purpose.
 - The new desk camera (C920, 1080p, owner, ~11:09) frames only the 950 XL, at an angle. `out/cam-crop.py` straightens the screen: line structure and some words are readable.
+
+## 17 Dec 2026, 11:2x–11:37: kernel #97 gets Android to post-fs-data; /data is never mounted (#8)
+
+- Android kernel #97 (`Image` `ac297a1d…`): `BLK_DEV_WRITE_MOUNTED` and the other default-on options above.
+- 11:34 the logwrap ramdisk (`c6400e24…`, built from the committed `tools/lineage/logwrap`) with #97 and the current `super`, loaded from #93 (battery 96 %). 11:35:01 go. The boot manager showed at 11:35:54; #93 was back by ~11:37 (POFF `0x02`). Session-up, then the log from xbootldr: `out/android-logs/boot97.txt`, 84 snapshots, to uptime 24.3 s.
+- The new desk camera read the console directly (frame at 11:35:42, uptime ~22.6 s), and the log agrees with it:
+  - `apexd-bootstrap: Activated 9 packages`: the #97 fix works.
+  - Every vendor module fails with "Exec format error": they were built for #96. Expected; the next Lineage build carries the new kernel's modules.
+  - `post-fs-data`: every `mkdir /data/...` fails with "Read-only file system". vold cannot prepare `/data/data`, and `init_user0` fails ("reboot suppressed").
+  - 24.18 s: `bpfloader` exits 1, and its `reboot_on_failure` reboots the phone (`reboot,netbpfload-missing`). The loader is in the tethering APEX, which is compressed (`.capex`) and has to be decompressed into `/data` first.
+- Cause of both: `init.cityman.rc` never runs `mount_all`. First stage mounts only the `first_stage_mount` entries, and nothing mounted `userdata` afterwards. Fix: `on fs` `mount_all … --early` and `on late-fs` `mount_all … --late`.
+- `/data` will be formatted at the first boot (`formattable`, f2fs). Because `emulated_storage.mk` sets `external_storage.casefold.enabled`, fs_mgr runs `make_f2fs -O casefold -C utf8`, and f2fs cannot mount that without `CONFIG_UNICODE`, which was off.
+  - The kernel config starts from allnoconfig, while Lineage's fragments assume Android's GKI defconfig as their base.
+  - Compared with `kernel/mainline/configs/defconfigs/arm64/gki_defconfig`, 340 GKI options were missing, most of them hardware drivers or ACK-only.
+  - `android.config` now adds `UNICODE`, `F2FS_FS_COMPRESSION`, `BLK_INLINE_ENCRYPTION_FALLBACK`, `OVERLAY_FS`, `ANON_VMA_NAME`, `LRU_GEN` (on), `BLK_CGROUP_IOPRIO`, and netd's iptables matches and targets (kernel #98).

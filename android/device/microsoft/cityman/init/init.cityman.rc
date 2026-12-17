@@ -13,8 +13,8 @@ on early-init
     # ~0.9 s) the phone hung (17 Dec, #32).
     write /sys/module/phy_qcom_qmp_usb_msm8994/parameters/armed 1
     write /sys/bus/platform/drivers_probe f9200000.usb
-    # /dev/kmsg open to userspace writers (init's own log, cityman_klog below)
-    write /proc/sys/kernel/printk_devkmsg on
+    # (/dev/kmsg is open to userspace writers through printk.devkmsg=on on the command line, which
+    # also locks the sysctl)
     # The PM8994 PON watchdog (pm8916_wdt) is built into the kernel: when something armed it
     # before this kernel (the Linux shell's feeder, before a kexec), the driver finds it running
     # and the kernel feeds it (WATCHDOG_HANDLE_BOOT_ENABLED) until userspace opens it, from first
@@ -28,6 +28,17 @@ on early-init
     mkdir /metadata/cityman 0770 root system
     copy /metadata/cityman/kmsg.txt /metadata/cityman/kmsg-prev.txt
     start cityman_klog
+
+# The fstab entries first stage left: the rest now (xbootldr, nofail: the read-only root has no
+# /xbootldr to mount it on yet), /data at late-fs. userdata is
+# "formattable", so the first boot formats it (f2fs, casefolded). Without these, /data stayed the
+# read-only directory in /system, and the boot stopped at post-fs-data (init_user0) and at
+# netbpfload, whose tethering APEX is compressed and is decompressed into /data (17 Dec, #8)
+on fs
+    mount_all /vendor/etc/fstab.${ro.hardware} --early
+
+on late-fs
+    mount_all /vendor/etc/fstab.${ro.hardware} --late
 
 on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
@@ -44,6 +55,7 @@ on property:sys.boot_completed=1
 # and off in suspend: the PMIC watchdog above is the reliable one
 service watchdogd /system/bin/watchdogd 10 20
     class core
+    user root
     oneshot
     seclabel u:r:watchdogd:s0
 
