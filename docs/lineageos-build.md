@@ -102,7 +102,7 @@ Each boot:
 | Check and load | `sh /tmp/t/kexec-android.sh load` |
 | Jump (desk camera running: `out/cam-seq.py`) | `sh /tmp/t/kexec-android.sh go` (`OPEN_TIMEOUT=0` to keep it running) |
 | adb | `vendor/platform-tools/adb.exe -s cityman950xl …` (never bare: the Lumia 830 used Google's USB IDs too) |
-| After a reset | `bash tools/session-up.sh`; Android's kernel log (from post-fs-data on, to ~5 s before the reset: ext4's commit interval) is `cityman/kmsg.txt` on `metadata` (`mount -o ro /dev/mmcblk1p43 /mnt`; unmount before any write_block) |
+| After a reset | `bash tools/session-up.sh`, then `sh /tmp/t/android-log.sh` (push it first) and `pull.py /tmp/android-kmsg.txt out/android-logs/`: Android's kernel log from early-init on, up to ~5 s before the reset (ext4's commit interval), off `metadata` |
 
 ## Status
 
