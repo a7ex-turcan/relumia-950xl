@@ -1,5 +1,13 @@
 # Lumia 950 XL (cityman)
 
+# Lineage's common mainline setup: the USB configfs gadget (init.mainline.usb.rc: g1, FunctionFS
+# for adb/MTP, then sys.usb.configfs=2, which starts the USB gadget HAL from its APEX) and the Wi-Fi
+# directories. Device rc files must import it: init itself reads only hw/init.${ro.hardware}.rc.
+# Without it, init.usb.rc took the legacy android_usb path (sys.usb.configfs=0) and the gadget HAL
+# never started, so adbd ran with no USB function (17 Dec, #8). init.mainline.qcom.rc is left out:
+# it also starts the remoteprocs (modem, DSPs), not tried on MSM8994 yet (#18).
+import /vendor/etc/init/hw/init.mainline.rc
+
 on early-init
     # Shared memory through memfd: mainline 6.12 has neither /dev/ashmem nor the memfd_class
     # SELinux capability, so libcutils would fall back to ashmem, which is not there

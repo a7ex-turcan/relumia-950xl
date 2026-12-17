@@ -1756,3 +1756,28 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - The relumia-build ext4 replayed its journal cleanly (no errors). Files had been written up to 10:52:58 UTC, so little or nothing was lost. To be safe, I deleted the outputs written in the build's last three minutes and the empty ones from the ten before (11,007 files), so they are rebuilt.
 - 13:54 the build resumed more gently, at the owner's request (relayed by isos): `-j8` instead of 12, `nice 10`, and `ionice -c3`, now the defaults in `build-limited.sh`.
   - The WSL kernel's disks use the `none` scheduler, which ignores I/O priorities, and it has no blk-throttle (cgroup v1, no `BLK_DEV_THROTTLING`). Only the lower `-j` lowers the write rate.
+- Build 10 completed in 45:12 at `-j8`, with no freeze. `super.img` raw `621558da…`; ramdisk unchanged (`64944289…`); logwrap ramdisk rebuilt (`57042378…`).
+
+## 17 Dec 2026, 14:4x: super written with build 10 (#8)
+
+- `write_block.py super '\\wsl.localhost\relumia-build\home\builder\android-boot\super.img'` from #93 (uptime ~2.8 h, battery 96 %).
+- 14:43:09–14:52:55: 6,442,450,944 B; **sha256 on the PC, streamed and read back: `621558da…`**. Battery afterwards 94 %, 45.2 °C.
+
+## 17 Dec 2026, 14:56: kernel #98 + build 10: Android reaches system_server and the boot animation, then a GPU hang resets it (#8, #9)
+
+- 14:55 the logwrap ramdisk (`57042378…`) with #98 (`d7bd8386…`), loaded from #93 (battery 94 %, 44 °C). 14:56:41 go. The owner moved the desk camera away for a while at ~14:57.
+- **The owner saw the LineageOS boot animation for a moment.** The boot manager showed at 14:59:05, and #93 was back at 14:59:37 (POFF `0x02`). Log: `out/android-logs/boot98.txt`, to uptime 109 s.
+- How far it got:
+  - 16 s: `/data` formatted (`make_f2fs`, casefold) and mounted (f2fs) at 17.5 s.
+  - 12 s: msm, panel and GPU microcode loaded, fbcon on the msm framebuffer. 70 s: Wi-Fi firmware (ath10k) loaded.
+  - 54–59 s: apexd decompressed the compressed APEXes (adbd, tethering, …). netbpfload passed.
+  - 71–74 s: healthd (battery 94 %, 45.2 °C), watchdogd, adbd and `system_server` (pid 716) started. 82 s: SurfaceFlinger, then `bootanim`.
+- **82.0 s on: GPU SMMU faults** (`*** fault: iova=16d2000`, then …`2040`, later random addresses; 30 printed, rate-limited). The first one is at a low GPU address, 7 MB above the address space's 16 MB base.
+- **108.8 s: `hangcheck detected gpu lockup`, 109.0 s `hangcheck recover!`, then the reset (`0x02`).** Patch 0030 already keeps the crash-state capture out of the SMMU, VMIDMT and XPU. A full recovery after that fix was never seen on Linux, so recovery itself is still open.
+- **No adb on USB:** `sys.usb.configfs=0`, so init took the legacy `android_usb` path, and `IUsbGadget/default` was never found.
+  - Lineage's `init.mainline.rc` imports `init.mainline.usb.rc`: the configfs gadget, plus `sys.usb.configfs=2`, which starts the gadget HAL in its APEX. Both are built into `/vendor/etc/init/hw/`, but nothing imported them, because init reads only `hw/init.${ro.hardware}.rc` from there.
+  - `init.cityman.rc` now imports `init.mainline.rc`. `init.mainline.qcom.rc` is left out because it would also start the remoteprocs (#18).
+- **Charger, after the reset:** the limits read 300 mA / 3600 mV (the minimum codes of `FCC_CFG` and `VFLOAT_CFG`) instead of 2000 mA / 4350 mV, so the phone is not charging: -600 mA at idle, 91 %, 42.7 °C at 15:05.
+  - Nothing on the Android side writes them: the kernel has no charger driver, the FG driver has no write path for them, and healthd only reads.
+  - After the 11:37 reset (battery ~40 °C) the limits were normal. The firmware that runs at every reset most likely chose them for a 45 °C battery (*not verified*).
+  - Not written by me (charger rule). Next: a reset with the battery below 40 °C, then read them again. If they stay low, W10M charges it.
