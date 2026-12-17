@@ -27,5 +27,5 @@ echo "A: $CMD_A"
 echo "B: $CMD_B"
 for f in $(ls -tr out/fps/"$NAME"-[AB][0-9]*-*.txt | tail -$((2 * ROUNDS))); do
 	echo "${f#out/fps/}"
-	grep -E '^== |Janky frames|50th|90th|fps while|launch: sum|battery:|^after' "$f" | sed -E 's/intervals:.*//; s/^after: (.{0,150}).*/  after: \1/'
+	grep -E '^== |Janky frames|50th|90th|fps while|launch: sum|battery:|clocks:|display:|^after' "$f" | sed -E 's/intervals:.*//; s/^after: (.{0,150}).*/  after: \1/'
 done

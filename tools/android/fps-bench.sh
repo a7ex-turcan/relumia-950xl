@@ -34,6 +34,18 @@ pwr_end() {
 		if (!n0++ || v < vmin) vmin = v; if (!n1++ || i < imin) imin = i }
 		END { if (n) printf "  battery: %d samples, voltage mean %d mV, lowest %d mV; current mean %d mA, most drawn %d mA\n", n, sv / n, vmin, si / n, imin }'
 }
+# time at each rate: the GPU (devfreq trans_stat, ms) and both CPU clusters (cpufreq time_in_state,
+# 10 ms units), as "<unit> <rate> <time>" lines; tis_mean turns two snapshots into the mean rate of each
+tis() {
+	sh_ 'awk "/^[ *]*[0-9]+:/ { gsub(/[*:]/, \"\"); print \"gpu\", \$1 / 1000000, \$NF }" /sys/class/devfreq/fdb00000.gpu/trans_stat
+	     awk "{ print \"a53\", \$1 / 1000, \$2 * 10 }" /sys/devices/system/cpu/cpufreq/policy0/stats/time_in_state
+	     awk "{ print \"a57\", \$1 / 1000, \$2 * 10 }" /sys/devices/system/cpu/cpufreq/policy4/stats/time_in_state'
+}
+tis_mean() { # before-file after-file
+	awk 'NR == FNR { b[$1 " " $2] = $3; next } { d = $3 - b[$1 " " $2]; t[$1] += d; f[$1] += d * $2 }
+		END { printf "  clocks: mean GPU %d MHz, A53 %d MHz, A57 %d MHz (time-weighted, idle included)\n",
+			t["gpu"] ? f["gpu"] / t["gpu"] : 0, t["a53"] ? f["a53"] / t["a53"] : 0, t["a57"] ? f["a57"] / t["a57"] : 0 }' "$1" "$2"
+}
 fling() { # x y1 y2 ms
 	sh_ "input swipe $1 $2 $1 $3 $4"
 }
@@ -41,6 +53,8 @@ scenario() {
 	local name=$1 pkg=$2
 	echo "== $name ($pkg)"
 	sh_ "dumpsys gfxinfo $pkg reset >/dev/null; dumpsys SurfaceFlinger --timestats -clear -enable >/dev/null"
+	tis > out/fps/.tis0
+	local pp0; pp0=$(sh_ 'dmesg | grep -c "pp done time out"')
 	pwr_start
 	case $name in
 	settings)
@@ -62,6 +76,11 @@ scenario() {
 	esac
 	sleep 1
 	pwr_end
+	tis > out/fps/.tis1
+	tis_mean out/fps/.tis0 out/fps/.tis1
+	# the display engine's 50 ms waits for a command-mode transfer that did not finish (rate-limited
+	# message, so a lower bound)
+	echo "  display: $(( $(sh_ 'dmesg | grep -c "pp done time out"') - pp0 )) pp-done timeouts (50 ms each)"
 	sh_ "dumpsys gfxinfo $pkg" | grep -E '^(Total frames rendered|Janky frames|[0-9]+th percentile|Number Missed Vsync|Number High input latency|Number Slow UI thread|Number Slow bitmap uploads|Number Slow issue draw commands|Number Frame deadline missed)' | sed 's/^/  hwui: /'
 	sh_ 'dumpsys SurfaceFlinger --timestats -dump' | grep -E '^(totalFrames|missedFrames|clientCompositionFrames|displayOnTime|averageFrameDuration|averageRenderEngineTiming|refreshRateSwitches|compositionStrategyChanges)' | sed 's/^/  sf: /'
 	# the display's frame rate while it animates: SurfaceFlinger's first (global) present-to-present
