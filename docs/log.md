@@ -1666,3 +1666,10 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - The same set-up without the parameter worked at 04:37 and 04:48: the initramfs arms the PHY at ~3.9 s. With the parameter, the PHY starts in dwc3's first probe at ~0.93 s. Where it stops is unknown (no SD card for the initramfs log, and the camera cannot read the console at 1280×960). Filed as **#32**.
 - **For Android:** the parameter is off the command line. `init.cityman.rc` arms the PHY in `early-init` and re-probes dwc3, like the initramfs.
 - session-up after: battery 96 %.
+
+## 17 Dec 2026, 05:16–05:20: the USB3 PHY armed from userspace at ~1.3 s works (#32)
+
+- An overlay cpio on the shell's initramfs (`out/early-arm/`, not committed): a wrapper `/init` waits for the PHY's first "init held until armed", writes `armed` and `drivers_probe f9200000.usb`, logs the times to kmsg, and execs the original init. Kernel #95, kexec from #93, `watchdog.open_timeout=180`.
+- 05:16:02 go → **shell at 05:16:51 on #95, `super-speed`.** The log: held at 1.724 s (printk clock); `Run /init` at 1.726; the wrapper saw "held" at uptime 1.28, armed at 1.29; "init: regulators" at 1.798, then `up: rev=10000001 tcsr=00000001->00000001` at 1.871. The TCSR still holds 1 from the previous kernel; a normal boot reads 0 and writes 1.
+- So arming ~70 ms after the first hold, at the start of userspace, works. The hang in #32 comes from starting the PHY inside the initcall-phase probe (0.93 s, before `/init`), not from the time since boot. Android's early-init arming comes later than this, so it is safe on this evidence.
+- 05:19:49 the open timeout bit at uptime 179 (POFF `0x04`); #93 was back at 05:20:23. session-up done.
