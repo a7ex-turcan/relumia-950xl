@@ -10,6 +10,9 @@ runs from: [android-partitions.md](android-partitions.md). Started 17 Dec 2026.
   - It was made for the Lumia 830's LineageOS 21. The owner dropped Android on the 830 (17 Dec), and
     that tree (195 GB) and its ccache were deleted.
   - The distro and `D:\relumia-build\` stay: the 830's W10M scripts still run in it.
+- **Host packages beyond the 830's setup:** Mesa's Meson build needs Python modules that the build
+  does not bring: `apt-get install python3-mako python3-yaml python3-packaging python3-ply
+  python3-pycparser` (installed 17 Dec, after the first build failed on `mako`).
 - **Sources:** `/home/builder/cityman-24.0`. Shallow `repo` checkout of `lineage-24.0` plus the local
   manifest [tools/lineage/local_manifests/cityman.xml](../tools/lineage/local_manifests/cityman.xml).
   - The local manifest adds the mainline device projects, i.e. everything the `lineage.dependencies` of

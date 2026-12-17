@@ -67,19 +67,20 @@ PRODUCT_SOONG_NAMESPACES += \
 # devices and HALs, and Qualcomm's CAF HALs (the mainline trees do not use them). Modules kept here
 # that depend on skipped ones need ALLOW_MISSING_DEPENDENCIES=true (tools/lineage/build.sh sets it);
 # a namespace that kept files import cannot be skipped (hardware/google/interfaces), so their
-# importers go too, and neither can a team module that kept files name (Car's teams/ stays; the
-# longest matching prefix wins). tools/lineage/soong-ns-check.py checks a list before a run. The
-# power HAL is default-aidl, not perfmgr. Kept because product modules need them (the first build,
-# 17 Dec): platform_testing/libraries (SystemUI's motion values, Health Connect's annotations),
-# hardware/google/pixel (the mainline USB gadget HAL uses its usb library) and cuttlefish's APEX
-# keys (the non-secure KeyMint, Gatekeeper and StrongBox APEXes are signed with them)
+# importers go too, and neither can a team module that kept files name (the longest matching
+# prefix wins, so a subdirectory can stay). tools/lineage/soong-ns-check.py checks a list before a
+# run. The power HAL is default-aidl, not perfmgr. Kept because product modules need them (the first
+# builds, 17 Dec): platform_testing/libraries (SystemUI's motion values, Health Connect's
+# annotations), hardware/google/pixel (the mainline USB gadget HAL uses its usb library),
+# cuttlefish's APEX keys (the non-secure KeyMint, Gatekeeper and StrongBox APEXes are signed with
+# them), cts/libs/json (protologtool, which the framework build runs) and packages/services/Car
+# (the boot image's combined-removed-dex reads Car's removed APIs)
 PRODUCT_SOURCE_ROOT_DIRS += \
     -cts \
+    cts/libs/json \
     -platform_testing \
     platform_testing/libraries \
     -system/software_defined_vehicle \
-    -packages/services/Car \
-    packages/services/Car/teams \
     -device/google \
     device/google/cuttlefish/apex/keys \
     -hardware/google/pixel-sepolicy \
