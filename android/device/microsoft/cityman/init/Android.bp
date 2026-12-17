@@ -22,3 +22,9 @@ prebuilt_etc {
     src: "ueventd.cityman.rc",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-usb-heal.sh",
+    src: "cityman-usb-heal.sh",
+    vendor: true,
+}

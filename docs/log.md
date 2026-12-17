@@ -2060,3 +2060,33 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - 22:24:45 `adb reboot bootloader` → shell 22:25:46: 51 %, 44 °C. This boot the firmware set the charger to a 300 mA input, 2000 mA FCC and 4350 mV (#34: it picks them at reset). `chg-watch` holds 500 mA until ≤ 40 °C.
 - **22:26–22:32 build 20** (`6b7fba23…`), delta write against build 18, read back OK; `super-live.img` = build 20.
 - 22:33 charging in the shell (`out/wait-charge.sh`, to 60 %).
+
+## 17–18 Dec 2026, 22:35–00:25: builds 21–23, Android booted without USB (#38)
+
+- **Build 21** (`a0f0f0c0…`): `init.cityman.rc` floors and a boost by property, for measuring what a power HAL would give before writing one: `debug.cityman.a57_min`/`a53_min` (`scaling_min_freq`) and `debug.cityman.topapp_uclamp_min` (`/dev/cpuctl/top-app/cpu.uclamp.min`). 22:37:14–22:43:45 delta write, read back OK.
+- **Build 22** (`a2878134…`): `setprop debug.cityman.fw_restart 1` restarts SurfaceFlinger, and zygote with it (`surfaceflinger.rc`). SurfaceFlinger reads its `debug.sf.*` durations only as it starts, and `adb root` would take USB down. 22:47:28–22:53:58 delta write, read back OK; `super-live.img` = build 22.
+- Notes from the shell and the tree:
+  - schedutil's rate limit is **412 µs** (global `/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us`; transition latency 275 µs): not a factor.
+  - The vendor's Mesa is a meson `--buildtype=release` build.
+  - SystemUI, Settings and Launcher3 are preopted (odex/vdex in the image).
+  - **No power HAL ships**: no touch or launch boost, no ADPF hint sessions. LineageOS's `power-libperfmgr` is in the tree; the 830 wrote its own small HAL (a speed floor at a touch and while an app starts).
+  - SurfaceFlinger composed **no frame with the GPU** in any scenario (`clientCompositionFrames = 0`), so the 830's "earlyGl" duration gains do not apply here.
+  - drm_hwcomposer waits for the previous frame's present fence before each commit (`WaitLastFrame`). In command mode that fence signals at the end of the panel transfer, ~15 ms after kickoff.
+- 22:33–23:47 charged in the shell, 46 → 70 %. 1200 mA from 23:00, when the battery reached 40 °C: +710 to +740 mA, ~1 % every 2 min.
+- 23:47:44 `reboot.sh` did nothing: this shell had booted at 22:25, after I pushed the script, and `/tmp` is RAM. Pushed again; 23:52:10 `reboot.sh`.
+- **23:52 LineageOS (build 22) booted, but no USB device appeared on the PC.**
+  - Windows listed no `18D1`/`045E` device and no failed one.
+  - 23:59 the desk camera (`--exposure -6`, the office dark) showed the lock screen, "70 % • Charging".
+  - **Nobody was at the office, so the phone stays like this until someone restarts it.** It is on the charger with the screen on, at the 500 mA the firmware allows.
+  - The Linux shell's initramfs re-binds the gadget and alternates the HD3SS460 polarity every 30 s until a host enumerates it; Android's gadget HAL binds once and never retries.
+  - Filed **#38**.
+- **Build 23** (`363993bc…`, not written yet): **`cityman-usb-heal.sh`**, a vendor service started at `boot_completed`, which mirrors the shell's retry.
+  - It acts when a host is on VBUS (SDP/CDP), `sys.usb.config` is not `none`, and the UDC has been neither `configured` nor `suspended` for 30 s. Then it re-binds the UDC; every second re-bind first flips the polarity.
+  - It backs off to 120 s and logs to the kernel log.
+  - Tests: `setprop debug.cityman.usb_rebind 1` / `2`.
+  - The kernel-log copy (`cityman_klog`) now runs for the whole boot, at most 8 MiB.
+- `fps-bench.sh` prints `framestats.py`'s stage breakdown for every scenario, and `ab.sh` shows it.
+- Next, once the phone is reachable:
+  - Read `kmsg-prev.txt` for this boot's USB.
+  - Write build 23 and test both rebind switches.
+  - Then the A/B runs: stretch, `gpu_up`, floors and uclamp, SurfaceFlinger durations.

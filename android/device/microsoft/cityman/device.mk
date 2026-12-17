@@ -28,6 +28,7 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 
 # Init, fstab
 PRODUCT_PACKAGES += \
+    cityman-usb-heal.sh \
     fstab.cityman \
     fstab.cityman.ramdisk \
     init.cityman.rc \

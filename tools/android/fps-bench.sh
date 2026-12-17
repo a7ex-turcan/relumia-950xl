@@ -9,12 +9,14 @@
 #   launch    every launcher app started cold 3 times (am start -W -S): the median TotalTime of each and
 #             their sum (slow: ~2 min; not in the default)
 # For each: hwui's frame statistics of that app (dumpsys gfxinfo: frames, janky frames, percentiles)
+# and the stages of its last ~120 frames (tools/android/framestats.py)
 # and SurfaceFlinger's (dumpsys SurfaceFlinger --timestats: frames shown, missed, client composition,
 # present-to-present). Clocks and temperatures are sampled before and after, and the battery's voltage
 # and current every 0.5 s during each scenario (the lowest voltage and the highest discharge).
 set -u
 cd "$(dirname "$0")/../.."
 ADB="vendor/platform-tools/adb.exe -s cityman950xl"
+PY=.venv/Scripts/python; [ -x "$PY" ] || PY=python3
 LABEL=${1:-run}
 mkdir -p out/fps
 OUT=out/fps/$LABEL-$(date +%m%d-%H%M%S).txt
@@ -82,6 +84,9 @@ scenario() {
 	# message, so a lower bound)
 	echo "  display: $(( $(sh_ 'dmesg | grep -c "pp done time out"') - pp0 )) pp-done timeouts (50 ms each)"
 	sh_ "dumpsys gfxinfo $pkg" | grep -E '^(Total frames rendered|Janky frames|[0-9]+th percentile|Number Missed Vsync|Number High input latency|Number Slow UI thread|Number Slow bitmap uploads|Number Slow issue draw commands|Number Frame deadline missed)' | sed 's/^/  hwui: /'
+	# the stages of the last ~120 frames (UI thread, GL issue, GPU, ...): tools/android/framestats.py
+	sh_ "dumpsys gfxinfo $pkg framestats" | tr -d '\r' > "out/fps/.framestats"
+	"$PY" tools/android/framestats.py out/fps/.framestats | sed 's/^/  /'
 	sh_ 'dumpsys SurfaceFlinger --timestats -dump' | grep -E '^(totalFrames|missedFrames|clientCompositionFrames|displayOnTime|averageFrameDuration|averageRenderEngineTiming|refreshRateSwitches|compositionStrategyChanges)' | sed 's/^/  sf: /'
 	# the display's frame rate while it animates: SurfaceFlinger's first (global) present-to-present
 	# histogram, intervals under 100 ms only (longer ones are pauses between gestures)
