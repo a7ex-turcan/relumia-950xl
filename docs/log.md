@@ -1828,3 +1828,9 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - Screen timeout set to 5 min (`settings put system screen_off_timeout 300000`).
 - Input devices: touch, power key, volume (resin + gpio-keys), hall sensor, haptics.
 - At ~200 s: Android shows USB powered and charging (75 %, 50.5 °C). CPUs 75–87 °C, mostly the first boot's media scan (102 % CPU) and the setup wizard.
+- **~16:02: the phone reset out of Android** (no adb, UEFI bootstrap on the camera, Linux #93 back 16:03:26). POFF **`0x04`** (PMIC watchdog).
+  - The logwrap log (to 276 s) shows nothing wrong.
+  - This was the dead man's switch built into `kexec-android.sh`: `watchdog.open_timeout=300`, while watchdogd opens only one of the two watchdogs. The other resets the phone ~300 s into the boot.
+  - At 276 s healthd read the battery at 51.5 °C and −1.4 A: the USB input stays at the firmware's 500 mA in Android (the go step hands the charger back), so heavy first-boot load drains it.
+  - After this warm reset: 950 mA / 4180 mV.
+- **16:06:17 kexec again with `OPEN_TIMEOUT=0`** (no switch; the kernel keeps feeding the second watchdog, so a kernel hang or a panic still resets the phone). adb at 16:07:29. **`boot_completed` within ~95 s** (the first boot's work is done; settings kept on /data). Screen awake. Battery 73 %, 50.2 °C; CPUs 75–84 °C with the setup wizard idle at 31 % CPU.
