@@ -76,6 +76,34 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
 - **Bring-up aids:** SELinux permissive; adb on from the first boot; `panic=5`.
   - The kernel log is copied to `/metadata/cityman/kmsg.txt` (and the previous boot's to `kmsg-prev.txt`), because RAM does not survive a reset on this phone.
 
+## First boot: kexec from the Linux shell
+
+Until XBOOTLDR boots it (#29), Android starts by kexec from the Linux shell (kernel #92 or later,
+`CONFIG_KEXEC`; #93 or later keeps the EFI framebuffer for it, patch 0041). Every step is RAM-only
+apart from the partitions and `super`. A bad boot comes back on its own: Android's kernel feeds
+the PMIC watchdog only for `watchdog.open_timeout` (300 s by default), and the reset boots the
+Linux shell (the boot menu's default).
+
+Once, after a W10M boot check (the owner picks Windows Loader: W10M starts, keeps its data, charges):
+
+| Step | Command |
+|---|---|
+| Fresh boot, session-up only (no display-up/gpu-up: #25) | `bash tools/session-up.sh` |
+| Tools chroot | `push.py tools/phone/alt.sh tools/phone/android-parts.sh tools/phone/kexec-android.sh vendor/alpine-tools/alpine-tools-arm64.tar.gz /tmp/t`, then unpack the tarball into `/tmp/alt` |
+| Partitions (pretend, then write) | `sh /tmp/t/android-parts.sh`, then `MODE=write sh /tmp/t/android-parts.sh` |
+| `super` (6 GiB raw, hashed both ends and read back) | `.venv/Scripts/python tools/write_block.py super '\\wsl.localhost\relumia-build\home\builder\android-boot\super.img'` |
+
+Each boot:
+
+| Step | Command |
+|---|---|
+| Fresh boot, session-up only | `bash tools/session-up.sh` |
+| Kernel, ramdisk, command line | `push.py out/android-kernel/Image out/android-boot/xbootldr/cityman/android/ramdisk.img out/android-boot/cmdline.txt /tmp/alt/android` |
+| Check and load | `sh /tmp/t/kexec-android.sh load` |
+| Jump (desk camera running: `out/cam-seq.py`) | `sh /tmp/t/kexec-android.sh go` (`OPEN_TIMEOUT=0` to keep it running) |
+| adb | `vendor/platform-tools/adb.exe -s cityman950xl …` (never bare: the Lumia 830 used Google's USB IDs too) |
+| After a reset | `bash tools/session-up.sh`; Android's kernel log (from post-fs-data on, to ~5 s before the reset: ext4's commit interval) is `cityman/kmsg.txt` on `metadata` (`mount -o ro /dev/mmcblk1p43 /mnt`; unmount before any write_block) |
+
 ## Status
 
 - 17 Dec: sync done; `lunch` resolves the device (msm8994 family, legacy, Mesa, drm_hwcomposer, AIDL

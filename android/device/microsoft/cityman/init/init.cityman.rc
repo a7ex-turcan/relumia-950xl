@@ -13,8 +13,7 @@ on early-init
     # ~0.9 s) the phone hung (17 Dec, #32).
     write /sys/module/phy_qcom_qmp_usb_msm8994/parameters/armed 1
     write /sys/bus/platform/drivers_probe f9200000.usb
-    # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
-    # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs-data)
+    # /dev/kmsg open to userspace writers (init's own log, cityman_klog below)
     write /proc/sys/kernel/printk_devkmsg on
     # The PM8994 PON watchdog (pm8916_wdt) is built into the kernel: when something armed it
     # before this kernel (the Linux shell's feeder, before a kexec), the driver finds it running
@@ -22,18 +21,19 @@ on early-init
     # stage on, so a kernel hang resets the phone; with patch 0014 a panic does too, in about a
     # second. watchdog.open_timeout=<s> on the command line ends that feeding after <s> seconds
     # (a dead man's switch for unattended tests: tools/phone/kexec-android.sh)
+    # The kernel log, for bring-up: RAM does not survive a reset on this phone (no pstore).
+    # /metadata is mounted in the first stage, so the copy starts here, before modules, SELinux
+    # contexts or /data can go wrong; /dev/kmsg replays the log from the start of the boot.
+    # Keep the previous boot's log, then log this one.
+    mkdir /metadata/cityman 0770 root system
+    copy /metadata/cityman/kmsg.txt /metadata/cityman/kmsg-prev.txt
+    start cityman_klog
 
 on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
     # the list and its order come from the kernel build (modules.load)
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
     trigger start_all_remoteproc
-
-on post-fs-data
-    mkdir /metadata/cityman 0770 root system
-    # keep the previous boot's log, then log this one
-    copy /metadata/cityman/kmsg.txt /metadata/cityman/kmsg-prev.txt
-    start cityman_klog
 
 on property:sys.boot_completed=1
     # boot finished: stop the bring-up kernel log copy
