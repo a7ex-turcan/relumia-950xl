@@ -1650,3 +1650,11 @@ A test of the jump into Android's kernel (#94, `Image` `28628b65…`) with its r
 - `vmlinuz.efi` `c81d3140…`; `repack-efiesp.sh efiesp-cityman-kexec.bin efiesp-cityman-kexec2.bin --kernel`: 154 other entries identical, `SbcpFlightPolicy.p7b` present, out `f23d6adf…`. 04:41:14 `write_efiesp.py --expect-current b1a27e16…`: read back `f23d6adf…`. **OK.**
 - 04:41:23 reboot → #93 up at 04:42:06 (uptime 10). The normal boot has `efifb: framebuffer at 0x400000, using 8100k` (1080×1920×32 from the firmware's GOP). session-up OK, battery 96 %.
 - 04:42:37 kexec #93 → #93 (`Image` `cf6b7aad…`). **04:43:10 back at uptime 9, and the kexec'd kernel has `efifb: mode is 1080x1920x32` and `Console: switching to colour frame buffer device 67x60`.** The table survives; Android's kernel will have a console on the screen too.
+
+## 17 Dec 2026, 04:44–04:51: Android kernel #95 by kexec; the dead man's switch tested (#8)
+
+Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm8916_wdt` built in, the ARMv8 crypto options, patch 0041.
+- Loaded from #93 with the shell's initramfs and its command line plus `watchdog.open_timeout=120`; the APSS watchdog left running (30 s), as it will be for Android.
+- 04:48:03 go → **shell at 04:48:49, uptime 18**. `efifb: mode is 1080x1920x32` (`/proc/fb`: `0 EFI VGA`), so the screen has the kernel console after a kexec now. `watchdog0` is `f9017000.watchdog` (APSS, opened by the initramfs's feeder), `watchdog1` is the PM8994 PON watchdog (built-in `pm8916-wdt`, found running, fed by the kernel; "IRQ index 0 not found" is only the optional bark interrupt).
+- **Dead man's switch:** nobody opened `watchdog1`, so the kernel stopped feeding it 120 s after it registered. The shell went silent at 04:50:47 (last uptime 119), POFF `0x04` (the PMIC watchdog), and **#93 was back at 04:51:21 (uptime 18)** with no help. Android's `watchdogd` opens `/dev/watchdog` (the APSS one), so with `kexec-android.sh`'s default `watchdog.open_timeout=300`, the PMIC watchdog resets the phone into the Linux shell five minutes into any Android boot.
+- session-up after: battery 96 %.

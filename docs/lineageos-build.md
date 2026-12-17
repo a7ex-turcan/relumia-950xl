@@ -119,6 +119,9 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
   kernel has efifb). `modules.load` and `init.cityman.rc` no longer load it, and
   `build-day1-efi.sh` now collects only the modules in `modules.order` (a driver that went
   built-in left its old `.ko` behind).
+- **17 Dec 04:54: rebuilt with kernel #95** (`setup-tree.sh`, then `build-limited.sh`: 8:21, no
+  Soong re-analysis). `vendor` has 36 modules and no `pm8916_wdt.ko`; `super.img` raw sha
+  `c3541921…`. The swap file went away at the end as planned (ext4 back to 240 GB); D: 18 GB free.
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
