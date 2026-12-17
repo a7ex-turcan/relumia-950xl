@@ -2090,3 +2090,10 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - Read `kmsg-prev.txt` for this boot's USB.
   - Write build 23 and test both rebind switches.
   - Then the A/B runs: stretch, `gpu_up`, floors and uclamp, SurfaceFlinger durations.
+- **Build 24** (`4529fb9c…`, not written yet) = build 23 plus a last resort in `cityman-usb-heal.sh`, off unless `persist.debug.cityman.usb_fallback_min` is set.
+  - After that many minutes awake with a host on VBUS and no configured link, re-binds included, it reboots into the Linux shell (`sys.powerctl reboot,bootloader`, which is what `adb reboot bootloader` sets; init writes `bootonce-bootloader` to misc).
+  - Off by default: a USB 2.0-only host can never enumerate this SuperSpeed-only phone.
+- From the 830's tree, checked here and not needed:
+  - Its lmkd patch (pidfd EPOLLHUP on 6.9+): our lmkd already sends a kill-wait hangup to `kill_done_handler`.
+  - Its userfaultfd GC switch: our Android kernel has `CONFIG_USERFAULTFD=y`.
+  - Its schedutil rate-limit fix (no `clock-latency-ns`): ours is 412 µs.

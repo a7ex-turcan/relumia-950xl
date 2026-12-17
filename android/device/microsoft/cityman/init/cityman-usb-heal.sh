@@ -18,6 +18,13 @@
 # is found too. The wait doubles up to 120 s while it fails, and starts over once configured.
 # Each step goes to the kernel log ("cityman-usb:").
 #
+# The last resort, for bring-up and off unless set (it persists): with
+#   setprop persist.debug.cityman.usb_fallback_min 10
+# a host on VBUS that has had no configured link for 10 minutes of the phone awake, re-binds and
+# all, reboots the phone into the Linux shell (the boot loader message adb reboot bootloader
+# writes; the shell's initramfs has its own retry, and the boot after it is Android again). Off by
+# default: a host that has no SuperSpeed (a USB 2.0 port) can never enumerate this phone.
+#
 # Tests over adb (the link drops for a moment either way):
 #   setprop debug.cityman.usb_rebind 1   re-bind now, polarity as it is: adb back in seconds
 #   setprop debug.cityman.usb_rebind 2   flip the polarity and re-bind: the link fails, and the
@@ -56,6 +63,7 @@ say "watching $UDC (POL gpio ${POLG:-none})"
 bad=0
 wait=30
 n=0
+fail=0
 while :; do
 	sleep 5
 	case "$(getprop debug.cityman.usb_rebind)" in
@@ -73,9 +81,18 @@ while :; do
 		bad=0
 		wait=30
 		n=0
+		fail=0
 		continue
 	fi
 	bad=$((bad + 5))
+	fail=$((fail + 5))
+	fb=$(getprop persist.debug.cityman.usb_fallback_min)
+	if [ "${fb:-0}" -gt 0 ] 2>/dev/null && [ $fail -ge $((fb * 60)) ]; then
+		say "no configured link for $fail s with a host on VBUS ('$st'): rebooting into the Linux shell"
+		sleep 2
+		setprop sys.powerctl reboot,bootloader
+		sleep 60
+	fi
 	[ $bad -lt $wait ] && continue
 	n=$((n + 1))
 	pol=""
