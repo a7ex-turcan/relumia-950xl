@@ -1681,3 +1681,8 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - 05:32:57 kexec #96 from #93 with the shell's initramfs: shell at uptime 18, efifb, `super-speed`. `zram0` 512 MB + `mkswap` + `swapon`: `/proc/swaps` lists it, `free` shows 512 MB swap.
 - My slip: session-up ran at 05:35 while #96 was still up (uptime 152). It stopped at its first `insmod` (#93's `pm8916_wdt.ko`: "invalid module format"); no feeder, governor or module was started. The open timeout bit at uptime 178 (05:36:39), #93 was back at 05:37:13, and session-up then ran normally (96 %, charging).
 - Lineage rebuilt with #96 (build 9, 1:25, D: 16 GB free). `super.img` raw `61cbc3cd…`, vendor modules from the same kernel build (`modversions`).
+
+## 17 Dec 2026, later in the morning: W10M boots after the `Data` shrink (#8), by the owner
+
+- The owner rebooted the phone and picked **Windows Loader** in the boot menu. W10M started and looked normal, and charged to **100 %**. This is the check planned on 17 Dec at 00:24, after the `Data` shrink and before any Android partition. The way to the Android partitions is open.
+- The phone stays in W10M until the next Linux session; the boot menu's default is still Linux.
