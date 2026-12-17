@@ -62,6 +62,10 @@ TARGET_FOLLOWS_LATEST_VINTF_TARGET_LEVEL := true
 PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH)
 
+# Dynamic partitions (super): each image gets the size of its contents, not a fixed one
+PRODUCT_USE_DYNAMIC_PARTITIONS := true
+PRODUCT_USE_DYNAMIC_PARTITION_SIZE := true
+
 # Leave what a phone build never uses out of Soong's analysis. Android 17's soong_build needs about
 # 36 GB for the whole tree (17 Dec), more than the WSL VM's 30 GB: tests, automotive, Google's own
 # devices and HALs, and Qualcomm's CAF HALs (the mainline trees do not use them). Modules kept here

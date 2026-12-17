@@ -12,7 +12,8 @@ runs from: [android-partitions.md](android-partitions.md). Started 17 Dec 2026.
   - The distro and `D:\relumia-build\` stay: the 830's W10M scripts still run in it.
 - **Host packages beyond the 830's setup:** Mesa's Meson build needs Python modules that the build
   does not bring: `apt-get install python3-mako python3-yaml python3-packaging python3-ply
-  python3-pycparser` (installed 17 Dec, after the first build failed on `mako`).
+  python3-pycparser ninja-build` (installed 17 Dec, after builds failed on `mako`, then on Meson not
+  finding `ninja` in `/usr/bin`).
 - **Sources:** `/home/builder/cityman-24.0`. Shallow `repo` checkout of `lineage-24.0` plus the local
   manifest [tools/lineage/local_manifests/cityman.xml](../tools/lineage/local_manifests/cityman.xml).
   - The local manifest adds the mainline device projects, i.e. everything the `lineage.dependencies` of
