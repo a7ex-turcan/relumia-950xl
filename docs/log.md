@@ -1686,3 +1686,10 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 
 - The owner rebooted the phone and picked **Windows Loader** in the boot menu. W10M started and looked normal, and charged to **100 %**. This is the check planned on 17 Dec at 00:24, after the `Data` shrink and before any Android partition. The way to the Android partitions is open.
 - The phone stays in W10M until the next Linux session; the boot menu's default is still Linux.
+
+## 17 Dec 2026, 10:38–10:40: W10M → Linux from the PC, without touching the phone
+
+- `vendor/wpinternals-3.0-build/WPinternals.exe -ContinueBoot`, elevated (the owner approved the UAC prompt), from a W10M session that had stayed up since the morning. 10:38:04 "Rebooting phone to Bootloader mode"; at 10:38:34 BootMgr (`PID_0A02`) answered; "Continue boot" then went to the boot menu's default.
+- **10:39:02 the Linux shell answered** at 172.16.43.1: `#93`, uptime 13, POFF `0x02`. Nothing was written.
+- So WPinternals' `-ContinueBoot` reboots W10M into Linux from the PC; nobody has to pick from the menu.
+- session-up: battery 96 %, CDP, input limit 1200 mA.
