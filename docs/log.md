@@ -1892,3 +1892,36 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - 17:21:48 `adb reboot bootloader` from LineageOS → shell at 17:22:55, booted from the LineageOS entry ("adb reboot bootloader (misc cleared)", misc empty). Unfed until session-up ~2 min later, no reset: the PMIC watchdog is off after a reset.
   - 17:25:05 `reboot.sh shell` (new) → shell at 17:25:59 ("boot-shell-once (removed)").
   - 17:26:15 `reboot.sh` → LineageOS, adb 17:27:53, `boot_completed` 17:28:32. Left running for the owner.
+
+## 17 Dec 2026, 17:34–17:50: Android frame rate, first measurements (#9)
+
+The owner asked for faster UI and higher fps. Frames are measured from the PC with `tools/android/fps-bench.sh <label>` (new; non-root adb): Settings is opened, then flung 8 times down and 8 times up, then the launcher's app drawer gets 6 flings. hwui's statistics come from `dumpsys gfxinfo` and SurfaceFlinger's from `--timestats`, with clocks and temperatures before and after. Results go to `out/fps/`.
+
+- **17:35 baseline** (LineageOS build 12, kernel #100; battery ~44 °C):
+  - Settings: 260 frames; hwui p50 32 ms, p90 46 ms; 8.9 % janky.
+  - SurfaceFlinger's present-to-present intervals were 33 ms in 221 of 258 frames, about **29 fps**. Every frame was client (GPU) composited, RenderEngine 6.4 ms.
+  - App drawer: 103 frames, p50 29 ms.
+- **The render rate was 30 Hz.** `dumpsys SurfaceFlinger` showed `renderRate=30.01 Hz` with the 60.01 Hz mode active: 9 min 22 s at 30 Hz, 24 s at 60 Hz since boot.
+  - The display manager's render range is [0, 60]. With frame rate override and content detection on, SurfaceFlinger measured the slow app frames, voted 30 Hz for them and then kept rendering at 30 Hz.
+  - **`settings put system min_refresh_rate 60.0`** (persists in /data) moved the render rate to 60.01 Hz and the app/SF durations from 33.3/32.3 ms to 16.7/15.7 ms.
+- **17:38 rerun at 60 Hz:**
+  - Settings: 422 frames in the same gestures. Present intervals mostly 16 ms (272), 33 ms (72), about **47 fps**. hwui p50 42 ms, because its deadline is now one 16.7 ms vsync.
+  - App drawer: 141 frames.
+- For the build: `ro.surface_flinger.enable_frame_rate_override=false` and `ro.surface_flinger.use_content_detection_for_refresh_rate=false` in the device's `vendor.prop` (as mainline's generic device sets the first one).
+- **One Settings scroll, frame by frame** (`dumpsys gfxinfo framestats`, 120 frames, p50):
+  - vsync → UI thread 9.6 ms; UI thread 0.8 ms; waiting for the RenderThread 15.8 ms;
+  - RenderThread issue 19.7 ms, of which 8.9 ms is `dequeueBuffer` (waiting for a free buffer);
+  - GPU 9.6 ms; vsync → GPU done 58 ms.
+- **GPU and CPU clocks over a scroll:**
+  - GPU: 303 or 628 MHz in 26 of 31 samples (devfreq simple_ondemand, 50 ms polling).
+  - A53: 1478–1555 MHz; A57: 384–1958 MHz.
+  - schedutil's rate limit follows the transition latencies (275/336 µs).
+- **Every layer goes to the GPU.** drm_hwcomposer reported 154 of 154 frames "Flattened" over a scroll, composition efficiency 0.
+  - The cause is upstream drm_hwcomposer's `LayersUseDifferentColorspaces()`: the status bar's buffer has an UNKNOWN dataspace (`kDefault`), the apps' V0_SRGB (`kBt709`).
+  - Without a per-plane color pipeline (not in 6.12), it flattens any frame with both. Every frame has the status bar.
+  - SurfaceFlinger composes UNKNOWN as sRGB, so `android/patches/external/drm_hwcomposer-upstream/0001-…` counts `kDefault` as `kBt709` there. `setup-tree.sh` now applies `android/patches/<project>/*.patch` to the tree.
+- **17:46:4x `adb root` (refused: LineageOS's "Rooted debugging" is off) restarted adbd, and USB vanished from the PC for good.** The screen stayed on, and Settings was still shown (camera).
+  - This is the second USB loss that came right after an `adb root`. The first (16:55, put down to screen-off in #36) came with one too.
+  - The gadget's re-enumeration after an adbd restart may be what fails on this SuperSpeed-only link. **Do not run `adb root` on Android** until that is fixed.
+  - The owner was asked to restart the phone from Android's power menu.
+- Build 13 started (~17:49): the HWC patch and the two SurfaceFlinger properties.

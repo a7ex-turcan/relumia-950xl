@@ -1,0 +1,35 @@
+diff --git a/compositor/CompositionPlanner.h b/compositor/CompositionPlanner.h
+index 8a07451..0c92ae5 100644
+--- a/compositor/CompositionPlanner.h
++++ b/compositor/CompositionPlanner.h
+@@ -23,6 +23,8 @@
+ #include <type_traits>
+ #include <vector>
+ 
++#include "compositor/DisplayInfo.h"
++
+ namespace android::drm_hwcomposer {
+ 
+ enum class CompositionType;
+@@ -109,12 +111,19 @@ class CompositionPlanner {
+       return false;
+     }
+ 
++    // SurfaceFlinger composes a layer with an UNKNOWN dataspace (kDefault) as
++    // sRGB, whose primaries are BT.709: the status bar's UNKNOWN next to an
++    // app's V0_SRGB is one colorspace, not two. Counted as two, every frame
++    // with the status bar went to the GPU.
+     auto get_colorspace = [](const auto& item) {
++      HwcColorspace colorspace{};
+       if constexpr (std::is_pointer_v<std::decay_t<decltype(item)>>) {
+-        return item->GetLayerData().colorspace;
++        colorspace = item->GetLayerData().colorspace;
+       } else {
+-        return item.layer->GetLayerData().colorspace;
++        colorspace = item.layer->GetLayerData().colorspace;
+       }
++      return colorspace == HwcColorspace::kDefault ? HwcColorspace::kBt709
++                                                   : colorspace;
+     };
+ 
+     const auto colorspace = get_colorspace(layers.front());

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Put the Lumia 950 XL into the LineageOS 24.0 tree (#8): the device tree, the msm8994 SoC files for
-# qcom-common, the Android kernel and its modules, and the firmware. Run as builder in relumia-build,
+# qcom-common, our patches to the tree's sources, the Android kernel and its modules, and the firmware. Run as builder in relumia-build,
 # after tools/lineage/sync.sh and an ANDROID=1 kernel build (tools/linux/docker-build.sh):
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u builder -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/setup-tree.sh
 # Copies, not symlinks: Soong wants the sources on the tree's own filesystem. Safe to run again.
@@ -19,6 +19,26 @@ $SYNC "$REPO/android/device/microsoft/cityman/" device/microsoft/cityman/
 
 echo "== device/mainline/qcom-common/soc/msm8994 (not upstream)"
 $SYNC "$REPO/android/qcom-common/soc/msm8994/" device/mainline/qcom-common/soc/msm8994/
+
+echo "== source patches (android/patches/<project>/*.patch, applied once, in name order)"
+# Each directory under android/patches mirrors a project path in the tree. A patch whose reverse
+# applies is already in; one that applies neither way stops the setup (the project moved on).
+PATCHES="$REPO/android/patches"
+if [ -d "$PATCHES" ]; then
+	find "$PATCHES" -name '*.patch' | sed "s|^$PATCHES/||; s|/[^/]*\$||" | sort -u | while read -r proj; do
+		for pf in "$PATCHES/$proj"/*.patch; do
+			if git -C "$proj" apply --reverse --check "$pf" 2>/dev/null; then
+				echo "   $proj: $(basename "$pf") (already applied)"
+			elif git -C "$proj" apply --check "$pf"; then
+				git -C "$proj" apply "$pf"
+				echo "   $proj: $(basename "$pf") applied"
+			else
+				echo "!! $proj: $(basename "$pf") does not apply" >&2
+				exit 1
+			fi
+		done
+	done
+fi
 
 echo "== device/microsoft/cityman-kernel (out/android-kernel)"
 K="$REPO/out/android-kernel"
