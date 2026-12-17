@@ -2,7 +2,7 @@
 # Run tools/lineage/build.sh as builder inside a memory cgroup, with swap, so an Android build cannot
 # starve the WSL VM (shared with Docker Desktop and the owner's Ubuntu) or Windows. As root:
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/build-limited.sh [goal...]
-# MEM_GB (default 16), SWAP_GB (32, a swap file in this distro on D:), JOBS (12), MIN_FREE_GB (15),
+# MEM_GB (default 16), SWAP_GB (32, a swap file in this distro on D:; 0 = none), JOBS (12), MIN_FREE_GB (15),
 # USE_CCACHE (1; 0 saves its 20 GB when D: is short); from Git Bash pass
 # them through WSLENV, e.g. MEM_GB=12 WSLENV=MEM_GB wsl ...
 # The Lumia 830's builds in this distro showed (8-10 Dec) that a cgroup alone does not keep the VM
@@ -18,7 +18,9 @@ SWAP_GB="${SWAP_GB:-32}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
 export JOBS="${JOBS:-12}"
 SWAP=/swapfile-build
-if ! swapon --show=NAME --noheadings | grep -qx "$SWAP"; then
+# SWAP_GB=0: no swap file, for incremental builds that skip Soong's analysis (~41 GB peak); a new
+# swap file lands on fresh blocks of the vhdx and grows it on D: (17 Dec: 2-3 GB a build)
+if [ "$SWAP_GB" -gt 0 ] && ! swapon --show=NAME --noheadings | grep -qx "$SWAP"; then
 	if [ ! -f "$SWAP" ]; then
 		fallocate -l "${SWAP_GB}G" "$SWAP"
 		chmod 600 "$SWAP"

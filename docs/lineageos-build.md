@@ -150,6 +150,9 @@ Each boot:
 - **17 Dec 04:54: rebuilt with kernel #95** (`setup-tree.sh`, then `build-limited.sh`: 8:21, no
   Soong re-analysis). `vendor` has 36 modules and no `pm8916_wdt.ko`; `super.img` raw sha
   `c3541921…`. The swap file went away at the end as planned (ext4 back to 240 GB); D: 18 GB free.
+- **17 Dec 05:09:** build 6 (the PHY armed from `init.cityman.rc`, #32): 8:13. D: went 18 → 16 GB
+  free; each build grows the vhdx by 2–3 GB, partly through the new swap file's fresh blocks. Incremental builds
+  now run with `SWAP_GB=0` (no swap file; Soong's analysis does not re-run for device-file changes).
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
