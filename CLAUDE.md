@@ -30,7 +30,7 @@ Read [README.md](README.md), [docs/findings.md](docs/findings.md), and [docs/day
   - Only use our local `VID_045E`-pinned `vendor/wpinternals-3.0-build/WPinternals.exe` (logs/config isolated at `WPInternals-950xl.log`/`.config`; ignores `VID_0421` and disks `<= 20 GB`).
   - **Mainline Linux USB RNDIS subnet:** use **`172.16.43.1/24`** (never `172.16.42.1/24`, which belongs to the Lumia 830).
   - **Never run bare `fastboot` or `adb`** without pinning `-s <serial>` and ensuring zero collision with 830 agents; prefer zero-`fastboot` boot/dump paths when available.
-  - **Desk camera (`tools/cam.py`):** since 17 Dec a Logitech C920 (1920×1080) that frames only the 950 XL (black), turned ~41° clockwise; `tools/cam-crop.py <frame> <out> -41 1150 610 330 540` straightens its screen, and the console's lines and some words are readable. The Lumia 830 is out of view.
+  - **Desk camera (`tools/cam.py`):** since 17 Dec a Logitech C920 (1920×1080) close over the 950 XL, whose screen fills the frame with the phone's top at the left; `tools/cam-crop.py <frame> <out>` turns it upright, and the console is readable. The Lumia 830 is out of view.
 
 ---
 
