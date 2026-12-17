@@ -15,8 +15,9 @@
 # charger sees SDP/CDP, not a wall charger), the gadget has functions (sys.usb.config not none)
 # and the UDC has not been "configured" (or "suspended", a sleeping host) for 30 s, re-bind the UDC.
 # Every second re-bind first flips the HD3SS460's POL (PMI8994 gpio8, cityman-usb-ss.dtsi: starts
-# high, this cable's orientation), so a flipped plug is found too. The wait doubles up to 120 s while it fails, and starts over once configured.
-# Each step goes to the kernel log ("cityman-usb:").
+# high, this cable's orientation), so a flipped plug is found too. The wait doubles up to 120 s
+# while it fails, and starts over once configured. Each step goes to the kernel log
+# ("cityman-usb:").
 #
 # The last resort, for bring-up and off unless set (it persists): with
 #   setprop persist.debug.cityman.usb_fallback_min 10
