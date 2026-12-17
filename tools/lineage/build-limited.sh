@@ -3,7 +3,9 @@
 # starve the WSL VM (shared with Docker Desktop and the owner's Ubuntu) or Windows. As root:
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/build-limited.sh [goal...]
 # MEM_GB (default 16), SWAP_GB (32, a swap file in this distro on D:; 0 = none), JOBS (12), MIN_FREE_GB (15),
-# USE_CCACHE (1; 0 saves its 20 GB when D: is short); from Git Bash pass
+# USE_CCACHE (0; 1 uses ccache, 20 GB. The tree's builds since 17 Dec 05:00 ran without it, and
+# switching it either way changes every compile command, so ninja rebuilds all ~150,000 actions:
+# keep it as the last build had it); from Git Bash pass
 # them through WSLENV, e.g. MEM_GB=12 WSLENV=MEM_GB wsl ...
 # The Lumia 830's builds in this distro showed (8-10 Dec) that a cgroup alone does not keep the VM
 # small: the kernel's own memory and uncharged cache sit outside it. So a loop drops the caches and
@@ -52,7 +54,7 @@ rm -f /tmp/build-stopped.txt
 done ) &
 KEEPER=$!
 set +e
-su builder -c "JOBS=$JOBS USE_CCACHE=${USE_CCACHE:-1} bash /mnt/d/Projects/relumia-950xl/tools/lineage/build.sh $*"
+su builder -c "JOBS=$JOBS USE_CCACHE=${USE_CCACHE:-0} bash /mnt/d/Projects/relumia-950xl/tools/lineage/build.sh $*"
 rc=$?
 kill $KEEPER 2>/dev/null
 # The swap file is only needed for Soong's analysis. Removing it lets ext4 reuse its 32 GB for the

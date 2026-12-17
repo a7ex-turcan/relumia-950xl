@@ -1743,3 +1743,10 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - The kernel config starts from allnoconfig, while Lineage's fragments assume Android's GKI defconfig as their base.
   - Compared with `kernel/mainline/configs/defconfigs/arm64/gki_defconfig`, 340 GKI options were missing, most of them hardware drivers or ACK-only.
   - `android.config` now adds `UNICODE`, `F2FS_FS_COMPRESSION`, `BLK_INLINE_ENCRYPTION_FALLBACK`, `OVERLAY_FS`, `ANON_VMA_NAME`, `LRU_GEN` (on), `BLK_CGROUP_IOPRIO`, and netd's iptables matches and targets (kernel #98).
+
+## 17 Dec 2026, 12:0x: Lineage build 10 (kernel #98, mount_all)
+
+- Kernel #98 (`Image` `d7bd8386…`) staged with `setup-tree.sh` (36 modules).
+- The first try was a full rebuild (151,072 actions). `build-limited.sh` defaulted to `USE_CCACHE=1`, while builds 5–9 had run with `USE_CCACHE=0`. The changed compiler wrapper (`CC_WRAPPER "" -> ccache`) dirties every compile. Stopped at ~2,100 actions (harmless).
+  - `USE_CCACHE` now defaults to 0 in `build-limited.sh` and `build.sh`.
+  - The rerun still had 93,708 actions: the stopped run had already rebuilt host tools that most actions depend on.

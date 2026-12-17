@@ -182,4 +182,5 @@ fail in ways of their own (17 Dec, `docs/log.md`).
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
-  build when D: drops under 15 GB, and `USE_CCACHE=0` leaves ccache's 20 GB out.
+  build when D: drops under 15 GB. ccache is off by default (`USE_CCACHE=1` turns it on): turning
+  it on or off changes every compile command, so the next build redoes ~150,000 actions (17 Dec).

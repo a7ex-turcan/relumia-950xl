@@ -8,8 +8,8 @@ SRC="${SRC:-$HOME/cityman-24.0}"
 JOBS="${JOBS:-12}"
 cd "$SRC" || exit 1
 RELEASE=$(sed -n 's/^aosp_target_release=//p' vendor/lineage/vars/aosp_target_release)
-# USE_CCACHE=0 (build-limited.sh passes it on) saves ccache's 20 GB when D: is short
-if [ "${USE_CCACHE:-1}" = 1 ]; then
+# USE_CCACHE=1 uses ccache (20 GB). Off by default: switching it rebuilds everything (build-limited.sh)
+if [ "${USE_CCACHE:-0}" = 1 ]; then
 	export USE_CCACHE=1 CCACHE_EXEC=/usr/bin/ccache CCACHE_DIR="$HOME/.ccache"
 	ccache -M 20G >/dev/null 2>&1
 else
