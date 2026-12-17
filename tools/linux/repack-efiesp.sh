@@ -3,11 +3,15 @@
 # Runs inside the relumia-950xl-builder container (needs mtools), repo at /repo:
 #
 #   MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/repo" relumia-950xl-builder:latest \
-#     bash /repo/tools/linux/repack-efiesp.sh BASE.bin OUT.bin [--kernel]
+#     bash /repo/tools/linux/repack-efiesp.sh BASE.bin OUT.bin [--kernel] [--loader]
 #
 # Copies BASE to OUT, then replaces ::/EFI/cityman/cityman.dtb with
 # out/day1-efi/cityman.dtb, and also ::/EFI/cityman/vmlinuz.efi with
-# out/day1-efi/vmlinuz.efi when --kernel is given. Nothing else in the image is
+# out/day1-efi/vmlinuz.efi when --kernel is given. --loader also writes
+# systemd-boot's ::/loader/loader.conf and ::/loader/entries/{cityman,lineage}.conf
+# from tools/linux/efiesp-loader/ (#29): both entries boot the Linux shell's kernel,
+# and lineage.conf (the default) adds cityman.boot=android, which makes its
+# initramfs boot LineageOS from XBOOTLDR. Nothing else in the image is
 # touched: the Windows Loader path, its testsigning/nointegritychecks settings
 # and ::/EFI/Microsoft/boot/policies/SbcpFlightPolicy.p7b must stay exactly as
 # they are in BASE, or Windows 10 Mobile crash-loops (docs/log.md, 11 Dec 2026).
@@ -15,27 +19,40 @@
 set -euo pipefail
 export MTOOLS_SKIP_CHECK=1
 
-BASE=${1:?usage: repack-efiesp.sh BASE.bin OUT.bin [--kernel]}
-OUT=${2:?usage: repack-efiesp.sh BASE.bin OUT.bin [--kernel]}
-WITH_KERNEL=${3:-}
+BASE=${1:?usage: repack-efiesp.sh BASE.bin OUT.bin [--kernel] [--loader]}
+OUT=${2:?usage: repack-efiesp.sh BASE.bin OUT.bin [--kernel] [--loader]}
+shift 2
 SRC=${SRC_DIR:-/repo/out/day1-efi}
+LDR=/repo/tools/linux/efiesp-loader
 
 [ -f "$BASE" ] || { echo "no base image: $BASE"; exit 2; }
 [ "$(realpath "$BASE")" != "$(realpath -m "$OUT")" ] || { echo "refusing to overwrite the base image"; exit 2; }
 
-files="cityman.dtb"
-[ "$WITH_KERNEL" = "--kernel" ] && files="$files vmlinuz.efi"
+# image path = source file
+pairs=("::/EFI/cityman/cityman.dtb=$SRC/cityman.dtb")
+for a in "$@"; do
+	case "$a" in
+	--kernel) pairs+=("::/EFI/cityman/vmlinuz.efi=$SRC/vmlinuz.efi") ;;
+	--loader) pairs+=("::/loader/loader.conf=$LDR/loader.conf"
+			  "::/loader/entries/cityman.conf=$LDR/entries/cityman.conf"
+			  "::/loader/entries/lineage.conf=$LDR/entries/lineage.conf") ;;
+	*) echo "unknown option: $a"; exit 2 ;;
+	esac
+done
+files=""
 
 echo "base sha256=$(sha256sum < "$BASE" | cut -d' ' -f1)  ($BASE)"
 cp "$BASE" "$OUT"
 
-for f in $files; do
-	[ -f "$SRC/$f" ] || { echo "missing $SRC/$f"; exit 2; }
-	mcopy -o -i "$OUT" "$SRC/$f" "::/EFI/cityman/$f"
-	want=$(sha256sum < "$SRC/$f" | cut -d' ' -f1)
-	have=$(mcopy -i "$OUT" "::/EFI/cityman/$f" - | sha256sum | cut -d' ' -f1)
-	[ "$want" = "$have" ] || { echo "readback MISMATCH for $f: want=$want have=$have"; exit 3; }
-	echo "replaced ::/EFI/cityman/$f  sha256=$have"
+for pr in "${pairs[@]}"; do
+	dst=${pr%%=*}; src=${pr#*=}
+	[ -f "$src" ] || { echo "missing $src"; exit 2; }
+	mcopy -o -i "$OUT" "$src" "$dst"
+	want=$(sha256sum < "$src" | cut -d' ' -f1)
+	have=$(mcopy -i "$OUT" "$dst" - | sha256sum | cut -d' ' -f1)
+	[ "$want" = "$have" ] || { echo "readback MISMATCH for $dst: want=$want have=$have"; exit 3; }
+	echo "replaced $dst  sha256=$have"
+	files="$files $dst"
 done
 
 # Every other file must come through byte-identical, hidden ones included: the
@@ -47,7 +64,7 @@ n=0; bad=0
 while IFS= read -r p; do
 	case "$p" in */) continue ;; esac	# directories: their files are compared individually
 	skip=0
-	for f in $files; do [ "${p,,}" = "::/efi/cityman/${f,,}" ] && skip=1; done
+	for f in $files; do [ "${p,,}" = "${f,,}" ] && skip=1; done
 	[ "$skip" = 1 ] && continue
 	a=$(mcopy -i "$BASE" "$p" - 2>/dev/null | sha256sum || true)
 	b=$(mcopy -i "$OUT" "$p" - 2>/dev/null | sha256sum || true)

@@ -1,8 +1,12 @@
 #!/bin/bash
 # After a build: gather what the phone needs into ~/android-boot in the distro (#8, #29); builder
 # cannot write to D: (drvfs), so the PC copies the small files to out/android-boot/ afterwards:
-#   xbootldr/  the XBOOTLDR partition's files: the kernel, the DTB, ramdisk.img, the recovery ramdisk,
-#              and systemd-boot entries (loader/entries/lineage*.conf)
+#   xbootldr/  the XBOOTLDR partition's files, in cityman/android: Image, ramdisk.img and cmdline.txt,
+#              which the Linux shell's initramfs boots with kexec_file_load when the boot menu's
+#              LineageOS entry passes cityman.boot=android (#29; this firmware's systemd-boot never
+#              finds XBOOTLDR, so it holds no boot entries); also vmlinuz.efi and the DTB (an EFI
+#              boot of Android's kernel) and the recovery ramdisk. On the phone:
+#              tools/phone/xbootldr-sync.sh
 #   cmdline.txt, SHA256SUMS
 #   super.img  raw (unsparsed), for tools/write_block.py super: 6 GiB, but mostly holes on ext4
 #              (on D: it would take all 6 GiB); Windows reads it as
@@ -15,9 +19,9 @@ P="$SRC/out/target/product/cityman"
 K="$SRC/device/microsoft/cityman-kernel"
 O="$HOME/android-boot"
 rm -rf "$O"
-mkdir -p "$O/xbootldr/cityman/android" "$O/xbootldr/loader/entries"
+mkdir -p "$O/xbootldr/cityman/android"
 A="$O/xbootldr/cityman/android"
-cp "$K/vmlinuz.efi" "$K/cityman.dtb" "$A/"
+cp "$K/Image" "$K/vmlinuz.efi" "$K/cityman.dtb" "$A/"
 cp "$P/ramdisk.img" "$A/ramdisk.img"
 [ -f "$P/ramdisk-recovery.img" ] && cp "$P/ramdisk-recovery.img" "$A/ramdisk-recovery.img"
 # the command line the build used (BoardConfig.mk's BOARD_KERNEL_CMDLINE)
@@ -26,25 +30,7 @@ source build/envsetup.sh >/dev/null
 lunch "lineage_cityman-$(sed -n 's/^aosp_target_release=//p' vendor/lineage/vars/aosp_target_release)-userdebug" >/dev/null
 CMDLINE=$(get_build_var BOARD_KERNEL_CMDLINE)
 echo "$CMDLINE" > "$O/cmdline.txt"
-VER=$(get_build_var LINEAGE_VERSION)
-cat > "$O/xbootldr/loader/entries/lineage.conf" <<EOT
-title      LineageOS $VER
-sort-key   20-lineage
-linux      /cityman/android/vmlinuz.efi
-initrd     /cityman/android/ramdisk.img
-devicetree /cityman/android/cityman.dtb
-options    $CMDLINE
-EOT
-if [ -f "$A/ramdisk-recovery.img" ]; then
-cat > "$O/xbootldr/loader/entries/lineage-recovery.conf" <<EOT
-title      LineageOS $VER recovery
-sort-key   21-lineage-recovery
-linux      /cityman/android/vmlinuz.efi
-initrd     /cityman/android/ramdisk-recovery.img
-devicetree /cityman/android/cityman.dtb
-options    $CMDLINE
-EOT
-fi
+cp "$O/cmdline.txt" "$A/cmdline.txt"
 # super.img: raw, as it is written to the partition (holes where the sparse image has none)
 S="$O"
 if file "$P/super.img" | grep -q "Android sparse"; then
@@ -54,6 +40,6 @@ else
 fi
 (cd "$S" && sha256sum super.img) > "$O/SHA256SUMS"
 cd "$O"
-sha256sum xbootldr/cityman/android/* xbootldr/loader/entries/* >> SHA256SUMS
+sha256sum xbootldr/cityman/android/* >> SHA256SUMS
 ls -la "$O" "$A"
 du -h "$S/super.img"

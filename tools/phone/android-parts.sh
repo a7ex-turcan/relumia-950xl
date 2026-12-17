@@ -35,7 +35,8 @@ for i in 41 42 43 44 45; do
 	echo "p$i $(grep PARTNAME /sys/class/block/mmcblk1p$i/uevent 2>/dev/null) $(cat /sys/class/block/mmcblk1p$i/size 2>/dev/null) sectors"
 done
 [ -b ${D}p45 ] || die "the kernel does not see the new partitions"
-$A mkfs.fat -F 32 -n XBOOTLDR ${D}p41 | tail -1
+# FAT32 over the first 120 MiB only: logwrap writes its raw kernel log at 128 MiB (#29)
+$A mkfs.fat -F 32 -n XBOOTLDR ${D}p41 122880 | tail -1
 dd if=/dev/zero of=${D}p42 bs=1M count=1 conv=fsync 2>/dev/null && echo "misc zeroed"
 $A mkfs.ext4 -q -F -L metadata -b 4096 ${D}p43 && echo "metadata: ext4"
 dd if=/dev/zero of=${D}p45 bs=1M count=16 conv=fsync 2>/dev/null && echo "userdata: first 16 MiB zeroed (Android formats it)"

@@ -1,7 +1,7 @@
 // logwrap: an /init wrapper for debugging Android's boot on the 950 XL (RAM-only, by kexec; #8).
 // Android's ramdisk gets this as /cityman/init (tools/lineage/logwrap/make-ramdisk.sh), and the
 // kernel command line gets rdinit=/cityman/init. Android's /init stays PID 1 (exec); a forked logger
-// copies the whole kernel log into xbootldr at 128 MiB (free clusters of the empty FAT32) every
+// copies the whole kernel log into xbootldr at 128 MiB (past its FAT32, which ends at 120 MiB) every
 // 0.25 s for 60 s, then every 1 s up to ~280 s, so the log survives the reset that ends a failed
 // boot. Nothing it mounts is left when /init starts: first stage moves every mount at switch-root.
 // Read it back from the Linux shell with tools/phone/logwrap-read.sh.

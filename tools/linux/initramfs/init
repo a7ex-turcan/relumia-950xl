@@ -38,6 +38,74 @@ fi
 # Give async MMC / UDC probes a moment to settle
 sleep 2
 
+# ============ LINEAGEOS (#29) ============
+# The boot menu's LineageOS entry boots this kernel with cityman.boot=android. The shell then jumps
+# into Android's kernel with kexec_file_load (cityman-kexec) and the files that
+# tools/lineage/make-boot-files.sh puts on the eMMC's XBOOTLDR partition, in /cityman/android:
+# Image (kexec_file_load takes no EFI zboot image), ramdisk.img and cmdline.txt. USB is left alone:
+# Android's init arms the USB3 PHY itself. The APSS watchdog fed above keeps running through the
+# jump (30 s), and Android's kernel (qcom_wdt built in) finds it running and feeds it.
+# It stays in the Linux shell instead when:
+#  - misc's bootloader message says bootonce-bootloader: Android's "adb reboot bootloader" (no root
+#    needed) writes it, and it is cleared here. boot-recovery (a recovery or factory-reset request;
+#    there is no recovery yet) stays in the shell too, and is left for whoever reads it;
+#  - XBOOTLDR holds /cityman/boot-shell-once (removed here);
+#  - the last reset was a PMIC watchdog bite (PON POFF_REASON1 0x04: a panic or a hang), so a
+#    crashing Android cannot loop;
+#  - anything is missing or fails.
+ANDROID_MSG=""
+part_dev() {
+    for U in /sys/class/block/mmcblk*p*/uevent; do
+        grep -qx "PARTNAME=$1" "$U" 2>/dev/null || continue
+        N=$(sed -n 's/^DEVNAME=//p' "$U")
+        # on the eMMC only (it has boot0), never a partition of that name on an SD card
+        [ -b "/dev/${N%p*}boot0" ] && { echo "/dev/$N"; return 0; }
+    done
+    return 1
+}
+boot_android() {
+    X=/mnt/xbl; A=/mnt/xbl/cityman/android; XD=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do XD=$(part_dev xbootldr) && break; sleep 1; done
+    [ -n "$XD" ] || { ANDROID_MSG="no xbootldr partition"; return 1; }
+    # misc: the bootloader message's 32-byte command field
+    MD=$(part_dev misc)
+    if [ -n "$MD" ]; then
+        BCB=$(dd if="$MD" bs=32 count=1 2>/dev/null | tr -d '\000')
+        case "$BCB" in
+        bootonce-bootloader)
+            dd if=/dev/zero of="$MD" bs=32 count=1 conv=notrunc,fsync 2>/dev/null
+            ANDROID_MSG="adb reboot bootloader (misc cleared)"; return 1;;
+        boot-recovery*)
+            ANDROID_MSG="misc asks for recovery (none yet; left as is)"; return 1;;
+        esac
+    fi
+    mkdir -p $X
+    mount -t vfat -o ro "$XD" $X || { ANDROID_MSG="cannot mount $XD"; return 1; }
+    if [ -e $X/cityman/boot-shell-once ]; then
+        mount -o remount,rw $X && rm -f $X/cityman/boot-shell-once
+        sync; umount $X
+        ANDROID_MSG="boot-shell-once (removed)"; return 1
+    fi
+    # PM8994 PON POFF_REASON1, one register line only (never read the whole regmap file)
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    R=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x80c)) count=1 2>/dev/null | cut -d' ' -f2)
+    if [ "$R" = 04 ]; then umount $X; ANDROID_MSG="last reset was a PMIC watchdog bite"; return 1; fi
+    for f in Image ramdisk.img cmdline.txt; do
+        [ -s $A/$f ] || { umount $X; ANDROID_MSG="no $f in /cityman/android"; return 1; }
+    done
+    CMD="$(cat $A/cmdline.txt) oops=panic"
+    echo "LineageOS: kexec from $XD (poff ${R:-?})"
+    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
+    cityman-kexec $A/Image $A/ramdisk.img "$CMD"
+    umount $X
+    ANDROID_MSG="cityman-kexec failed"; return 1
+}
+if grep -q 'cityman\.boot=android' /proc/cmdline; then
+    echo "Boot menu: LineageOS"
+    boot_android
+    echo "!! LineageOS: $ANDROID_MSG; Linux shell"
+fi
+
 # Set up USB RNDIS gadget with Microsoft OS Descriptors (zero-INF Windows 11 driver!)
 setup_rndis() {
     G=/sys/kernel/config/usb_gadget/cityman
@@ -184,6 +252,7 @@ sdlog() {
 
 clear 2>/dev/null
 say "== USB SS DIAG v7b (QMP USB3 + HD3SS460) t=$(cut -d' ' -f1 /proc/uptime)"
+[ -n "$ANDROID_MSG" ] && say "!! LineageOS not started: $ANDROID_MSG"
 note "extcon:[$(ls /sys/class/extcon 2>/dev/null | tr '\n' ' ')] role:[$(ls /sys/class/usb_role 2>/dev/null | tr '\n' ' ')] phy:[$(ls /sys/class/phy 2>/dev/null | tr '\n' ' ')]"
 note "regs=$(ls /sys/class/regulator 2>/dev/null | wc -l) reg_fail=$(dmesg | grep -ciE 'regulator_register.*failed|rpm.*-517')"
 dmesg | grep -E 'hsphy[ :]' | sed 's/^.*hsphy[: ]*//' >> $DIAG

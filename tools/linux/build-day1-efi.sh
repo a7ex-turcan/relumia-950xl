@@ -30,6 +30,14 @@ chmod 0755 "$INITRAMFS_DIR/init"
 # Pre-create essential /bin/sh symlink so #!/bin/sh scripts work
 ln -sf busybox "$INITRAMFS_DIR/bin/sh"
 
+# cityman-kexec (#29): boots Android from XBOOTLDR with kexec_file_load. Static, built against the
+# kernel tree's nolibc (no C library in the initramfs).
+aarch64-linux-gnu-gcc -Os -static -nostdlib -fno-stack-protector -Wall \
+	-include "$SRC/tools/include/nolibc/nolibc.h" \
+	-o "$INITRAMFS_DIR/bin/cityman-kexec" "$REPO/tools/linux/initramfs/cityman-kexec.c" -lgcc
+aarch64-linux-gnu-strip "$INITRAMFS_DIR/bin/cityman-kexec"
+ls -l "$INITRAMFS_DIR/bin/cityman-kexec"
+
 (cd "$INITRAMFS_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null) > "$BUILD/initramfs.cpio"
 ls -lh "$BUILD/initramfs.cpio"
 
@@ -151,8 +159,9 @@ fi
 
 echo "=== 4. Exporting artifacts to $OUT ==="
 cp "$BUILD/kbuild/arch/arm64/boot/vmlinuz.efi" "$OUT/vmlinuz.efi"
-# Android's build wants the plain Image as TARGET_PREBUILT_KERNEL (tools/lineage/stage-kernel.sh)
-if [ "${ANDROID:-0}" = 1 ]; then cp "$BUILD/kbuild/arch/arm64/boot/Image" "$OUT/Image"; fi
+# The plain Image: Android's build wants it as TARGET_PREBUILT_KERNEL (tools/lineage/stage-kernel.sh),
+# and a new Linux shell kernel is tried RAM-only by kexec from the running one first (#29)
+cp "$BUILD/kbuild/arch/arm64/boot/Image" "$OUT/Image"
 cp "$BUILD/kbuild/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb" "$OUT/cityman.dtb"
 cp /usr/lib/systemd/boot/efi/systemd-bootaa64.efi "$OUT/BOOTAA64.EFI"
 cp "$BUILD/kbuild/.config" "$OUT/kernel.config"

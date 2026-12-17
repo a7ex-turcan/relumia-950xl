@@ -1834,3 +1834,61 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - At 276 s healthd read the battery at 51.5 °C and −1.4 A: the USB input stays at the firmware's 500 mA in Android (the go step hands the charger back), so heavy first-boot load drains it.
   - After this warm reset: 950 mA / 4180 mV.
 - **16:06:17 kexec again with `OPEN_TIMEOUT=0`** (no switch; the kernel keeps feeding the second watchdog, so a kernel hang or a panic still resets the phone). adb at 16:07:29. **`boot_completed` within ~95 s** (the first boot's work is done; settings kept on /data). Screen awake. Battery 73 %, 50.2 °C; CPUs 75–84 °C with the setup wizard idle at 31 % CPU.
+
+## 17 Dec 2026, 16:15–17:20: **LineageOS boots on its own** from the boot menu, through the Linux shell's initramfs and `kexec_file_load` (#29)
+
+- **16:1x xbootldr, first try (direct EFI boot).** XBOOTLDR got Android's `vmlinuz.efi` (#100, `9d61bb99…`), `cityman.dtb` (`caf517d8…`), the logwrap ramdisk (`57042378…`) and a one-shot systemd-boot entry `loader/entries/lineage+1.conf` (sort key `20-lineage`).
+- **16:22:33 EFIESP written** (`tools/write_efiesp.py`) with `dumps/wpinternals/efiesp-cityman-xbl.bin` **`7e736f31…`**: `loader.conf` `timeout 3` and no default; the Linux entry gets sort key `50-linux` (`repack-efiesp.sh --kernel --loader`).
+  - The first try, from the 04:41 image (`f23d6adf…`), was refused by the guard: Windows had since rewritten `BCD`, `bcd.LOG`, `FveEnableSvc.log` and `mmo_uefi_start_flag.txt` while W10M ran. Repacked from the live image (`f95a4542…`): 154 other entries byte-identical, `SbcpFlightPolicy.p7b` present.
+- **16:23:04 `reboot.sh` → Linux #93 at 16:23:58, not Android.** systemd-boot never saw XBOOTLDR (*Live*, its EFI variables, read only):
+  - `LoaderEntries` lists only `cityman.conf` and `auto-reboot-to-firmware-setup`, and `lineage+1.conf` was not renamed (never tried).
+  - `LoaderDevicePartUUID` is partition 40 (EFIESP), `LoaderImageIdentifier` `\EFI\BOOT\BOOTAA64.EFI`, `LoaderFirmwareInfo` "LumiaWoA authors".
+  - `BootCurrent` is Boot0002 "Lumia BootApp" (an FV app). There is also a "UEFI Shell" in the firmware volume.
+  - Partition 41's GPT type is XBOOTLDR, and its FAT32 boot sector is valid. Why the firmware does not show its volume is not known.
+  - EFIESP has only 950 KB free, too little for Android's 7 MB kernel and ramdisk.
+- **The route taken instead:**
+  - The boot menu's LineageOS entry boots **the Linux shell's own kernel with `cityman.boot=android`**.
+  - Its initramfs mounts XBOOTLDR read-only and jumps into Android's kernel with `kexec_file_load`. The tool is `cityman-kexec`, a static nolibc binary in the initramfs (`CONFIG_KEXEC_FILE`).
+  - The files it boots are `/cityman/android/{Image,ramdisk.img,cmdline.txt}`.
+  - Neither watchdog driver stops on reboot, so the APSS watchdog fed by the initramfs keeps running through the jump. Android's kernel (`qcom_wdt` built in) feeds it.
+- **16:43:25 xbootldr reformatted** (`FORMAT=1 tools/phone/xbootldr-sync.sh`): `mkfs.fat -F 32 -n XBOOTLDR`, now over the first **120 MiB** only.
+  - Why: `tools/lineage/logwrap` writes its kernel log raw at 128 MiB. It assumed an empty FAT, but FAT allocation moves forward with every rewrite and would reach the log area.
+  - Written, and read back from a fresh mount: `Image 2355eb38…` (#100), `ramdisk.img 64944289…` (the normal one, not logwrap), `cmdline.txt c783e639…`, `vmlinuz.efi 9d61bb99…`, `cityman.dtb caf517d8…`.
+- **16:44:11 RAM test of kernel #94** (`tools/phone/kexec-linux.sh go cityman.boot=android`, kexec from #93).
+  - #94's initramfs ran the branch ("LineageOS kexec from /dev/mmcblk1p41, poff 02"), but `cityman-kexec` failed and the shell came up at 16:44:47.
+  - Unfed, the PMIC watchdog (127 s) reset the phone at 16:46. The reason was on the SD card's diag log; the RTC is unset, so the boot was found by its command line.
+- **16:51:53 #94 again, as a shell.** By hand, `cityman-kexec -n` gave **EBADF**. My bug:
+  - nolibc's `my_syscallN` binds each argument to its register as it is evaluated.
+  - The `strlen()` call in the argument list then clobbered x0, the kernel fd.
+  - Fixed by computing the length first; checked in the disassembly. Loaded fine (`kexec_loaded` 1).
+- **16:53:45 jump from #94 by hand → LineageOS.** adb 16:54:33, `boot_completed` 16:55:13 (the device tree is built by the kernel from #94's).
+  - **~16:55:20 the screen went dark and USB vanished from the PC**, a few seconds after the lock screen showed. Keyguard's ~10 s timeout, then very likely suspend.
+  - The owner pressed power and unlocked it: Android ran, but USB did not come back. No reset (no POFF change, no shell).
+  - The owner restarted it from Android at ~17:02: Linux #93 at 17:03:48.
+  - Android's kernel log copy (`/metadata/cityman/kmsg.txt`, read-only from the shell; `out/android-logs/boot-kexecfile-kmsg.txt`) stops at `boot_completed`, before the loss. It shows the gadget's first bind fail at 41 s ("couldn't find an available UDC or it's busy") and a retry succeed.
+- **17:05:57 kernel #95 (Image `689491e7…`), RAM test of the whole chain:** #93 → #95 (kexec) → initramfs → `cityman-kexec` → LineageOS.
+  - adb 17:07:18. `settings put global stay_on_while_plugged_in 7` before the lock screen (persists on /data).
+  - With the screen kept on, adb held past `boot_completed`: the USB loss comes with the screen-off/suspend.
+- **17:10:16 `adb reboot bootloader`** (no root needed; adb root is now off by LineageOS's setting):
+  - Android's init wrote **`bootonce-bootloader`** into misc's bootloader message (`/dev/mmcblk1p42`).
+  - The PON reboot-mode driver set PM8994 `SOFT_RB_SPARE` (`0x88F`) to **`0x08`**. The firmware ignored it: the boot menu, then Linux #93 at 17:11:24. POFF `0x02`.
+- **Kernel #96** (`Image c272e36f…`, `vmlinuz.efi 46d0df76…`): the initramfs reads misc. `bootonce-bootloader` is cleared and the boot stays in the shell; `boot-recovery` stays in the shell and is left as is.
+  - 17:13:09, #96 with the flag still in misc: **stayed in the shell** ("adb reboot bootloader (misc cleared)"), misc empty.
+  - 17:14:03, #96 again: **LineageOS**, adb 17:15:11, `boot_completed` 17:15:51.
+- **17:17:34–17:17:37 EFIESP written** with `dumps/wpinternals/efiesp-cityman-lineage.bin` **`f8d547bb…`** (base `7e736f31…` = live, read back OK). Repacked with `--kernel --loader`:
+  - kernel #96 and `cityman.dtb caf517d8…`;
+  - `loader.conf` `3b1b1309…`: `timeout 3`, `default lineage.conf`;
+  - `entries/cityman.conf` `17da0d4c…`: "Linux shell", `50-linux`;
+  - `entries/lineage.conf` `51f260ba…`: "LineageOS 24.0", `20-lineage`, the same options plus `cityman.boot=android`.
+  - 153 other entries byte-identical to the base; `SbcpFlightPolicy.p7b` present.
+- **17:17:47 `reboot.sh` → firmware → boot menu → LineageOS entry → #96 → LineageOS, nothing from the PC.**
+  - adb 17:19:19 (92 s), **`boot_completed` 17:20:00**. The camera shows the bootstrap, the shell kernel's console, then Android's.
+  - `screencap`: the lock screen, Wi-Fi up, USB charging.
+  - Battery 75 %, 48.0 °C (healthd), hottest zone 82 °C during the boot. The USB input stays at the firmware's 500 mA in Android.
+- **systemd-boot now defaults to LineageOS.** It comes after the Windows Boot Manager menu (10 s), which still defaults to "Linux 6.12 (BootShim Unsigned)"; pick "Windows Loader" there for W10M.
+  - **To the Linux shell:** `adb reboot bootloader` from Android; the "Linux shell" entry (volume keys, 3 s); or `/cityman/boot-shell-once` on XBOOTLDR.
+  - A crash (POFF `0x04`) also boots the shell once, so a crashing Android cannot loop.
+- **The ways back, through the firmware (kernel #96 from EFIESP), all *Live*:**
+  - 17:21:48 `adb reboot bootloader` from LineageOS → shell at 17:22:55, booted from the LineageOS entry ("adb reboot bootloader (misc cleared)", misc empty). Unfed until session-up ~2 min later, no reset: the PMIC watchdog is off after a reset.
+  - 17:25:05 `reboot.sh shell` (new) → shell at 17:25:59 ("boot-shell-once (removed)").
+  - 17:26:15 `reboot.sh` → LineageOS, adb 17:27:53, `boot_completed` 17:28:32. Left running for the owner.
