@@ -1658,3 +1658,11 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - 04:48:03 go → **shell at 04:48:49, uptime 18**. `efifb: mode is 1080x1920x32` (`/proc/fb`: `0 EFI VGA`), so the screen has the kernel console after a kexec now. `watchdog0` is `f9017000.watchdog` (APSS, opened by the initramfs's feeder), `watchdog1` is the PM8994 PON watchdog (built-in `pm8916-wdt`, found running, fed by the kernel; "IRQ index 0 not found" is only the optional bark interrupt).
 - **Dead man's switch:** nobody opened `watchdog1`, so the kernel stopped feeding it 120 s after it registered. The shell went silent at 04:50:47 (last uptime 119), POFF `0x04` (the PMIC watchdog), and **#93 was back at 04:51:21 (uptime 18)** with no help. Android's `watchdogd` opens `/dev/watchdog` (the APSS one), so with `kexec-android.sh`'s default `watchdog.open_timeout=300`, the PMIC watchdog resets the phone into the Linux shell five minutes into any Android boot.
 - session-up after: battery 96 %.
+
+## 17 Dec 2026, 04:56–04:58: the USB3 PHY armed from the command line hangs the phone (#32, #8)
+
+- Loaded from #93: #95 with the shell's initramfs and its command line plus `phy_qcom_qmp_usb_msm8994.armed=1 watchdog.open_timeout=180`. That is Android's way of arming the PHY: BoardConfig.mk had it on the command line.
+- 04:56:36 go. No #95 shell ever answered. At 04:57:56 the shell was **#93 at uptime 8**, a reset and a UEFI boot, POFF `0x02` (PS_HOLD). A panic would have left `0x04` (the built-in PMIC watchdog's bite on panic), so most likely a hang that the APSS watchdog (30 s) bit through TrustZone.
+- The same set-up without the parameter worked at 04:37 and 04:48: the initramfs arms the PHY at ~3.9 s. With the parameter, the PHY starts in dwc3's first probe at ~0.93 s. Where it stops is unknown (no SD card for the initramfs log, and the camera cannot read the console at 1280×960). Filed as **#32**.
+- **For Android:** the parameter is off the command line. `init.cityman.rc` arms the PHY in `early-init` and re-probes dwc3, like the initramfs.
+- session-up after: battery 96 %.

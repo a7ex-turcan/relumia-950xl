@@ -7,6 +7,12 @@ on early-init
     # The DWC3 USB controller (USB30 at 0xf9200000, the only UDC): the gadget HAL and init's
     # configfs scripts bind adb/MTP to it
     setprop sys.usb.controller f9200000.usb
+    # The USB3 QMP PHY (patch 0502) holds its init until armed, and dwc3 defers until then. Arm it
+    # here, a few seconds into the boot, as the Linux shell's initramfs does, and probe dwc3 again
+    # so the UDC is there before init.usb.rc binds adb. Armed from the kernel command line (at
+    # ~0.9 s) the phone hung (17 Dec, #32).
+    write /sys/module/phy_qcom_qmp_usb_msm8994/parameters/armed 1
+    write /sys/bus/platform/drivers_probe f9200000.usb
     # The kernel log of the last boots, for bring-up: RAM does not survive a reset on this
     # phone (no pstore), so a copy goes to /metadata as soon as it is mounted (see post-fs-data)
     write /proc/sys/kernel/printk_devkmsg on
