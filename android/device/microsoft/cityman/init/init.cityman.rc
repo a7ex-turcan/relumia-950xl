@@ -54,6 +54,18 @@ on post-fs
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
     trigger start_all_remoteproc
 
+on boot
+    # Cpusets for the 4+4 big.LITTLE (#9): CPUs 0-3 are the A53s, 4-7 the A57s. init.rc gives
+    # every set all eight; background work (dex2oat, sync, jobs) then competes with the app on
+    # screen for the A57s. The app on screen and the foreground keep all eight
+    write /dev/cpuset/top-app/cpus 0-7
+    write /dev/cpuset/foreground/cpus 0-7
+    write /dev/cpuset/foreground_window/cpus 0-7
+    write /dev/cpuset/camera-daemon/cpus 0-7
+    write /dev/cpuset/background/cpus 0-3
+    write /dev/cpuset/system-background/cpus 0-3
+    write /dev/cpuset/restricted/cpus 0-3
+
 on property:sys.boot_completed=1
     # boot finished: stop the bring-up kernel log copy
     stop cityman_klog
