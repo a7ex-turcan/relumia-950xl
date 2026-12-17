@@ -104,6 +104,24 @@ Each boot:
 | adb | `vendor/platform-tools/adb.exe -s cityman950xl …` (never bare: the Lumia 830 used Google's USB IDs too) |
 | After a reset | `bash tools/session-up.sh`, then `sh /tmp/t/android-log.sh` (push it first) and `pull.py /tmp/android-kmsg.txt out/android-logs/`: Android's kernel log from early-init on, up to ~5 s before the reset (ext4's commit interval), off `metadata` |
 
+### Debugging a boot that resets: logwrap
+
+A failed Android boot ends in a reset, and RAM does not survive it. Android's kernel log can still
+come back through xbootldr: `tools/lineage/logwrap/logwrap.c` runs as `rdinit=/cityman/init`, keeps
+Android's `/init` as PID 1, and copies the kernel log into free space in xbootldr every 0.25 s.
+
+| Step | Command |
+|---|---|
+| Compile logwrap (static arm64) | the `docker run` line at the top of `logwrap.c`, giving `out/logwrap` |
+| Ramdisk + command line | `MSYS_NO_PATHCONV=1 wsl.exe -d relumia-build -u builder -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/logwrap/make-ramdisk.sh`, then copy `~/android-boot/logwrap/*` to `out/android-boot/logwrap/` |
+| Clear the log area | `push.py tools/phone/logwrap-read.sh /tmp/t`, then `sh /tmp/t/logwrap-read.sh clear` |
+| Boot | push `out/android-boot/logwrap/ramdisk.img` and `cmdline.txt` to `/tmp/alt/android` instead of the usual ones, then `kexec-android.sh load` and `go` |
+| After the reset | session-up, push the tools again, `sh /tmp/t/logwrap-read.sh`, then `pull.py out/android-logs/logwrap.tar /tmp/android-logwrap.txt` |
+
+The log stops when init's reboot kills the logger: the error lines come before that, because init's
+reboot takes seconds. Wrappers that ran Android's init as a child, or left mounts behind, made init
+fail in ways of their own (17 Dec, `docs/log.md`).
+
 ## Status
 
 - 17 Dec: sync done; `lunch` resolves the device (msm8994 family, legacy, Mesa, drm_hwcomposer, AIDL

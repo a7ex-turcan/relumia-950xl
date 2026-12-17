@@ -1693,3 +1693,38 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - **10:39:02 the Linux shell answered** at 172.16.43.1: `#93`, uptime 13, POFF `0x02`. Nothing was written.
 - So WPinternals' `-ContinueBoot` reboots W10M into Linux from the PC; nobody has to pick from the menu.
 - session-up: battery 96 %, CDP, input limit 1200 mA.
+
+## 17 Dec 2026, 10:4x: the Android partitions (#8, #29), owner-approved
+
+- Fresh boot on #93 (above), session-up only. `push.py` alt.sh, android-parts.sh, kexec-android.sh, android-log.sh and the Alpine tools tarball to `/tmp/t`, unpacked into `/tmp/alt`. The scripts' hashes on the phone match the repo's.
+- GPT saved first: `sgdisk --backup` (17,920 B, sha `3d2f0717…`), pulled to `backups/gpt/` (gitignored) with the same hash.
+- `sh /tmp/t/android-parts.sh` (pretend): entries 1–40 unchanged; new 41 xbootldr 256 MiB (22,904,832–23,429,119), 42 misc 1 MiB, 43 metadata 64 MiB, 44 super 6 GiB (23,562,240–36,145,151), 45 userdata 11.9 GiB (to 61,071,326).
+- `MODE=write sh /tmp/t/android-parts.sh`: sgdisk `-v` "No problems found"; the kernel re-read the table, and p41–p45 show the right PARTNAMEs and sizes. xbootldr is FAT32 (`XBOOTLDR`), misc zeroed, metadata ext4, userdata's first 16 MiB zeroed. Nothing below sector 22,904,832 was written.
+- 10:40:22–10:50:11 `write_block.py super '\\wsl.localhost\relumia-build\home\builder\android-boot\super.img'`: 6,442,450,944 B in 252 s (25.8 MB/s), then the read-back. **sha256 on the PC, in the stream and read back: `61cbc3cd…` (build 9, kernel #96).**
+- 10:5x `push.py` `Image` (`121d4bb9…`), `ramdisk.img` (`64944289…`, 1,840,735 B) and `cmdline.txt` to `/tmp/alt/android`. `sh /tmp/t/kexec-android.sh load`: the hashes match and the image is loaded; the command line ends with `oops=panic watchdog.open_timeout=300`. Battery 97 %.
+
+## 17 Dec 2026, 10:51–10:53: first Android boot by kexec: a clean reset ~27 s in (#8)
+
+- 10:51:25 `sh /tmp/t/kexec-android.sh go`, with the desk camera and a USB/adb watcher running. The shell dropped at 10:51:38 (the jump). No USB device appeared; BootMgr (`PID_0A02`) showed at 10:52:07, and **#93's shell was back at 10:52:39**: POFF `0x02`, a clean reboot or TrustZone, not a panic (`0x04`).
+- `android-log.sh`: no `kmsg.txt` on `metadata`, so Android never reached `early-init`. The reset came in or before first-stage init, at the same ~25 s as the 04:3x kexec when no Android partition existed, so most likely first-stage init failing and rebooting (`androidboot.init_fatal_reboot_target`). The camera frames weren't saved (wrong prefix); the brightness shows the screen dimming at the reset.
+- Kernel #96 has erofs, dm, the eMMC driver and devtmpfs built in; the fstab has no AVB flags.
+
+## 17 Dec 2026, 11:0x: the same kexec with a log wrapper in front of Android's /init (#8)
+
+- A RAM-only debug ramdisk (`out/mk-dbg-ramdisk.sh`, not committed): Android's `ramdisk.img` plus an LZ4-legacy overlay holding `/cityman/busybox` (the shell initramfs's static busybox) and `/cityman/init`, started with `rdinit=/cityman/init`. The wrapper runs a background loop that, every 0.2 s for 90 s, writes `dmesg` into xbootldr at 128 MiB (free clusters of the empty FAT32), then `exec /init`. `ramdisk.img` `0d5031be…`. The 4 MiB log area was zeroed first.
+- 10:58:15 go with that ramdisk. Reset ~23 s later, POFF `0x04`. The log in xbootldr held one copy, at 1.21 s: Android's first-stage init reported `mknod("/dev/null", …) failed Invalid argument` and aborted. A later run without this wrapper's mounts passed that step, so it was an artifact of the wrapper (its devtmpfs/proc/sysfs mounts). The `0x04` was most likely my logger writing to the eMMC while init's reboot shut it down.
+- 11:03–11:08: #96 kexec'd with the Linux shell's initramfs. Android's `/dev` steps by hand on a fresh tmpfs (umask 0, devpts, proc `hidepid=2`, selinuxfs) all worked. The dead man's switch brought #93 back at 11:09:21 (POFF `0x04`, as designed).
+
+## 17 Dec 2026, 11:10–11:18: a static C wrapper finds why Android stops: apexd cannot mount an APEX (#8)
+
+- `out/dbg-ramdisk/cityman-init2.c` (static arm64, built in a throwaway container with `libc6-dev-arm64-cross`): PID 1 runs Android's `/init` as a child without `CAP_SYS_BOOT`, so a fatal error exits instead of rebooting, and copies `klogctl(READ_ALL)` into xbootldr at 128 MiB every 0.1 s.
+  - 11:10:47: first stage worked: `metadata` mounted, the logical partitions `system`, `system_ext`, `product` and `vendor` mapped (`dm-0`…`dm-3`), `/system` (erofs) mounted, then "Switching root to '/system'" failed on the wrapper's own sysfs mount.
+  - 11:13:50 (sysfs unmounted first): second stage up, SELinux policy loaded. Then "libprocessgroup: Cgroup setup can be done only by init process", another wrapper artifact, so `ueventd` and `apexd-bootstrap` could not start.
+- `cityman-init3.c`: Android's `/init` stays PID 1 (`exec`), and a forked logger (SIGTERM ignored) copies the log every 0.25 s. 11:17:00 go:
+  - cgroups set up; `ueventd` started (coldboot 0.54 s); `apexd-bootstrap` found the 52 pre-installed APEXes.
+  - **Every APEX mount failed**: `/dev/block/loopN: Can't open blockdev`, then "Mounting failed … Device or resource busy". apexd exited 1, and init asked for `reboot,bootloader,bootstrap-apexd-failed`. That is the clean reset (`0x02`) of the 10:51 run.
+- Cause: `# CONFIG_BLK_DEV_WRITE_MOUNTED is not set`. When it is off, a block device that is open for writing cannot be mounted, and apexd keeps its loop devices open read-write. It defaults to `y`, but the kernel config starts from allnoconfig.
+  - Compared with `alldefconfig`, 99 default-`y` options are off. Kept for Android in `android.config`: `BLK_DEV_WRITE_MOUNTED`, `ARM64_TAGGED_ADDR_ABI` (bionic's heap pointer tagging), `COMPACTION`, `PID_NS`, `MQ_IOSCHED_DEADLINE`, `DNOTIFY`, `SYMBOLIC_ERRNAME`.
+  - Added to `cityman_day1.config`: the Cortex-A53 errata workarounds 819472, 824069, 826319 and 827319.
+  - The rest is errata for other CPUs, ARMv8.1+ features, HID/mouse drivers, and the tick/preemption choices made on purpose.
+- The new desk camera (C920, 1080p, owner, ~11:09) frames only the 950 XL, at an angle. `out/cam-crop.py` straightens the screen: line structure and some words are readable.
