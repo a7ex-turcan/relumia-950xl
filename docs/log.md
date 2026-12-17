@@ -1781,3 +1781,31 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
   - Nothing on the Android side writes them: the kernel has no charger driver, the FG driver has no write path for them, and healthd only reads.
   - After the 11:37 reset (battery ~40 °C) the limits were normal. The firmware that runs at every reset most likely chose them for a 45 °C battery (*not verified*).
   - Not written by me (charger rule). Next: a reset with the battery below 40 °C, then read them again. If they stay low, W10M charges it.
+
+## 17 Dec 2026, 15:19–15:36: build 11 + kernel #99: no more GPU faults, adb over USB; system_server crash-loops on a missing BPF map (#8, #9)
+
+- **15:19:53–15:26:32 `write_block.py super <build 11> --base <build 10>`**: the new `--base` mode compares the two images (52 s through the WSL share), sends only the changed 1 MiB chunks (**45 ranges, 65 MiB of 6144**, 3 s), writes them with `dd seek=… iflag=fullblock`, then reads the whole partition back: **`bb77b258…` both ways**. Before using it on super, it was tested on a 32 MiB `/tmp` file (4 ranges, read-back matched).
+- **Kernel #99** (`vmlinuz.efi d2ab0715…`, `Image 64df38fa…`) = #98 + **patch 0042** (qcom_iommu, msm8994 only):
+  - an `iotlb_sync_map` that invalidates the domain's ASID after every map while the SMMU is powered;
+  - a TLBIASID whenever a bank is programmed again at resume;
+  - a fault print saying whether the page table maps the faulting address;
+  - `qcom_iommu.tlbinv_on_map=0` turns the first part off.
+  - Downstream had the same workaround as `CONFIG_MSM_IOMMU_TLBINVAL_ON_MAP` ("older targets which have a hardware bug").
+- 15:27:37 kexec (logwrap ramdisk `57042378…`; battery 81 %, 46 °C, not charging since the 14:59 reset).
+- **15:28:52 `adb` on USB** (`18D1:4EE7`, ~46 s uptime): the configfs gadget from `init.mainline.usb.rc` and the gadget HAL work. The first Android shell on this phone.
+- **0 SMMU faults and no GPU hang in 250 s** (boot 98 had 25,000+ from 82 s on, then a hang and a reset). SurfaceFlinger started at 37 s and bootanim at 47 s. A screenshot (`screencap`) shows the LineageOS boot animation at 1440×2560.
+- **system_server crash-loops** (zygote restarted at 93, 138, 183 and 229 s): SIGABRT in `BpfMapRO<u64,u64>::abortOnMismatch` ← `meminfo::ReadProcessGpuUsageKb` ← `Debug.getGpuTotalUsageKb` (ActivityManager). `/sys/fs/bpf/map_gpuMem_gpu_mem_total_map` does not exist. Android 17's `BpfLoader-rs` failed to load:
+  - every tracepoint program (gpuMem, gpuWork, kernelWakelockDuration, memevents) with EINVAL: the kernel has no `PERF_EVENTS`/`FTRACE`, so no `BPF_EVENTS`;
+  - `timeInState`, which needs kernel BTF.
+- 73 × `pp done time out, lm=2` (the second mixer of the split display), as in boot 98.
+- The CPUs reached 76–83 °C (throttled to 384 MHz/960 MHz) and the battery 51 °C. **15:32:19 `adb reboot`**, Linux #93 back ~15:35, POFF `0x02`.
+- **Charger after this reset: 950 mA / 4240 mV, "Charging (Fast)"**, battery 45.7 °C. Three resets now fit one rule (*Live*): the firmware sets the charge limits from the battery's temperature at the reset:
+
+  | Battery at the reset | Limits |
+  |---|---|
+  | ~40 °C (11:37) | 2000 mA / 4350 mV |
+  | ~46 °C (now) | 950 mA / 4240 mV |
+  | hotter, in Android (14:59) | 300 mA / 3600 mV (no charging) |
+
+  Linux never changes them. A warm reset can leave the phone discharging until the next reset.
+- Next: kernel #100 with `PERF_EVENTS`, `FTRACE`, `KPROBES` and `KPROBE_EVENTS` (`tools/linux/android.config`).
