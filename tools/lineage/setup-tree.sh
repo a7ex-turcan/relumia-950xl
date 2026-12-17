@@ -4,6 +4,10 @@
 # after tools/lineage/sync.sh and an ANDROID=1 kernel build (tools/linux/docker-build.sh):
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u builder -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/setup-tree.sh
 # Copies, not symlinks: Soong wants the sources on the tree's own filesystem. Safe to run again.
+# rsync by content (--checksum) without keeping the repo's mtimes (no -t): a changed file gets the
+# time of the copy, so ninja rebuilds what depends on it. With -a a file edited before the last
+# build but synced after it kept an older mtime than its output and was skipped (17 Dec).
+SYNC="rsync -rlp --checksum --delete"
 set -euo pipefail
 REPO=/mnt/d/Projects/relumia-950xl
 SRC="${SRC:-$HOME/cityman-24.0}"
@@ -11,10 +15,10 @@ cd "$SRC"
 
 echo "== device/microsoft/cityman"
 mkdir -p device/microsoft
-rsync -a --delete "$REPO/android/device/microsoft/cityman/" device/microsoft/cityman/
+$SYNC "$REPO/android/device/microsoft/cityman/" device/microsoft/cityman/
 
 echo "== device/mainline/qcom-common/soc/msm8994 (not upstream)"
-rsync -a --delete "$REPO/android/qcom-common/soc/msm8994/" device/mainline/qcom-common/soc/msm8994/
+$SYNC "$REPO/android/qcom-common/soc/msm8994/" device/mainline/qcom-common/soc/msm8994/
 
 echo "== device/microsoft/cityman-kernel (out/android-kernel)"
 K="$REPO/out/android-kernel"

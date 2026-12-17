@@ -153,6 +153,11 @@ Each boot:
 - **17 Dec 05:09:** build 6 (the PHY armed from `init.cityman.rc`, #32): 8:13. D: went 18 → 16 GB
   free; each build grows the vhdx by 2–3 GB, partly through the new swap file's fresh blocks. Incremental builds
   now run with `SWAP_GB=0` (no swap file; Soong's analysis does not re-run for device-file changes).
+- **17 Dec 05:14:** builds 7–8 (`SWAP_GB=0`, 1:30 each, D: held at 16 GB). Build 7 missed the
+  early-init log change: `setup-tree.sh` synced with `rsync -a`, which kept the repo file's mtime
+  (03:01), older than build 6's copy (03:08), so ninja skipped it. It now syncs by content
+  without times. `super.img` raw sha `bddb3311…`, with the PHY armed and the kernel log copied
+  from early-init.
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
