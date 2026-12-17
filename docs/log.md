@@ -1972,3 +1972,28 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - Drawer 56.9 fps.
   - CPU zones 68–79 °C.
 - **Settings scroll today: 29 → 47 (60 Hz) → 53.5 (planes) → 58.4 fps (capacities).**
+
+## 17 Dec 2026, 19:30–20:15: GPU damage region, three resets in LineageOS, a reset log (#9)
+
+- **Mesa: freedreno's damage region** (`android/patches/external/mesa/0001-…`), ported from the Lumia 830's Mesa 20.3 patch to Mesa 26.2.3.
+  - With `EGL_KHR_partial_update`, a GMEM tile that lies wholly in the frame's damage region is not first loaded from memory ("restore"). In a full-window scroll, that saves reading the whole 1440×2560 buffer every frame.
+  - Switches: `debug.mesa.fd.damage=0` turns it off. `debug.mesa.fd.damage.log=1` logs every 100 tiled batches.
+  - The vendor's Mesa is `external/mesa` (built by `mesa3d_cross.mk`), not AOSP's `external/mesa3d`. My first build patched the wrong tree, and Mesa was not rebuilt.
+- **Build 16** (super `da2bbe00…`).
+  - 19:42–19:52: full write. My no-op first build had already rotated the delta base, so `super-prev.img` was a rebuild of build 15 and not the image the phone held (two builds of one tree differ in their bytes). The read-back matched.
+  - Fix: `make-boot-files.sh` no longer rotates. After a verified write, `tools/lineage/super-written.sh <sha>` hard-links the image as `~/super-live.img`, the next `--base`.
+- 19:52:59 `reboot.sh`, but Android came up only at 19:59:24. The first attempt reset before Android's system server started (no dropbox `SYSTEM_BOOT` for it); the cause is unknown.
+- **The damage region works:** Settings scroll, `fd damage: 45 of 100 batches restore colour, 53 had a damage region: 636 of their 636 tiles not restored`.
+- **Then three resets in LineageOS:**
+  - ~20:01:45 during the first A/B bench run, and ~20:04:00 nearly idle, each followed by a boot into Android (boots 20:02:26, 20:04:44).
+  - Not a panic or a hang: either one trips the PMIC watchdog (POFF `0x04`), which boots the shell.
+  - Android's battery at 20:05 read **37 %, 3384 mV at −821 mA, 51.5 °C**. That is ~0.45 Ω inside: a 2–3 A spike (A57s + GPU, more of them on the A57s since the capacities) would take it below the PMIC's undervoltage lock-out. That is a reading, not a proof.
+  - The A/B results of that run are void.
+- 20:06 to the shell (`adb reboot bootloader`): 38 %, 50 °C, health **Warm**, discharging at −366 mA on the firmware's limit.
+  - `chg-watch.sh` stopped itself on "health Warm", as designed.
+  - Restarted at 20:09:48 once health read Good (47.7 °C): 500 mA until ≤ 40 °C, then 1200 mA.
+- **Reset log:** the shell's initramfs now appends PM8994 `0x808`–`0x80f` (power-on, warm-reset and power-off reasons; POFF2 `0x20` = undervoltage) to XBOOTLDR's `/cityman/resets.log` on every boot. Shell kernel **#98** (Image `76f488ad…`, `vmlinuz.efi f261f14a…`).
+  - 20:12:38 RAM-tested by `kexec-linux.sh go`, with `boot-shell-once` set so the kexec stayed in the shell. Its first line: `lineage pon/warm/poff 808-80f: 21 00 00 00 02 00 00 00` (PS_HOLD, from the 20:06 `adb reboot bootloader`).
+  - The time field is the PMIC RTC's count, not wall time.
+- **20:13:26–20:13:29 EFIESP written:** `efiesp-cityman-k98.bin` **`bf83e34c…`** (base `f797916d…` = live, `--kernel`). 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present; read back OK.
+- In the next build: `init.cityman.rc` clock caps by property (`debug.cityman.a57_max`, `a53_max`, `gpu_max`), for A/B runs and a weak battery. `fps-bench.sh` gains shade, recents and cold-launch scenarios and samples the battery every 0.5 s; `tools/android/ab.sh` runs a switch both ways, in turns.

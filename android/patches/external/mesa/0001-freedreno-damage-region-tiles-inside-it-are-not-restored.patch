@@ -1,0 +1,249 @@
+freedreno: the damage region of a window (EGL_KHR_partial_update): tiles inside it are not restored
+
+Before a frame's first draw, Android's HWUI names the part of the window's back buffer it is going
+to draw anew (eglSetDamageRegionKHR); it keeps the rest from the buffer's earlier frame (buffer age).
+The Adreno draws in tiles of its own memory (GMEM), and a batch that does not begin with a clear
+first copies the buffer's old content into every tile (mem2gmem). For a window redrawn whole, as in
+a scroll, that is a pass over the whole 1440x2560 buffer (14 MiB) every frame for nothing.
+
+Mesa has the hook (pipe_screen::set_damage_region; with it EGL offers EGL_KHR_partial_update), but
+only lima and panfrost implement it. Here for freedreno:
+- The rectangle is kept on the buffer's resource.
+- A colour tile that lies wholly inside it is not restored (fd_gmem_needs_restore(), which the a4xx
+  code asks per tile).
+- It holds for the frame's first batch only: a later batch of the same frame has to find what the
+  first one drew.
+- One rectangle (HWUI gives one); with none or several, everything is restored as before.
+
+The DRI frontend handed a damage region to a drawable's first back buffer only ("new_mask"). Android's
+EGL gives a new buffer every frame and the region always comes first, so it now goes to every back
+buffer that was not there before.
+
+Switches, read when a process creates its screen:
+- debug.mesa.fd.damage=0 (FD_DAMAGE=0): no damage region, and EGL does not offer the extension.
+- debug.mesa.fd.damage.log=1 (FD_DAMAGE_LOG=1): every 100 tiled batches, a logcat line with how many
+  restore colour, how many have a damage region, and how many tiles skip the restore.
+
+Ported from the Lumia 830's patch for Mesa 20.3 (Adreno 305; ../relumia, 14 Dec 2026) to Mesa 26.2.3 (external/mesa, which mesa3d_cross.mk builds for the vendor partition)
+(pipe_framebuffer_state's cbufs are pipe_surfaces now, not pointers).
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index 9f7124d..4f518a7 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -13,6 +13,7 @@
+ #include "util/u_debug.h"
+ #include "util/u_dump.h"
+ #include "util/u_inlines.h"
++#include "util/log.h"
+ #include "util/u_memory.h"
+ #include "util/u_string.h"
+ #include "util/u_trace_gallium.h"
+@@ -693,6 +694,38 @@ flush_ring(struct fd_batch *batch)
+    }
+ }
+ 
++/* FD_DAMAGE_LOG=1, on Android debug.mesa.fd.damage.log=1 (read once per
++ * process): every 100 batches drawn by tiles, how many had a damage region
++ * and how many colour tiles were not restored because of it.
++ */
++DEBUG_GET_ONCE_BOOL_OPTION(fd_damage_log, "FD_DAMAGE_LOG", false)
++
++static void
++damage_log(struct fd_batch *batch, const struct fd_gmem_stateobj *gmem)
++{
++   static unsigned batches, damaged, restoring, skipped, tiles;
++   struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++   unsigned n = gmem->nbins_x * gmem->nbins_y;
++
++   batches++;
++   if (batch->restore & FD_BUFFER_COLOR)
++      restoring++;
++   if (pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
++       fd_resource(pfb->cbufs[0].texture)->has_damage) {
++      damaged++;
++      tiles += n;
++      for (unsigned i = 0; i < n; i++)
++         if (!fd_gmem_needs_restore(batch, &gmem->tile[i], FD_BUFFER_COLOR))
++            skipped++;
++   }
++   if (batches == 100) {
++      mesa_logi("fd damage: %u of 100 batches restore colour, %u had a damage "
++                "region: %u of their %u tiles not restored",
++                restoring, damaged, skipped, tiles);
++      batches = damaged = restoring = skipped = tiles = 0;
++   }
++}
++
+ void
+ fd_gmem_render_tiles(struct fd_batch *batch)
+ {
+@@ -784,6 +817,8 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+          pipe_surface_format(&pfb->zsbuf), pfb->width, pfb->height,
+          pfb->nr_cbufs, pfb->samples, gmem->nbins_x * gmem->nbins_y,
+          gmem->bin_w, gmem->bin_h);
++      if (debug_get_option_fd_damage_log())
++         damage_log(batch, gmem);
+       if (ctx->query_prepare)
+          ctx->query_prepare(batch, gmem->nbins_x * gmem->nbins_y);
+       render_tiles(batch, gmem);
+@@ -797,6 +832,12 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+       ctx->stats.batch_gmem++;
+    }
+ 
++   /* The damage region held for this batch only: what a later batch of the
++    * same frame finds in the buffer is this one's picture.
++    */
++   if (pfb->nr_cbufs > 0 && pfb->cbufs[0].texture)
++      fd_resource(pfb->cbufs[0].texture)->has_damage = false;
++
+    flush_ring(batch);
+ 
+    u_trace_flush(&batch->trace, NULL, U_TRACE_FRAME_UNKNOWN, false);
+@@ -832,6 +873,24 @@ fd_gmem_needs_restore(struct fd_batch *batch, const struct fd_tile *tile,
+    if (!(batch->restore & buffers))
+       return false;
+ 
++   /* The colour of a tile that lies wholly in the damage region of a
++    * window's back buffer: the app draws all of it anew.
++    */
++   if (!(buffers & ~FD_BUFFER_COLOR)) {
++      struct pipe_framebuffer_state *pfb = &batch->framebuffer;
++
++      if (pfb->nr_cbufs == 1 && pfb->cbufs[0].texture) {
++         struct fd_resource *rsc = fd_resource(pfb->cbufs[0].texture);
++
++         if (rsc->has_damage &&
++             tile->xoff >= rsc->damage.minx &&
++             tile->yoff >= rsc->damage.miny &&
++             tile->xoff + tile->bin_w <= rsc->damage.maxx &&
++             tile->yoff + tile->bin_h <= rsc->damage.maxy)
++            return false;
++      }
++   }
++
+    return true;
+ }
+ 
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
+index 158df79..7728304 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.c
++++ b/src/gallium/drivers/freedreno/freedreno_resource.c
+@@ -17,6 +17,7 @@
+ #include "util/u_string.h"
+ #include "util/u_surface.h"
+ #include "util/u_transfer.h"
++#include "util/u_debug.h"
+ 
+ #include "decode/util.h"
+ 
+@@ -1793,6 +1794,42 @@ fd_memobj_destroy(struct pipe_screen *pscreen,
+    free(pmemobj);
+ }
+ 
++/* EGL_KHR_partial_update: before a frame's first draw the app names the part
++ * of the back buffer it is going to draw anew; what was there is undefined
++ * from then on, the rest is kept. A tiler brings a buffer's old content into
++ * each tile before it draws, unless the batch began with a clear: with the
++ * damage region the tiles wholly inside it can go without (see
++ * fd_gmem_needs_restore()). Android's HWUI gives one rectangle; with none or
++ * several everything is restored as before.
++ */
++static void
++fd_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *prsc,
++                     unsigned int nrects, const struct pipe_box *rects)
++{
++   struct fd_resource *rsc = fd_resource(prsc);
++
++   rsc->has_damage = false;
++   if (nrects != 1)
++      return;
++
++   /* The rectangle has its origin at the bottom left, the surface its first
++    * line at the top (as in panfrost).
++    */
++   int x0 = MAX2(rects[0].x, 0);
++   int x1 = MIN2(rects[0].x + rects[0].width, (int)prsc->width0);
++   int y0 = MAX2((int)prsc->height0 - (rects[0].y + rects[0].height), 0);
++   int y1 = MIN2((int)prsc->height0 - rects[0].y, (int)prsc->height0);
++
++   if (x1 <= x0 || y1 <= y0)
++      return;
++
++   rsc->damage.minx = x0;
++   rsc->damage.miny = y0;
++   rsc->damage.maxx = x1;
++   rsc->damage.maxy = y1;
++   rsc->has_damage = true;
++}
++
+ void
+ fd_resource_screen_init(struct pipe_screen *pscreen)
+ {
+@@ -1804,6 +1841,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+     */
+    pscreen->resource_create_with_modifiers = fd_resource_create_with_modifiers;
+    pscreen->resource_from_handle = fd_resource_from_handle;
++   /* FD_DAMAGE=0, on Android debug.mesa.fd.damage=0 (read when a process
++    * creates its screen): no damage region, and EGL does not offer
++    * EGL_KHR_partial_update
++    */
++   if (debug_get_bool_option("FD_DAMAGE", true))
++      pscreen->set_damage_region = fd_set_damage_region;
+    pscreen->resource_get_handle = fd_resource_get_handle;
+    pscreen->resource_get_param = fd_resource_get_param;
+    pscreen->resource_destroy = u_transfer_helper_resource_destroy;
+diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
+index ed04d2e..16bb17e 100644
+--- a/src/gallium/drivers/freedreno/freedreno_resource.h
++++ b/src/gallium/drivers/freedreno/freedreno_resource.h
+@@ -113,6 +113,15 @@ struct fd_resource {
+    bool valid;
+    struct renderonly_scanout *scanout;
+ 
++   /* The damage region of a window's back buffer (EGL_KHR_partial_update):
++    * the part the app has said it draws anew, so its old content is not
++    * needed. One rectangle, y from the top. A tile wholly inside it is not
++    * restored from memory (fd_gmem_needs_restore()). It holds for the frame's
++    * first batch: fd_gmem_render_tiles() takes it away.
++    */
++   bool has_damage;
++   struct pipe_scissor_state damage;
++
+    /* reference to the resource holding stencil data for a z32_s8 texture */
+    /* TODO rename to secondary or auxiliary? */
+    struct fd_resource *stencil;
+diff --git a/src/gallium/frontends/dri/dri_drawable.c b/src/gallium/frontends/dri/dri_drawable.c
+index 2efcb63..11c2034 100644
+--- a/src/gallium/frontends/dri/dri_drawable.c
++++ b/src/gallium/frontends/dri/dri_drawable.c
+@@ -68,6 +68,9 @@ dri_st_framebuffer_validate(struct st_context *st,
+    /* record newly allocated textures */
+    new_mask = (statt_mask & ~drawable->texture_mask);
+ 
++   /* only compared with the new one below */
++   struct pipe_resource *old_back = textures[ST_ATTACHMENT_BACK_LEFT];
++
+    do {
+       lastStamp = drawable->lastStamp;
+       new_stamp = (drawable->texture_stamp != lastStamp);
+@@ -89,10 +92,17 @@ dri_st_framebuffer_validate(struct st_context *st,
+       }
+    } while (lastStamp != drawable->lastStamp);
+ 
+-   /* Flush the pending set_damage_region request. */
++   /* Flush the pending set_damage_region request: to a back buffer that was
++    * not there before. Android hands over a new one for every frame, and
++    * eglSetDamageRegionKHR() comes before the frame's first draw, which is
++    * what brings the buffer here; "new_mask" alone holds for a drawable's
++    * first frame only.
++    */
+    struct pipe_screen *pscreen = screen->base.screen;
+ 
+-   if (new_mask & (1 << ST_ATTACHMENT_BACK_LEFT) &&
++   if ((new_mask & (1 << ST_ATTACHMENT_BACK_LEFT) ||
++        (textures[ST_ATTACHMENT_BACK_LEFT] &&
++         textures[ST_ATTACHMENT_BACK_LEFT] != old_back)) &&
+        pscreen->set_damage_region) {
+       struct pipe_resource *resource = textures[ST_ATTACHMENT_BACK_LEFT];
+ 

@@ -70,6 +70,19 @@ on property:sys.boot_completed=1
     # boot finished: stop the bring-up kernel log copy
     stop cityman_klog
 
+# Clock caps, for measurements over adb and for a weak battery (#9, 17 Dec: a hot battery at 37 %
+# sagged to 3.38 V at 0.8 A, and LineageOS reset itself three times under load). debug.* can be set
+# by adb's shell, so: setprop debug.cityman.a57_max 1536000 (kHz; 9999999 lifts it, as a rate above
+# the top one means the top one), debug.cityman.a53_max likewise, debug.cityman.gpu_max 450000000 (Hz)
+on property:debug.cityman.a57_max=*
+    write /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq ${debug.cityman.a57_max}
+
+on property:debug.cityman.a53_max=*
+    write /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq ${debug.cityman.a53_max}
+
+on property:debug.cityman.gpu_max=*
+    write /sys/class/devfreq/fdb00000.gpu/max_freq ${debug.cityman.gpu_max}
+
 # /dev/watchdog is the APSS watchdog (qcom-wdt, built in, so registered first); watchdogd feeds it
 # every 10 s with a 30 s timeout. It is slow to bite on this phone (~4 min when idle, Linux 16 Dec)
 # and off in suspend: the PMIC watchdog above is the reliable one

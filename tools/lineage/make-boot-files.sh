@@ -8,10 +8,11 @@
 #              boot of Android's kernel) and the recovery ramdisk. On the phone:
 #              tools/phone/xbootldr-sync.sh
 #   cmdline.txt, SHA256SUMS
-#   super.img  raw (unsparsed), for tools/write_block.py super: 6 GiB, but mostly holes on ext4;
-#              the one it replaces moves to ~/super-prev.img (write_block.py's --base)
+#   super.img  raw (unsparsed), for tools/write_block.py super: 6 GiB, but mostly holes on ext4
 #              (on D: it would take all 6 GiB); Windows reads it as
 #              \\wsl.localhost\relumia-build\home\builder\android-boot\super.img
+#              After a verified write: tools/lineage/super-written.sh, which keeps it as ~/super-live.img,
+#              the --base of the next write_block.py (only the changed MiB are written)
 # As builder in relumia-build:
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u builder -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/make-boot-files.sh
 set -euo pipefail
@@ -19,9 +20,9 @@ SRC="${SRC:-$HOME/cityman-24.0}"
 P="$SRC/out/target/product/cityman"
 K="$SRC/device/microsoft/cityman-kernel"
 O="$HOME/android-boot"
-# the previous super.img stays as ~/super-prev.img: what the phone holds, the --base of the next
-# write_block.py (only the changed MiB are written)
-[ -f "$O/super.img" ] && mv "$O/super.img" "$HOME/super-prev.img"
+# ~/super-live.img (a hard link to the image last written, tools/lineage/super-written.sh) survives this.
+# Until 17 Dec the old super.img moved to ~/super-prev.img here, and a build that was never written
+# took the place of the one the phone held: two rebuilds of the same tree differ in their bytes.
 rm -rf "$O"
 mkdir -p "$O/xbootldr/cityman/android"
 A="$O/xbootldr/cityman/android"

@@ -100,6 +100,33 @@ boot_android() {
     umount $X
     ANDROID_MSG="cityman-kexec failed"; return 1
 }
+# Every boot appends the PM8994's reset registers to XBOOTLDR's /cityman/resets.log (#9, 17 Dec:
+# LineageOS reset itself with no kernel message, and the next boot overwrote the reason). One line:
+# the time (the PMIC RTC), the boot entry, then 0x808-0x80f in order: PON_REASON1 (why it powered on),
+# 0x809, WARM_RESET_REASON1/2, POFF_REASON1/2 (why it last powered off: POFF1 0x02 PS_HOLD, 0x04 PMIC
+# watchdog; POFF2 0x10 thermal fault, 0x20 undervoltage (UVLO), 0x40 over-temperature, 0x80 stage 3
+# reset), 0x80e, 0x80f. Read with only these 8 register lines, never the whole regmap file.
+log_reset() {
+    mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+    PON=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x808)) count=8 2>/dev/null | cut -d' ' -f2 | tr '\n' ' ')
+    XL=""
+    for i in 1 2 3 4 5 6 7 8 9 10; do XL=$(part_dev xbootldr) && break; sleep 1; done
+    [ -n "$XL" ] || return 0
+    mkdir -p /mnt/xbl-log
+    mount -t vfat -o rw,noatime "$XL" /mnt/xbl-log 2>/dev/null || return 0
+    if [ -d /mnt/xbl-log/cityman ]; then
+        L=/mnt/xbl-log/cityman/resets.log
+        # keep it small: the last 500 lines
+        [ -f $L ] && [ $(wc -l < $L) -gt 600 ] && tail -500 $L > $L.tmp && mv $L.tmp $L
+        echo "$(date '+%F %T') $1 pon/warm/poff 808-80f: $PON" >> $L
+    fi
+    sync; umount /mnt/xbl-log
+}
+if grep -q 'cityman\.boot=android' /proc/cmdline; then
+    log_reset lineage
+else
+    log_reset shell
+fi
 if grep -q 'cityman\.boot=android' /proc/cmdline; then
     echo "Boot menu: LineageOS"
     boot_android

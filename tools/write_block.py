@@ -12,7 +12,7 @@ Usage:
     .venv/Scripts/python tools/write_block.py <partition name | /tmp/file> <image file> [--base <image>]
     e.g.  .venv/Scripts/python tools/write_block.py super out/android/super.img
 
---base <image>: the image the partition holds now (a previous build's super.img, 17 Dec). Only the
+--base <image>: the image the partition holds now (~/super-live.img, see tools/lineage/super-written.sh). Only the
 1 MiB chunks where the new image differs from it are sent and written, in one stream: the phone
 reads the ranges with `dd iflag=fullblock` at their offsets. Afterwards the whole partition is read
 back and must hash like the new image; if the partition did not hold the base, that check fails,
