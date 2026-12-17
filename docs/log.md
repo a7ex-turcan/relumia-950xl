@@ -1809,3 +1809,22 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 
   Linux never changes them. A warm reset can leave the phone discharging until the next reset.
 - Next: kernel #100 with `PERF_EVENTS`, `FTRACE`, `KPROBES` and `KPROBE_EVENTS` (`tools/linux/android.config`).
+
+## 17 Dec 2026, 15:45–16:05: kernel #100 + build 12: **LineageOS boots to the setup wizard** (#8)
+
+- **Kernel #100** (`vmlinuz.efi 9d61bb99…`, `Image 2355eb38…`) = #99 + `PERF_EVENTS`, `FTRACE`, `KPROBES` and `KPROBE_EVENTS`, which turn on `BPF_EVENTS` and `TRACING` (`tools/linux/android.config`).
+  - Near-full rebuild. The modules changed too (`struct module` gains tracepoint and kprobe fields), so vendor was rebuilt: Lineage build 12 took 1:24.
+  - The ramdisk is unchanged (`64944289…`).
+- **15:50:46–15:57:13 `write_block.py super --base`**: 42 ranges, 84 MiB; read back **`a9d1876e…`**.
+- 15:57:22 kexec (battery 77 %, 46.7 °C, charging at 950 mA / 4240 mV). **15:58:33 adb.**
+- What the BPF loader does now:
+  - `map_gpuMem_gpu_mem_total_map` and the other tracepoint programs' maps are pinned.
+  - Still failing: `timeInState` and `dmabufIter` (no kernel BTF), and `fuseMedia` (no fuse-bpf). Nothing aborts on them.
+- **system_server runs once and stays up** (zygote started once). **`sys.boot_completed=1` at ~120 s.** The boot animation stopped.
+  - `screencap`: **"Welcome to LineageOS"**, the setup wizard, with the Wi-Fi and charging icons.
+- The panel was dark at first: Android had put the screen to sleep after its 60 s timeout (`mWakefulness=Asleep`, viewport inactive, touch mapper DISABLED).
+  - `input keyevent KEYCODE_WAKEUP` woke it. **The desk camera shows the setup wizard on the phone's own panel.**
+  - The touch mapper is then DIRECT (Synaptics S3708AR, 1440×2560). Backlight `cityman-panel` 211/255.
+  - Screen timeout set to 5 min (`settings put system screen_off_timeout 300000`).
+- Input devices: touch, power key, volume (resin + gpio-keys), hall sensor, haptics.
+- At ~200 s: Android shows USB powered and charging (75 %, 50.5 °C). CPUs 75–87 °C, mostly the first boot's media scan (102 % CPU) and the setup wizard.
