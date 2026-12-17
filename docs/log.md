@@ -2003,3 +2003,60 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - Android's kernel log at boot showed **`msm_mdp … pp done time out, lm=2`** 13 times in 110 s (rate-limited).
   - Each one is a commit that waited mdp5's whole 50 ms for the command-mode transfer to finish. They likely match the 66 ms present intervals in the bench (3 per Settings run).
   - `fps-bench.sh` now counts them per scenario, along with the mean GPU/A53/A57 clocks.
+
+## 17 Dec 2026, 20:40–22:35: undervoltage confirmed, the A57s capped, GPU and HWUI measurements (#9, #37)
+
+- 20:43–21:33 in the shell, `chg-watch` at 1200 mA: ~+755 mA into the battery at 40.7 °C, **36 → 60 %**.
+- **The display in the shell:** `kmscube -c 600` (Alpine chroot) ran at **59.77 fps** with **0** `pp done time out` and 1377 msm IRQs.
+  - So the panel refreshes at 59.77 Hz, not the mode's 60.01 Hz, and the timeouts need Android's conditions.
+  - `kmscube` and `modetest -v` stop as soon as stdin closes ("user interrupted!"): feed them `sleep 120 |`.
+- 21:40 `reboot.sh` → build 17, `boot_completed` 21:42: 61 %, 3635 mV, 44.2 °C.
+  - SurfaceFlinger's `VSyncTracker` has learned the real period, `ideal period 16.66ms: period = 16.73ms`, while its mode still says 60.01 Hz.
+- **21:43 the phone reset under `fps-bench.sh`** as the Settings scroll began; it was back in Android at 21:44.
+  - At 21:45:50, in the shell, `/cityman/resets.log` read **`22 00 00 00 00 20 00 00`**.
+  - **POFF2 `0x20` = UVLO** (undervoltage lock-out); PON1 `0x22` = SMPL + PON1.
+  - **The cause of #37 is confirmed: this battery collapses under Android's peak load, even at 61 %.**
+- 21:47 the A57 cluster's draw in the shell (`out/a57-power.sh`: 4 busy loops on CPUs 4–7, the battery sampled every 0.5 s for 4 s, 500 mA input):
+
+  | A57 | Battery current | Lowest voltage | Hottest zone |
+  |---|---|---|---|
+  | idle | −79 mA | 3880 mV | 56 °C |
+  | 864 MHz | −1004 mA | 3596 mV | 82 °C |
+  | 1248 MHz | −978 mA | 3574 mV | 77 °C |
+  | 1536 MHz | −971 mA | 3561 mV | 90 °C |
+  | 1728 MHz (1.225 V) | −1188 mA | 3430 mV | 88 °C |
+
+  The cores reach 80–90 °C in seconds (leakage, throttling). The script stops below 3.45 V, so it stopped there. Posted on #37.
+- **Build 18** (`7bf0bce7…`): `vendor.prop` sets **`debug.cityman.a57_max=1536000`** from the boot on (no 1.225 V corner).
+  - 21:52:10–21:58:38 delta write, A57s offline during the read-back; read back OK.
+  - 21:58:50 `reboot.sh`, `boot_completed` 22:00:56: 55 %, 46 °C. `scaling_max_freq` read 633600 at first (the boot's thermal limit) and 1536000 once the cores cooled.
+- **22:02 `fps-bench.sh b18`, no reset:**
+
+  | Scenario | fps | Janky | Battery mean | Lowest voltage | Mean GPU |
+  |---|---|---|---|---|---|
+  | Settings | 58.3 | 6.3 % | −926 mA | 3433 mV | 533 MHz |
+  | Drawer | 53.8 | 9.7 % | −685 mA | 3476 mV | 419 MHz |
+  | Shade | 52.5 | 14.9 % | −588 mA | 3403 mV | 289 MHz |
+  | Recents | 58.5 | 6.6 % | −537 mA | 3556 mV | 218 MHz |
+
+  0 pp-done timeouts in every scenario. The battery current is the load less the firmware's 500 mA USB input; the most drawn was −1585 mA.
+- **A/B runs (`ab.sh`, 2 rounds each, Settings + drawer):**
+  - **Damage region** (`debug.mesa.fd.damage` 0/1): no difference beyond the noise, in either fps or current (±50 mA). It stays on.
+  - **Sysmem against GMEM** (`debug.mesa.fd.mesa.debug sysmem`): sysmem draws **~200 mA more** in Settings (−1277/−1307 against −1075/−1101 mA) for the same fps. GMEM stays.
+  - **GPU capped at 388 MHz** (`debug.cityman.gpu_max`): Settings at **58.8/58.7 fps against 57.0/58.9** uncapped, and **−868/−911 against −952/−1060 mA**; mean GPU clock 350 against 537 MHz. The drawer was within the noise.
+    - msm's devfreq (`simple_ondemand`, `upthreshold` 50) jumps to 628 MHz whenever a window is more than 50 % busy, which is more clock than a 60 Hz scroll needs.
+- **Brightness:** Android's setting 102 puts **211/255** on the panel. drm_hwcomposer applies the HLG curve because the backlight has no `scale` of "linear".
+  - On the dark Settings page, 255 against 1 is only 17 mA (AMOLED, dark theme).
+  - `am compat disable 171228096` (the stretch overscroll) is refused: the build is not debuggable (`ro.debuggable=0`).
+- **The shade's frames** (`tools/android/framestats.py`, new: the stages of each HWUI frame from `gfxinfo framestats`), SystemUI, 143 frames:
+  - Medians: UI thread 8.5 ms, GL issue 7.2, GPU 7.9, total 27.4 ms. p90: UI thread 34.4 ms.
+  - 130 frames over 16.7 ms; longest stage: UI thread 54, GL issue 43, GPU 26.
+  - SystemUI's UI thread and Skia's GL issue cost (CPU) bound it.
+- **Build 19:** `init.cityman.rc` sets msm's devfreq `upthreshold`/`downdifferential` from `debug.cityman.gpu_up`/`gpu_down`. Android does not mount debugfs, so init mounts it (mode 0700) only for the write.
+  - The `gpu_max` comment is fixed: for devfreq, 9999999 Hz means the lowest rate; 999999999 lifts the cap.
+- **Build 20** = build 19 + **`android/patches/frameworks/base/0001-hwui-stretch-as-scale-by-a-property.patch`**, the 830's patch.
+  - `debug.hwui.stretch_as_scale=true` makes the overscroll stretch a plain matrix: no offscreen layer and no shader pass over the screen.
+  - Default off.
+- 22:24:45 `adb reboot bootloader` → shell 22:25:46: 51 %, 44 °C. This boot the firmware set the charger to a 300 mA input, 2000 mA FCC and 4350 mV (#34: it picks them at reset). `chg-watch` holds 500 mA until ≤ 40 °C.
+- **22:26–22:32 build 20** (`6b7fba23…`), delta write against build 18, read back OK; `super-live.img` = build 20.
+- 22:33 charging in the shell (`out/wait-charge.sh`, to 60 %).

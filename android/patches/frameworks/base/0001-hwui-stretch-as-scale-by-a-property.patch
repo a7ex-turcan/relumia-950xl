@@ -1,0 +1,87 @@
+hwui: the stretch overscroll as a plain scale, by a property (debug.hwui.stretch_as_scale)
+
+Ported from the Lumia 830's tree (../relumia, Android 13 HWUI) to LineageOS 24.0.
+
+A scrolling view that reaches its end stretches. On a "high end" device (isHighEndGfx, so every
+device that is not low-RAM) HWUI draws that view into an offscreen layer in every frame of the
+effect, then draws the layer to the window through the stretch shader: a second full pass over
+most of the screen, on a GPU (Adreno 430, 1440x2560) that is already near its top clock while
+Settings scrolls. On low-end devices HWUI instead concatenates a linear stretch matrix
+(StretchEffectBehavior::UniformScale): no layer and no shader.
+
+debug.hwui.stretch_as_scale=true picks the low-end behaviour without the rest of what
+setIsHighEndGfx(false) brings (no hardware rendering in persistent processes such as SystemUI).
+Properties::load() reads it, so a process started after the property is set uses it.
+Default false: nothing changes without the property.
+
+diff --git a/libs/hwui/Properties.cpp b/libs/hwui/Properties.cpp
+index 9cd7871db..1468fcea6 100644
+--- a/libs/hwui/Properties.cpp
++++ b/libs/hwui/Properties.cpp
+@@ -40,6 +40,7 @@ bool Properties::debugTraceGpuResourceCategories = false;
+ bool Properties::showDirtyRegions = false;
+ bool Properties::skipEmptyFrames = true;
+ bool Properties::useBufferAge = true;
++bool Properties::stretchAsScale = false;
+ bool Properties::enablePartialUpdates = true;
+ // Default true unless otherwise specified in RenderThread Configuration
+ bool Properties::enableRenderEffectCache = true;
+@@ -133,6 +134,7 @@ bool Properties::load() {
+ 
+     skipEmptyFrames = base::GetBoolProperty(PROPERTY_SKIP_EMPTY_DAMAGE, true);
+     useBufferAge = base::GetBoolProperty(PROPERTY_USE_BUFFER_AGE, true);
++    stretchAsScale = base::GetBoolProperty(PROPERTY_STRETCH_AS_SCALE, false);
+     enablePartialUpdates = base::GetBoolProperty(PROPERTY_ENABLE_PARTIAL_UPDATES, true);
+ 
+     filterOutTestOverhead = base::GetBoolProperty(PROPERTY_FILTER_TEST_OVERHEAD, false);
+diff --git a/libs/hwui/Properties.h b/libs/hwui/Properties.h
+index 88928e4fe..40381e096 100644
+--- a/libs/hwui/Properties.h
++++ b/libs/hwui/Properties.h
+@@ -116,6 +116,14 @@ enum DebugLevel {
+  */
+ #define PROPERTY_USE_BUFFER_AGE "debug.hwui.use_buffer_age"
+ 
++/**
++ * The stretch at a scrolling view's end as a plain scale of the view's own drawing, with no layer
++ * and no shader, whatever setIsHighEndGfx said. Otherwise the whole view is drawn into a layer in
++ * every frame of the effect and the layer to the window: a second pass over the screen.
++ * Default is "false".
++ */
++#define PROPERTY_STRETCH_AS_SCALE "debug.hwui.stretch_as_scale"
++
+ /**
+  * Setting this to "false" will force HWUI to always do full-redraws of the surface.
+  * This will disable the use of EGL_EXT_buffer_age and BUFFER_PRESERVED.
+@@ -290,6 +298,7 @@ public:
+     // TODO: Remove after stabilization period
+     static bool skipEmptyFrames;
+     static bool useBufferAge;
++    static bool stretchAsScale;
+     static bool enablePartialUpdates;
+     static bool enableRenderEffectCache;
+ 
+@@ -367,7 +376,7 @@ public:
+     static bool bitmapAshmemLongName;
+ 
+     static StretchEffectBehavior getStretchEffectBehavior() {
+-        return stretchEffectBehavior;
++        return stretchAsScale ? StretchEffectBehavior::UniformScale : stretchEffectBehavior;
+     }
+ 
+     static void setIsHighEndGfx(bool isHighEndGfx) {
+diff --git a/libs/hwui/effects/StretchEffect.h b/libs/hwui/effects/StretchEffect.h
+index 7eb640447..f044ca144 100644
+--- a/libs/hwui/effects/StretchEffect.h
++++ b/libs/hwui/effects/StretchEffect.h
+@@ -108,7 +108,9 @@ public:
+     }
+ 
+     bool requiresLayer() const {
+-        return !isEmpty();
++        // As a plain scale (PROPERTY_STRETCH_AS_SCALE) the stretch is a matrix on the canvas the
++        // view is drawn to: it needs no layer.
++        return !isEmpty() && !Properties::stretchAsScale;
+     }
+ 
+     void clear() {
