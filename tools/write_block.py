@@ -9,8 +9,15 @@ may be mounted, and the image must fit. The phone listens with `nc` and pipes th
 again. This side hashes what it sends. All three hashes must agree.
 
 Usage:
-    .venv/Scripts/python tools/write_block.py <partition name | /tmp/file> <image file>
+    .venv/Scripts/python tools/write_block.py <partition name | /tmp/file> <image file> [--base <image>]
     e.g.  .venv/Scripts/python tools/write_block.py super out/android/super.img
+
+--base <image>: the image the partition holds now (a previous build's super.img, 17 Dec). Only the
+1 MiB chunks where the new image differs from it are sent and written, in one stream: the phone
+reads the ranges with `dd iflag=fullblock` at their offsets. Afterwards the whole partition is read
+back and must hash like the new image; if the partition did not hold the base, that check fails,
+and a write without --base puts it right. A rebuild of super changes some tens of MB of its 6 GiB,
+so this saves minutes of eMMC writes and the heat they bring.
 """
 import hashlib
 import os
@@ -44,12 +51,38 @@ def find_partition(name: str) -> str:
     return f"/dev/{dev}", int(size) * 512
 
 
+def changed_ranges(image: str, base: str):
+    """[(first MiB, MiB count)] where image differs from base, and image's sha256."""
+    ranges, h = [], hashlib.sha256()
+    with open(image, "rb") as fi, open(base, "rb") as fb:
+        i = 0
+        while True:
+            a = fi.read(CHUNK)
+            if not a:
+                break
+            h.update(a)
+            if a != fb.read(CHUNK):
+                if ranges and ranges[-1][0] + ranges[-1][1] == i:
+                    ranges[-1][1] += 1
+                else:
+                    ranges.append([i, 1])
+            i += 1
+    return ranges, h.hexdigest()
+
+
 def main() -> int:
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    base = None
+    if len(args) == 4 and args[2] == "--base":
+        base = args[3]
+        args = args[:2]
+    if len(args) != 2:
         print(__doc__)
         return 2
-    target, image = sys.argv[1], sys.argv[2]
+    target, image = args
     size = os.path.getsize(image)
+    if base is not None and (os.path.getsize(base) != size or size % CHUNK):
+        raise SystemExit(f"write: --base must be as big as the image, a whole number of MiB")
 
     if target.startswith("/tmp/") and "/" not in target[5:] and ".." not in target:
         dev, room = target, None
@@ -68,6 +101,8 @@ def main() -> int:
     print(f"write: {image} ({size} bytes) -> {dev}" + (f" ({room} bytes)" if room else ""), flush=True)
 
     tag = "/tmp/write-blk"
+    if base is not None:
+        return write_delta(dev, image, base, size, tag)
     phone(f"killall nc 2>/dev/null; rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done {tag}.rc; mkfifo {tag}.fifo")
     phone(f"(sha256sum < {tag}.fifo > {tag}.sha) </dev/null >/dev/null 2>&1 &")
     phone(f"((nc -l -p {PORT} < /dev/null | tee {tag}.fifo | dd of={dev} bs=4M conv=fsync 2>{tag}.err;"
@@ -128,6 +163,75 @@ def main() -> int:
     print(f"write: sha256 read back {readback or '(none)'}", flush=True)
     ok = rc == "0" and sent == size and local == streamed == readback
     print("write: OK" if ok else "write: FAILED", flush=True)
+    return 0 if ok else 1
+
+
+def write_delta(dev: str, image: str, base: str, size: int, tag: str) -> int:
+    t0 = time.time()
+    ranges, full = changed_ranges(image, base)
+    n = sum(c for _, c in ranges)
+    print(f"write: {len(ranges)} changed ranges, {n} MiB of {size >> 20} (compared in {time.time() - t0:.0f} s)",
+          flush=True)
+    phone(f"killall nc 2>/dev/null; rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done {tag}.rc {tag}.ranges;"
+          f" mkfifo {tag}.fifo; touch {tag}.ranges")
+    for i in range(0, len(ranges), 200):
+        lines = "\\n".join(f"{a} {c}" for a, c in ranges[i:i + 200])
+        phone(f"printf '{lines}\\n' >> {tag}.ranges")
+    got = phone(f"wc -l < {tag}.ranges")
+    if int(got or 0) != len(ranges):
+        raise SystemExit(f"write: the phone has {got} of {len(ranges)} ranges")
+
+    h = hashlib.sha256()
+    if ranges:
+        phone(f"(sha256sum < {tag}.fifo > {tag}.sha) </dev/null >/dev/null 2>&1 &")
+        phone(f"((nc -l -p {PORT} < /dev/null | tee {tag}.fifo | (while read off cnt <&3; do"
+              f" dd of={dev} bs=1M seek=$off count=$cnt iflag=fullblock conv=notrunc 2>>{tag}.err || exit 1;"
+              f" done 3< {tag}.ranges; sync); echo $? > {tag}.rc); touch {tag}.done) </dev/null >/dev/null 2>&1 &")
+        s = None
+        for _ in range(40):
+            try:
+                s = socket.create_connection((HOST, PORT), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.25)
+        if s is None:
+            raise SystemExit(f"write: nothing listening on {HOST}:{PORT}")
+        s.settimeout(120)
+        t1 = time.time()
+        with s, open(image, "rb") as f:
+            for a, c in ranges:
+                f.seek(a * CHUNK)
+                for _ in range(c):
+                    chunk = f.read(CHUNK)
+                    s.sendall(chunk)
+                    h.update(chunk)
+            s.shutdown(socket.SHUT_WR)
+        print(f"write: sent {n} MiB in {time.time() - t1:.0f} s", flush=True)
+        for _ in range(600):
+            if phone(f"test -e {tag}.done && echo y") == "y":
+                break
+            time.sleep(1)
+        streamed = phone(f"cat {tag}.sha").split(" ")[0]
+        rc = phone(f"cat {tag}.rc 2>/dev/null")
+        print(f"write: phone dd loop exit {rc or '?'}; sha256 of the changed chunks: pc {h.hexdigest()[:16]}…,"
+              f" streamed {streamed[:16] or '(none)'}…", flush=True)
+        if rc != "0" or streamed != h.hexdigest():
+            print("write: FAILED (the partition may now be a mix: write it again without --base)", flush=True)
+            return 1
+    phone(f"rm -f {tag}.fifo {tag}.sha {tag}.err {tag}.done {tag}.rc {tag}.ranges")
+
+    phone(f"(head -c {size} {dev} | sha256sum > {tag}.rb; touch {tag}.rbdone) </dev/null >/dev/null 2>&1 &")
+    readback = ""
+    for _ in range(1200):
+        if phone(f"test -e {tag}.rbdone && echo y") == "y":
+            readback = phone(f"cat {tag}.rb").split(" ")[0]
+            break
+        time.sleep(1)
+    phone(f"rm -f {tag}.rb {tag}.rbdone")
+    print(f"write: sha256 image     {full}", flush=True)
+    print(f"write: sha256 read back {readback or '(none)'}", flush=True)
+    ok = readback == full
+    print("write: OK" if ok else "write: FAILED (did the partition hold --base? write it without --base)", flush=True)
     return 0 if ok else 1
 
 
