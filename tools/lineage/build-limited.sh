@@ -53,6 +53,10 @@ set +e
 su builder -c "JOBS=$JOBS USE_CCACHE=${USE_CCACHE:-1} bash /mnt/d/Projects/relumia-950xl/tools/lineage/build.sh $*"
 rc=$?
 kill $KEEPER 2>/dev/null
+# The swap file is only needed for Soong's analysis. Removing it lets ext4 reuse its 32 GB for the
+# next build's output, space the vhdx already holds, instead of growing the vhdx on D:
+# (17 Dec: D: went from 38 to 21 GB free in the last build; deleting it mid-build freed 30 GB).
+swapoff "$SWAP" 2>/dev/null && rm -f "$SWAP"
 give_back
 echo "the VM holds $(held) GB after the build"
 exit $rc

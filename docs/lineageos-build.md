@@ -43,7 +43,7 @@ runs from: [android-partitions.md](android-partitions.md). Started 17 Dec 2026.
 | The Android kernel | `ANDROID=1 bash tools/linux/docker-build.sh` (own volume `relumia-950xl-kbuild-android`, output `out/android-kernel/`) |
 | Device tree, SoC, kernel, firmware into the tree | `… -u builder -- bash …/tools/lineage/setup-tree.sh` |
 | Build | `MEM_GB=22 WSLENV=MEM_GB MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash …/tools/lineage/build-limited.sh [goal]` |
-| The phone's files from a build | `… -u builder -- bash …/tools/lineage/make-boot-files.sh` (into `out/android-boot/`: XBOOTLDR files with loader entries, raw `super.img`, `SHA256SUMS`) |
+| The phone's files from a build | `… -u builder -- bash …/tools/lineage/make-boot-files.sh` (into `~/android-boot` in the distro: XBOOTLDR files with loader entries, raw `super.img`, `SHA256SUMS`; copy the small ones to `out/android-boot/` from `\\wsl.localhost\relumia-build\home\builder\android-boot`) |
 
 Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit garbles the rest of the run
 (17 Dec: `repo sync` had finished, then the tail failed).
@@ -103,6 +103,16 @@ Do not edit `sync.sh` while it runs. bash reads a script as it goes, so an edit 
   slow APSS one.
 - The Android kernel has no built-in initramfs any more (its ramdisk comes from the loader or kexec),
   and `MISC_FILESYSTEMS`, which EROFS sits behind, is on: the first rebuild still had no EROFS.
+- **17 Dec 04:14: the first complete build** (`build completed successfully`; four `-k` runs in all,
+  01:44–04:14, each fixing what the previous one showed):
+  - `super.img` 1.28 GB sparse (6 GiB raw), with erofs `system` 606 MB, `system_ext` 260 MB,
+    `product` 352 MB and `vendor` 59 MB. `vendor` holds the 37 modules with `modules.dep`, Mesa's
+    EGL/GLES (freedreno), the firmware and `init.cityman.rc`.
+  - `ramdisk.img` 1.8 MB, with `fstab.cityman` at `/system/etc`, one of first-stage init's
+    early-boot paths.
+  - No recovery ramdisk yet.
+  - `make-boot-files.sh` puts everything into `~/android-boot` in the distro: the raw `super.img`
+    (sha `9862d08b…`, 1.2 GB on disk), the XBOOTLDR files and the loader entry.
 - **Disk:** D: had 38 GB free when the first full build started (17 Dec 01:2x). The distro's vhdx
   (272 GB) holds about 92 GB that ext4 no longer uses, left by the 830's deleted tree; ext4 reuses
   it, but Windows does not get it back without compacting the vhdx. `build-limited.sh` now stops the
