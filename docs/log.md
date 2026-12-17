@@ -1997,3 +1997,9 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - The time field is the PMIC RTC's count, not wall time.
 - **20:13:26–20:13:29 EFIESP written:** `efiesp-cityman-k98.bin` **`bf83e34c…`** (base `f797916d…` = live, `--kernel`). 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present; read back OK.
 - In the next build: `init.cityman.rc` clock caps by property (`debug.cityman.a57_max`, `a53_max`, `gpu_max`), for A/B runs and a weak battery. `fps-bench.sh` gains shade, recents and cold-launch scenarios and samples the battery every 0.5 s; `tools/android/ab.sh` runs a switch both ways, in turns.
+- **20:20:17–20:26:41 build 17** (`37b58057…`: `init.cityman.rc` clock caps), delta write against build 16: 44 ranges, 65 MiB, read back OK; `super-live.img` = build 17.
+  - The read-back's sha256 drew up to **1009 mA** from the battery in the shell (34 %, 3444 mV, 49.7 °C), and `chg-watch` stopped on "health Warm" again.
+- 20:28 in the shell, A57s offline (`cpu4`–`7`): idle draw on the 500 mA input went from −88 to −13 mA, i.e. ~75 mA less. The battery barely charges until it is ≤ 40 °C and the governor goes to 1200 mA. Left offline while it charges.
+- Android's kernel log at boot showed **`msm_mdp … pp done time out, lm=2`** 13 times in 110 s (rate-limited).
+  - Each one is a commit that waited mdp5's whole 50 ms for the command-mode transfer to finish. They likely match the 66 ms present intervals in the bench (3 per Settings run).
+  - `fps-bench.sh` now counts them per scenario, along with the mean GPU/A53/A57 clocks.
