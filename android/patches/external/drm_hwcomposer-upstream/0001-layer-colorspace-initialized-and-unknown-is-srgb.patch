@@ -33,3 +33,22 @@ index 8a07451..0c92ae5 100644
      };
  
      const auto colorspace = get_colorspace(layers.front());
+diff --git a/compositor/LayerData.h b/compositor/LayerData.h
+index e944426..97d0801 100644
+--- a/compositor/LayerData.h
++++ b/compositor/LayerData.h
+@@ -144,8 +144,12 @@ struct LayerData {
+   std::shared_ptr<IDrmFbIdHandle> fb;
+   PresentInfo pi;
+   SharedFd acquire_fence;
+-  HwcColorspace colorspace;
+-  TransferFunction transfer_func;
++  // HwcLayer default-initializes its LayerData, and PopulateLayerData() sets
++  // these only for a dataspace that is not UNKNOWN: without initializers the
++  // status bar's colorspace was whatever the memory held, never equal to an
++  // app's, and every frame with both was flattened to the GPU
++  HwcColorspace colorspace = HwcColorspace::kDefault;
++  TransferFunction transfer_func = TransferFunction::kUnknown;
+   FrameTimeHistory frame_time_history;
+   std::optional<float> brightness;
+ };

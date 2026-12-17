@@ -1925,3 +1925,34 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - The gadget's re-enumeration after an adbd restart may be what fails on this SuperSpeed-only link. **Do not run `adb root` on Android** until that is fixed.
   - The owner was asked to restart the phone from Android's power menu.
 - Build 13 started (~17:49): the HWC patch and the two SurfaceFlinger properties.
+- **Build 13** (17:53–17:54 UTC+2, incremental, 1:28; super raw **`3bbdc560…`**, other boot files unchanged):
+  - drm_hwcomposer with the colorspace patch;
+  - `ro.surface_flinger.enable_frame_rate_override=false`, `ro.surface_flinger.use_content_detection_for_refresh_rate=false`;
+  - cpusets in `init.cityman.rc`: background, system-background and restricted on CPUs 0–3 (A53); top-app, foreground, foreground_window and camera-daemon on 0–7.
+  - The first try stopped in `check_vintf`. The single-module build of the HWC service (17:47) had also installed its non-APEX copy and VINTF fragment into the product's `vendor/`, which clashed with the APEX's. Removed those three files and `vendor.img`/`super.img`, then rebuilt.
+  - `make-boot-files.sh` deleted `~/android-boot` with build 12's raw super, so no `--base` this time. It now keeps the old image as `~/super-prev.img`.
+- 17:57 the owner restarted the phone: LineageOS, adb 17:58:26, `boot_completed` 17:59:02. `min_refresh_rate` still 60.0. Battery 69 %, 47 °C.
+- 17:59:22 `adb reboot bootloader` → Linux #96 at 18:00:23 (`super-speed`); session-up: 69 %, 46.2 °C, charger limits 950 mA / 4240 mV (the warm band, #34).
+- **18:00:35–18:10:25 `write_block.py super <build 13>`** (full write): 6 GiB in 247 s (26 MB/s). **sha256 PC, streamed and read back: `3bbdc560…`**.
+- 18:10:35 `reboot.sh` → firmware → LineageOS. **The camera at 18:15 showed the lock screen (both panel halves correct), but USB never enumerated**: no 045E/18D1 device on the PC.
+  - This is the first Android boot of five without USB; this boot's kernel log is in `/metadata/cityman/kmsg.txt`.
+  - The owner was asked to restart it from the power menu.
+- 18:17 the owner restarted it: adb 18:18:59, `boot_completed` 18:19:36 (USB fine this time).
+  - Build 13 on the phone: `enable_frame_rate_override` and `use_content_detection_for_refresh_rate` false.
+  - cpusets: background 0-3, system-background 0-3, top-app 0-7.
+  - renderRate 60.01 Hz all boot. Battery 61 %, 50 °C.
+- **18:20 `fps-bench.sh b13`** (CPU zones 75–80 °C before it):
+  - Settings **49.6 fps**, hwui p50 36 ms; drawer **53.8 fps**.
+  - **drm_hwcomposer still flattened all 730 frames.** Since boot it had reached 0.85 efficiency, but only from the boot animation and lock screen.
+  - The phone runs the patched binary: the APEX's service is `24793d64…`, the same on the phone and in the build.
+- **Debug build 14** (`a4435c62…`, a log line every 30 validations): written 18:27–18:33 with `--base` (42 ranges, 101 MiB of 6144, read back OK).
+  - Booted 18:33:51. adb came up at 18:35:26, **dropped, and came back at 18:37:17**; `boot_completed` 18:37:50.
+  - The log during a Settings scroll: `layers=3 flatten=0 ctmgpu=0 diffcs=1 colorpipe=0 planes=9`. **Colorspaces 2, -695231088, 2.**
+  - **The status bar's colorspace is uninitialized memory.** `HwcLayer` default-initializes its `LayerData`, whose `colorspace` and `transfer_func` have no initializers. `PopulateLayerData()` sets the colorspace only for a dataspace that is not UNKNOWN, so the status bar kept garbage and never matched an app.
+  - The patch (`0001-layer-colorspace-initialized-and-unknown-is-srgb.patch`) now gives both fields defaults (`kDefault`, `kUnknown`) and still counts `kDefault` as `kBt709`.
+- **Build 15** (`9a180fa1…`) written 18:42–18:48 with `--base` (101 MiB, read back OK; battery 56 %, 48.5 °C). `reboot.sh` 18:48:44 → `boot_completed` 18:50:54.
+- **18:52 `fps-bench.sh b15`: no client composition at all.** drm_hwcomposer counted 776 frames, 0 flattened, 0 GPU pixels (efficiency 1); SurfaceFlinger's RenderEngine time went to 0.
+  - Settings **53.5 fps** (423 of 486 intervals at 16 ms); hwui p50 30 ms, p90 42 ms, janky 15 %.
+  - Drawer **56.7 fps** (130 of 139 at 16 ms); hwui p50 24 ms.
+  - The camera showed the home screen composed by the planes: status bar, the scaled wallpaper, clock and dock correct, with no seam between the panel halves.
+- **Settings scroll so far: 29 fps (30 Hz render rate) → 47 (60 Hz) → 53.5 (display planes).**
