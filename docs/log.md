@@ -1673,3 +1673,11 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - 05:16:02 go → **shell at 05:16:51 on #95, `super-speed`.** The log: held at 1.724 s (printk clock); `Run /init` at 1.726; the wrapper saw "held" at uptime 1.28, armed at 1.29; "init: regulators" at 1.798, then `up: rev=10000001 tcsr=00000001->00000001` at 1.871. The TCSR still holds 1 from the previous kernel; a normal boot reads 0 and writes 1.
 - So arming ~70 ms after the first hold, at the start of userspace, works. The hang in #32 comes from starting the PHY inside the initcall-phase probe (0.93 s, before `/init`), not from the time since boot. Android's early-init arming comes later than this, so it is safe on this evidence.
 - 05:19:49 the open timeout bit at uptime 179 (POFF `0x04`); #93 was back at 05:20:23. session-up done.
+
+## 17 Dec 2026, 05:2x–05:37: Android kernel #96 (swap) and the Android base config (#8)
+
+- Kernel #95's config against Android's own `kernel/configs/b/android-6.12/android-base.config` from the Lineage tree: all present except Android-common-kernel-only features (ashmem, `DM_DEFAULT_KEY`, xt quota2, `UID_SYS_STATS`, `CPU_FREQ_TIMES`), the Clang/LLD toolchain symbols, and four Android wants off (`DEVMEM`, `FHANDLE`, `FW_CACHE`, `SYSVIPC`). None stops a boot.
+- Outside the base: `CONFIG_SWAP` was off (the build starts from allnoconfig), so the fstab's zram swap could not work on this 3 GB phone. Kernel #96 (`6.12.121-cityman-day1 #5`, `Image` `121d4bb9…`, `vmlinuz.efi` `6341088f…`) adds `SWAP`, `TMPFS_XATTR` and `TMPFS_POSIX_ACL`.
+- 05:32:57 kexec #96 from #93 with the shell's initramfs: shell at uptime 18, efifb, `super-speed`. `zram0` 512 MB + `mkswap` + `swapon`: `/proc/swaps` lists it, `free` shows 512 MB swap.
+- My slip: session-up ran at 05:35 while #96 was still up (uptime 152). It stopped at its first `insmod` (#93's `pm8916_wdt.ko`: "invalid module format"); no feeder, governor or module was started. The open timeout bit at uptime 178 (05:36:39), #93 was back at 05:37:13, and session-up then ran normally (96 %, charging).
+- Lineage rebuilt with #96 (build 9, 1:25, D: 16 GB free). `super.img` raw `61cbc3cd…`, vendor modules from the same kernel build (`modversions`).
