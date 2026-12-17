@@ -2,7 +2,7 @@
 # Run tools/lineage/build.sh as builder inside a memory cgroup, with swap, so an Android build cannot
 # starve the WSL VM (shared with Docker Desktop and the owner's Ubuntu) or Windows. As root:
 #   MSYS_NO_PATHCONV=1 wsl -d relumia-build -u root -- bash /mnt/d/Projects/relumia-950xl/tools/lineage/build-limited.sh [goal...]
-# MEM_GB (default 16), SWAP_GB (32, a swap file in this distro on D:; 0 = none), JOBS (12), MIN_FREE_GB (15),
+# MEM_GB (default 16), SWAP_GB (32, a swap file in this distro on D:; 0 = none), JOBS (8), NICE (10), MIN_FREE_GB (15),
 # USE_CCACHE (0; 1 uses ccache, 20 GB. The tree's builds since 17 Dec 05:00 ran without it, and
 # switching it either way changes every compile command, so ninja rebuilds all ~150,000 actions:
 # keep it as the last build had it); from Git Bash pass
@@ -18,7 +18,13 @@ set -e
 MEM_GB="${MEM_GB:-16}"
 SWAP_GB="${SWAP_GB:-32}"
 MIN_FREE_GB="${MIN_FREE_GB:-15}"
-export JOBS="${JOBS:-12}"
+# JOBS 8 (was 12) and nice since 17 Dec: the PC froze at 12:53 under this build's heaviest writes,
+# most likely the SSD dropping out (firmware updated after it); the owner asked for gentler disk use.
+# ionice -c3 is asked for too, but the WSL kernel's disks use the "none" scheduler, which ignores
+# I/O priorities, and it has no blk-throttle (cgroup v1, no BLK_DEV_THROTTLING): only fewer
+# parallel jobs actually lower the write rate here
+export JOBS="${JOBS:-8}"
+NICE="${NICE:-10}"
 SWAP=/swapfile-build
 # SWAP_GB=0: no swap file, for incremental builds that skip Soong's analysis (~41 GB peak); a new
 # swap file lands on fresh blocks of the vhdx and grows it on D: (17 Dec: 2-3 GB a build)
@@ -54,7 +60,7 @@ rm -f /tmp/build-stopped.txt
 done ) &
 KEEPER=$!
 set +e
-su builder -c "JOBS=$JOBS USE_CCACHE=${USE_CCACHE:-0} bash /mnt/d/Projects/relumia-950xl/tools/lineage/build.sh $*"
+nice -n "$NICE" ionice -c3 su builder -c "JOBS=$JOBS USE_CCACHE=${USE_CCACHE:-0} bash /mnt/d/Projects/relumia-950xl/tools/lineage/build.sh $*"
 rc=$?
 kill $KEEPER 2>/dev/null
 # The swap file is only needed for Soong's analysis. Removing it lets ext4 reuse its 32 GB for the

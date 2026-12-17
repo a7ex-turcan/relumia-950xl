@@ -1750,3 +1750,9 @@ Kernel #95 (ANDROID=1, `6.12.121-cityman-day1 #4`, `Image` `73546369…`): `pm89
 - The first try was a full rebuild (151,072 actions). `build-limited.sh` defaulted to `USE_CCACHE=1`, while builds 5–9 had run with `USE_CCACHE=0`. The changed compiler wrapper (`CC_WRAPPER "" -> ccache`) dirties every compile. Stopped at ~2,100 actions (harmless).
   - `USE_CCACHE` now defaults to 0 in `build-limited.sh` and `build.sh`.
   - The rerun still had 93,708 actions: the stopped run had already rebuilt host tools that most actions depend on.
+- **12:52:59: the PC froze** during the heaviest C++ part of the build, at 53 %. The owner restarted it at 13:40, and Windows was up again at 13:41.
+  - The isos session's diagnosis: the SSD (Kingston KC3000) most likely dropped out. Its firmware was updated to EIFK31.7 before the restart, and it now reports Healthy.
+  - The phone did not notice: #93 kept running (uptime 7668 s at 13:44), battery 96 %, the RNDIS link came back.
+- The relumia-build ext4 replayed its journal cleanly (no errors). Files had been written up to 10:52:58 UTC, so little or nothing was lost. To be safe, I deleted the outputs written in the build's last three minutes and the empty ones from the ten before (11,007 files), so they are rebuilt.
+- 13:54 the build resumed more gently, at the owner's request (relayed by isos): `-j8` instead of 12, `nice 10`, and `ionice -c3`, now the defaults in `build-limited.sh`.
+  - The WSL kernel's disks use the `none` scheduler, which ignores I/O priorities, and it has no blk-throttle (cgroup v1, no `BLK_DEV_THROTTLING`). Only the lower `-j` lowers the write rate.
