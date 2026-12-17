@@ -1956,3 +1956,19 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - Drawer **56.7 fps** (130 of 139 at 16 ms); hwui p50 24 ms.
   - The camera showed the home screen composed by the planes: status bar, the scaled wallpaper, clock and dock correct, with no seam between the panel halves.
 - **Settings scroll so far: 29 fps (30 Hz render rate) → 47 (60 Hz) → 53.5 (display planes).**
+- **Per-frame breakdown on build 15** (`framestats`, Settings, p50):
+  - vsync → UI 0.7 ms; waiting for the RenderThread 6.7 ms; RenderThread issue 14.3 ms (dequeueBuffer 5.2); GPU 9.4 ms; vsync → GPU done **32.7 ms** (58 before the planes).
+- **Every CPU reported `cpu_capacity` 1024**, because the DT had no `capacity-dmips-mhz`. The scheduler took the A53s for as fast as the A57s, and Settings' RenderThread ran on an A53 in 9 of 10 samples.
+  - `cityman-cpufreq.dtsi` now gives the A53s 578 and the A57s 1024 (Arm's Juno r0 figures). With the top rates that is capacity 459 against 1024. Shell kernel **#97** (Image `3239c3de…`, `vmlinuz.efi 00553f31…`, `cityman.dtb 82d1dda9…`; no other change from #96).
+- **A new DT cannot be RAM-tested by kexec on this phone:**
+  - kexec-tools (Alpine) now tries `kexec_file_load` first. On arm64 that passes on the running kernel's DT and ignores `--dtb`: 18:56 and 19:00, #97 booted, but with the old DT.
+  - The `kexec_load` syscall (`-c --dtb`) did not boot. 19:07:45 with the plain new DTB and 19:10:07 with the live FDT plus the two properties (`fdtput`): both reset the phone (POFF `0x02`), then the firmware boot.
+  - 19:01–19:02 my mistake: I ran a second kexec from a shell without session-up. Its handover stopped at the missing USB power supply, and at 19:02:13 the PMIC watchdog bit (POFF `0x04`): the safety net working.
+  - The `DTB=` option I tried in `kexec-linux.sh` is gone; the header says why.
+- **19:16:08–19:16:11 EFIESP written** (`write_efiesp.py`, base `f8d547bb…` = live) with `dumps/wpinternals/efiesp-cityman-cap.bin` **`f797916d…`**: kernel #97 + the capacity DTB, `--kernel` only. 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present; read back OK. #97 had booted by kexec at 19:00 (shell, `super-speed`). Battery 48 %, 48.5 °C.
+- 19:16:20 `reboot.sh` → firmware → #97 → LineageOS, `boot_completed` 19:18:27. **`cpu_capacity` 459 (A53) / 1024 (A57)**. RenderThread on an A57 in 5 of 10 samples.
+- **19:20 `fps-bench.sh cap`:**
+  - **Settings 58.4 fps** (507 of 520 intervals at 16 ms), hwui p50 26 ms, p90 34 ms, janky 5.5 %.
+  - Drawer 56.9 fps.
+  - CPU zones 68–79 °C.
+- **Settings scroll today: 29 → 47 (60 Hz) → 53.5 (planes) → 58.4 fps (capacities).**

@@ -6,7 +6,10 @@
 #   sh kexec-linux.sh go [args]     load, then hand over as kexec-android.sh go does: the charger back
 #                                   to the firmware's 500 mA, the PMIC watchdog re-armed at 127 s, kexec -e
 # e.g. sh kexec-linux.sh go cityman.boot=android   (its initramfs then boots LineageOS from XBOOTLDR)
-# The new kernel gets this one's DT (/sys/firmware/fdt). Its own pm8916_wdt is a module: unless
+# The new kernel gets this one's DT (/sys/firmware/fdt), and a new DT cannot be RAM-tested this way:
+# kexec-tools uses kexec_file_load, which on arm64 always hands on the running DT and ignores --dtb,
+# and the kexec_load syscall (-c, which takes --dtb) did not boot here: the phone reset (POFF 0x02),
+# also with the live FDT plus the new properties (17 Dec, #9). Its own pm8916_wdt is a module: unless
 # LineageOS starts (its kernel feeds the running PMIC watchdog) or session-up runs within 127 s, the
 # PMIC watchdog resets the phone into the boot menu's default.
 die() { echo "!! $*"; exit 1; }
