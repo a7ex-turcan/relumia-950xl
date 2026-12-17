@@ -1613,3 +1613,40 @@ Kernel #91, uptime ~65 min, battery 96 %, both watchdog feeders running. arm64 k
 - 01:05:03 `echo 0 > /sys/devices/system/cpu/cpu7/online`: rc 0, online `0-6`, `psci: CPU7 killed (polled 0 ms)`. Three `IRQnn: set affinity failed(-22)` lines (per-CPU interrupts; harmless).
 - 01:05:08 CPU 7 back: `CPU7: Booted secondary processor 0x0000000103`. Then CPUs 1–7 all offline (online `0`) and all back (`0-7`).
 - Afterwards both cpufreq policies on schedutil with their full ranges (A53 1555.2 MHz max, A57 1958.4), the thermal zones at 37–48 °C. **Hotplug works on every core**, so kexec's CPU shutdown should too.
+
+## 17 Dec 2026, 04:25: EFIESP with Linux shell kernel #92 (kexec) (#8)
+
+Kernel #92 (`6.12.121-cityman-day1`): `CONFIG_KEXEC=y`; the Type-C lane switch's POL starts high in the DT; the initramfs USB ladder tries POL high first. `vmlinuz.efi` sha `e076259e…`, `cityman.dtb` `caf517d8…` (byte-identical to the Android build's DTB). The plain `Image` (`a883a7df…`) went to `out/day1-efi/Image` for a Linux→Linux kexec test.
+- 04:2x `repack-efiesp.sh efiesp-cityman-cpu2.bin efiesp-cityman-kexec.bin --kernel`. Both files read back; the 154 other entries are byte-identical to the base; `SbcpFlightPolicy.p7b` is present. Out sha `b1a27e16cd08da95…`.
+- Phone before: #91, uptime 4.4 h, battery 96 % (Full), nothing on mmcblk1 mounted.
+- 04:25:57 `write_efiesp.py dumps/wpinternals/efiesp-cityman-kexec.bin --expect-current 3defe2e7…`: live sha matched, written to `mmcblk1p40`, read back `b1a27e16…`. **OK.**
+
+## 17 Dec 2026, 04:26–04:29: kernel #92 boots, and kexec works (Linux → Linux) (#8)
+
+- 04:26:13 reboot (governor stopped first, limit back to 500 mA, PMIC feeder killed so the watchdog stays armed, `reboot -f`). **04:27:03 the shell answers at uptime 9 s**: #92 (`Thu Dec 17 02:23:48 UTC`), `/sys/kernel/kexec_loaded` present, USB `super-speed` on the first try (POL high first). session-up: PMIC watchdog, battery 96 %, governor 1200 mA.
+- Alpine tools chroot pushed and unpacked (kexec-tools 2.0.30). `out/day1-efi/Image` (#92, `a883a7df…`) to `/tmp/alt/k`. `kexec -l /k/Image --command-line="$(cat /proc/cmdline)"`: rc 0, `kexec_loaded` 1 (one warning, "Can't get the symbol of _text", is only for crash dumps).
+- 04:27:53 `out/kexec-linux-go.sh`, the same handover as `kexec-android.sh go`: governor stopped (500 mA), `chg_icl` removed, PMIC feeder restarted at 127 s, sync, `kexec -e`. Telnet dropped.
+- **04:28:26 the shell is back at uptime 17 s**: the new kernel started ~16 s after the go, against ~50 s for a reset through UEFI and the 10 s boot menu. Its log:
+  - `efi: EFI v2.7 by LumiaWoA authors` (found through the DT's EFI properties);
+  - PSCI v1.0, `smp: Brought up 1 node, 8 CPUs`, `Memory: 2775480K/3133952K available`, the same command line;
+  - the USB PHY and dwc3 come up again.
+  - session-up again within the 127 s.
+- **kexec works on this phone**: CPU shutdown through PSCI, the EFI tables through the running DT, USB re-initialised, and the PMIC watchdog handed over.
+
+## 17 Dec 2026, 04:3x: Android's kernel by kexec, before any Android partition exists (#8)
+
+A test of the jump into Android's kernel (#94, `Image` `28628b65…`) with its ramdisk (`64944289…`) and the build's command line plus `oops=panic`. No Android partition exists yet. First-stage init cannot find `super` (no W10M partition is named `super`, `metadata`, `misc` or `userdata`, so nothing is mounted or formatted), and it reboots (`init_fatal_reboot_target`). Otherwise the PMIC watchdog (127 s, no feeder: no vendor modules) bites. Either way the phone comes back to the Linux shell. Only the screen shows the attempt, so the desk camera watches it (`out/cam-seq.py`).
+- Loaded from #92 (the kexec'd session): `kexec -l /android/Image --initrd=/android/ramdisk.img --command-line="… oops=panic"` rc 0, `kexec_loaded` 1; msm and ath10k not loaded.
+- **Result:** the screen kept #92's console unchanged (camera frames 04:30:16–04:30:55 are identical), went black at 04:30:58, then UEFI started and Linux came back (shell 04:31:52, uptime 22). The reset reason was POFF `0x02` (PS_HOLD). So Android's kernel ran ~25 s, drew nothing and never fed the APSS watchdog. That watchdog (#92's feeder, 30 s) bit through TrustZone (PS_HOLD). Most likely #94 hung or died before its device probes. **Kernel #94 had never run on the phone.**
+- Next: #94 with the shell's busybox initramfs (`out/day1-efi/initramfs.cpio.gz`) and the shell's command line (`earlycon=efifb …`), the APSS watchdog stopped first (magic close), and only the PMIC watchdog (127 s) armed. If the USB shell comes up, the kernel is good and the problem is in Android's userspace; if not, earlycon shows on the screen where it stops.
+- 04:36:58 `APSS=off` go (APSS watchdog stopped by magic close, PMIC 127 s). **04:37:25 the shell answered at uptime 9 s on Android's kernel** (`6.12.121-cityman-day1 #3`, Wed Dec 16 23:14:48, the ANDROID=1 build) with the busybox initramfs. **Kernel #94 works on the phone**, so the first attempt failed in Android's userspace or its command line.
+  - Its log has no framebuffer: `Console: colour dummy device 80x25`, no `efi-framebuffer` device, `/proc/fb` empty. The earlycon line is printed even when its setup fails, so it says nothing.
+  - **Cause:** `init_screen_info()` (`drivers/firmware/efi/efi-init.c`) copies the EFI stub's screen_info config table and then `memset`s it to zero, so any kexec'd kernel finds an empty table.
+  - At 04:39 the PMIC watchdog bit (POFF `0x04`): the kexec'd #94 has `pm8916_wdt` as a module the busybox init could not load, so nothing fed it after 127 s. Linux #92 was back at 04:39:41. The watchdog did its job.
+
+## 17 Dec 2026, 04:41–04:43: kernel #93 (patch 0041: the screen_info table survives kexec) (#8)
+
+- Patch `0041-efi-keep-the-screen_info-table-for-a-kexec-kernel.patch` drops the `memset`. The kexec path never runs after msm has touched the display, so the firmware's framebuffer still matches the table.
+- `vmlinuz.efi` `c81d3140…`; `repack-efiesp.sh efiesp-cityman-kexec.bin efiesp-cityman-kexec2.bin --kernel`: 154 other entries identical, `SbcpFlightPolicy.p7b` present, out `f23d6adf…`. 04:41:14 `write_efiesp.py --expect-current b1a27e16…`: read back `f23d6adf…`. **OK.**
+- 04:41:23 reboot → #93 up at 04:42:06 (uptime 10). The normal boot has `efifb: framebuffer at 0x400000, using 8100k` (1080×1920×32 from the firmware's GOP). session-up OK, battery 96 %.
+- 04:42:37 kexec #93 → #93 (`Image` `cf6b7aad…`). **04:43:10 back at uptime 9, and the kexec'd kernel has `efifb: mode is 1080x1920x32` and `Console: switching to colour frame buffer device 67x60`.** The table survives; Android's kernel will have a console on the screen too.

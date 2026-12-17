@@ -1,0 +1,29 @@
+From: relumia-950xl
+Subject: [PATCH 0041] efi: keep the screen_info config table for a kexec'd kernel
+
+init_screen_info() copies the EFI stub's LINUX_EFI_SCREEN_INFO_TABLE
+and then wipes it, so a kernel started by kexec finds an empty table:
+no efi-framebuffer device, no fbcon. On the Lumia 950 XL the Linux
+shell kexecs Android's kernel (17 Dec: its screen stayed on the old
+console for 25 s, and "Console: colour dummy device" was all it had).
+
+The wipe guards against a kexec'd kernel using a framebuffer the first
+kernel's DRM driver has reprogrammed. Here the kexec path refuses to
+run once msm has been loaded (tools/phone/kexec-android.sh), so the
+firmware's framebuffer is still the one the table describes. Keep it.
+---
+--- a/drivers/firmware/efi/efi-init.c
++++ b/drivers/firmware/efi/efi-init.c
+@@ -75,7 +75,11 @@
+ 			return;
+ 		}
+ 		screen_info = *si;
+-		memset(si, 0, sizeof(*si));
++		/*
++		 * Not wiped: a kernel started by kexec reads it again. The kexec
++		 * path on this phone never runs after a DRM driver has taken over
++		 * the firmware's framebuffer.
++		 */
+ 		early_memunmap(si, sizeof(*si));
+ 
+ 		if (memblock_is_map_memory(screen_info.lfb_base))
