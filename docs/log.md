@@ -2097,3 +2097,6 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - Its lmkd patch (pidfd EPOLLHUP on 6.9+): our lmkd already sends a kill-wait hangup to `kill_done_handler`.
   - Its userfaultfd GC switch: our Android kernel has `CONFIG_USERFAULTFD=y`.
   - Its schedutil rate-limit fix (no `clock-latency-ns`): ours is 412 µs.
+- **Build 25** (`83b5fdf2…`, not written yet): `cityman_usb_heal` starts `on boot`, not at `boot_completed`, so a boot that stalls before `boot_completed` is retried too.
+  - From the survey, also checked and nothing to change: MGLRU on, zram 50 % lz4, the touch bus already at 400 kHz.
+  - The power HAL waits: a declared HAL that fails to start can hold system_server, and an untested one should not go into an image that nobody can reach.

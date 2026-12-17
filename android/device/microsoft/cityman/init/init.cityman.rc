@@ -66,10 +66,6 @@ on boot
     write /dev/cpuset/system-background/cpus 0-3
     write /dev/cpuset/restricted/cpus 0-3
 
-on property:sys.boot_completed=1
-    # USB that did not come up, or went after a suspend, is brought back (#36, #38)
-    start cityman_usb_heal
-
 # Clock caps, for measurements over adb and for a weak battery (#9, 17 Dec: a hot battery at 37 %
 # sagged to 3.38 V at 0.8 A, and LineageOS reset itself three times under load). debug.* can be set
 # by adb's shell, so: setprop debug.cityman.a57_max 1536000 (kHz; 9999999 lifts it, as a rate above
@@ -137,7 +133,11 @@ service cityman_klog /vendor/bin/sh -c "cat /dev/kmsg | head -c 8388608 > /metad
     seclabel u:r:vendor_qcom_init_sh:s0
 
 # Brings USB back when a host is on VBUS and the gadget is not configured (#36, #38):
-# re-binds the UDC and alternates the Type-C lane polarity, as the Linux shell does
+# re-binds the UDC and alternates the Type-C lane polarity, as the Linux shell does. Started at
+# boot, not at boot_completed, so that a boot that stalls before it is reachable too
+on boot
+    start cityman_usb_heal
+
 service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
     user root
     group root
