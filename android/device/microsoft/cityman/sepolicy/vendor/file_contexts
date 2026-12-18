@@ -1,2 +1,6 @@
 # Lumia 950 XL (cityman)
 /dev/block/platform/soc@0/f9824900\.mmc/by-name/xbootldr    u:object_r:xbootldr_block_device:s0
+
+# The power HAL (power/Power.h): the AOSP domain for it. SELinux is permissive here (#8), so its
+# writes to cpufreq and the cpu cgroup are not given rules yet
+/vendor/bin/hw/android\.hardware\.power-service\.cityman    u:object_r:hal_power_default_exec:s0

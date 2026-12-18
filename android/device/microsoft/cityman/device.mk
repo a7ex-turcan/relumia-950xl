@@ -11,6 +11,10 @@ DEVICE_PATH := device/microsoft/cityman
 TARGET_QCOM_SOC := msm8994
 TARGET_QCOM_SOC_FAMILY := msm8994
 
+# Power HAL: our own (power/), not device/mainline's example APEX, which answers every call and
+# does nothing. Set before the inherit, whose options.mk only fills in what is unset
+TARGET_POWER_HAL := cityman
+
 $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 
 # Display: 1440x2560, 5.7" (515 ppi)
@@ -38,6 +42,10 @@ PRODUCT_PACKAGES += \
 
 PRODUCT_PACKAGES += \
     vndservicemanager
+
+# The CPUs at a touch and while an app starts (#9): power/Power.h
+PRODUCT_PACKAGES += \
+    android.hardware.power-service.cityman
 
 # Sensors on IIO (Live, #13): accelerometer and gyroscope (ICM-20x4x), magnetometer,
 # barometer, light and proximity

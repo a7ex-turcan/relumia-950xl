@@ -1,0 +1,29 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Android's power HAL for the Lumia 950 XL (#9): the CPUs lifted at a touch and while an app
+// starts; see Power.h. device.mk sets TARGET_POWER_HAL to cityman, so device/mainline's example
+// APEX (com.android.hardware.power) is not installed beside it.
+
+cc_binary {
+    name: "android.hardware.power-service.cityman",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.power-service.cityman.rc"],
+    vintf_fragments: ["android.hardware.power-service.cityman.xml"],
+    vendor: true,
+    srcs: [
+        "Power.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "android.hardware.power-V7-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
