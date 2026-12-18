@@ -2315,3 +2315,33 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - The power HAL gets a fifth knob, the GPU's lowest speed (devfreq `min_freq`, Hz), lifted at a touch to `debug.cityman.boost_gpu_hz`. Its rest value is `debug.cityman.gpu_min` (0 is none); the `gpu_max` cap and thermal still win.
   - `debug.cityman.gpu_poll`: the devfreq polling interval (ms; msm's default 50).
 - **Build 31** (15:34, 1:39): super `970fa70f…`. 15:34:33 `adb reboot bootloader` (58 %, 43.5 °C) → shell 15:35:35; A57s offline; 15:42:26 super written (read back `970fa70f…`, OK), `super-written.sh`. 56 %, 45.0 °C; charging to 65 %.
+- 16:11:35 65 % → `reboot.sh` → build 31, boot completed 16:13:36 (63 %, 46.0 °C). `min_freq` is system's, 0664. A touch with `boost_gpu_hz` 303000000 sets the floor to 303 MHz (the GPU at 388); 1.5 s later it is back to 27 MHz.
+- **A/B, the GPU floor at a touch** (`debug.cityman.boost_gpu_hz` 0 vs 303000000; `ab.sh gpufloor 2`, shade and drawer, 16:14–16:17):
+
+  | | off (A1, A2) | 303 MHz (B1, B2) |
+  |---|---|---|
+  | shade fps; p50 / p90 | 46.9, 48.4; 26 / 77, 21 / 69 ms | 50.1, 47.7; 21 / 61, 21 / 61 ms |
+  | shade late frames (the GPU's longest) | 102 (27), 88 (16) | 81 (14), 87 (4) |
+  | drawer fps; p90 | 56.5, 58.7; 22, 29 ms | 58.2, 59.9; 18, 20 ms |
+  | current, shade / drawer | −817 / −772, −662 / −760 mA | −726 / −634, −706 / −660 mA |
+
+  - Better p90 in both scenarios and fewer GPU-bound late frames, at no extra current. **Adopted** (vendor.prop in the next build).
+- **A/B, GPU polling** (`debug.cityman.gpu_poll` 50 vs 20 ms, floor on in both; `ab.sh gpupoll 2`, shade and drawer, 16:17–16:20): shade 49.5, 50.3 vs 47.8, 48.0 fps (p90 69, 65 vs 65, 61 ms); drawer 58.6, 60.5 vs 59.4, 60.7 fps. The current can't be compared (the charger pulsed in both B arms). **50 stays.**
+- **The shade's long frames, traced** (16:21, the bench's gestures with the quick settings; GPU floor on):
+  - SystemUI's frames over 50 ms: 124, 83, 57 and 53 ms, most of it asleep. The 124 ms one slept 76.8 ms in `traversal` until its RenderThread woke it.
+  - That RenderThread frame took 81 ms: `flush layers` (offscreen layers, as the quick settings expand) 53 ms, `eglSwapBuffersWithDamageKHR` 22 ms, **63.5 ms of it running on an A53 at 1.2 GHz**.
+  - Over all of its frames, SystemUI's RenderThread runs 6.1 ms per frame on the A53s and 2.9 ms on the A57s; the UI thread 2.0 and 0.9 ms.
+  - Both threads stay in the `foreground` cpu and cpuset groups with the shade open or closed. So the HAL's `boost_fg_uclamp` reaches them, and it gets a 3-round A/B with the GPU floor on.
+- **A/B, SystemUI's lift at a touch, again** (`boost_fg_uclamp` 0 vs 50, GPU floor on in both; `ab.sh fgboost2 3`, shade only, 16:22–16:25):
+
+  | | 0 (A1–A3) | 50 (B1–B3) |
+  |---|---|---|
+  | fps | 49.2, 50.6, 50.4 | 52.1, 51.8, 53.1 |
+  | p50 / p90 | 21 / 57, 21 / 61, 22 / 61 ms | 17 / 57, 19 / 57, 16 / 57 ms |
+  | late frames | 85, 79, 80 | 64, 66, 76 |
+  | RenderThread issue (median) | 4.6, 4.4, 5.0 ms | 3.2, 3.3, 3.4 ms |
+  | current | −614, −776, −819 mA | −820, −853, −751 mA |
+
+  - Every lifted round beat every unlifted one. The first A/B (2 rounds, GPU starting at 27 MHz) hid it. **Adopted**, ~70 mA more while a finger is down.
+  - vendor.prop for build 32: `debug.cityman.boost_fg_uclamp=50`, `debug.cityman.boost_gpu_hz=303000000`. 59 %, 48.2 °C.
+- **Build 32** (16:26, 1:36): the two lifts in vendor.prop; super `5cc50214…`. 16:27:49 `adb reboot bootloader` → shell 16:28:48 (60 %, 45.0 °C); A57s offline; 16:35:41 super written (read back `5cc50214…`, OK), `super-written.sh`. 58 %, 45.2 °C; charging to 65 %.

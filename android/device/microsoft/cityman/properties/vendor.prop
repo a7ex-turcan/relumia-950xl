@@ -31,6 +31,13 @@ debug.hwui.stretch_as_scale=true
 # uclamp.min 50 %, which puts its threads on the A57s. Settings p50/p90 22/29 -> 14/25 ms for no
 # measurable current; CPU floors on top cost 150-250 mA for nothing (A/B 18 Dec, docs/log.md)
 debug.cityman.boost_uclamp=50
+# SystemUI (the foreground group, also with the shade open) the same: its UI thread and RenderThread
+# ran the shade's heaviest frames on the A53s. Shade 50.1 -> 52.3 fps, p50 21 -> 17 ms, ~70 mA more
+# while a finger is down (A/B, 3 rounds, 18 Dec)
+debug.cityman.boost_fg_uclamp=50
+# And the GPU's lowest speed: each gesture used to start at 27 MHz, 100-200 ms below what it needs.
+# Shade p90 69-77 -> 61 ms, drawer 57.6 -> 59.1 fps, no current measured (A/B, 18 Dec)
+debug.cityman.boost_gpu_hz=303000000
 
 # SurfaceFlinger's wake-ups as work durations, and a 20.5 ms window for the app's frame (its default
 # is one vsync, 16.66 ms; SF keeps its own default, 15.66 ms). Frames whose UI and RenderThread work
