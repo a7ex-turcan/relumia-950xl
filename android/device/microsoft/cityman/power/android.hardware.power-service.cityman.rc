@@ -1,5 +1,5 @@
-# The power HAL lifts the CPUs' lowest speeds and the uclamp.min of the app on screen and of the
-# foreground group (SystemUI) at a touch (Power.h). The files are root's, 0644; init's own
+# The power HAL lifts the CPUs' and the GPU's lowest speeds and the uclamp.min of the app on screen
+# and of the foreground group (SystemUI) at a touch (Power.h). The files are root's, 0644; init's own
 # debug.cityman.* switches write them as root.
 on boot
     chown system system /sys/devices/system/cpu/cpufreq/policy0/scaling_min_freq
@@ -10,6 +10,8 @@ on boot
     chmod 0664 /dev/cpuctl/top-app/cpu.uclamp.min
     chown system system /dev/cpuctl/foreground/cpu.uclamp.min
     chmod 0664 /dev/cpuctl/foreground/cpu.uclamp.min
+    chown system system /sys/class/devfreq/fdb00000.gpu/min_freq
+    chmod 0664 /sys/class/devfreq/fdb00000.gpu/min_freq
 
 service vendor.power-cityman /vendor/bin/hw/android.hardware.power-service.cityman
     class hal

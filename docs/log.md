@@ -2306,3 +2306,12 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - After one `wm dismiss-keyguard`, the lock screen is static: 0 frames in 6 s, −90 mA (−277 mA while rotating).
   - Tools: `debug.hwui.show_dirty_regions`, `atrace gfx view`, `debug.mesa.fd.damage.log`, and a screencap diff (nothing saved).
 - ART: SystemUI and Launcher3 `speed` (prebuilt), Settings `speed-profile` (bg-dexopt). Nothing to gain from compiling.
+- **The shade, traced** (`atrace gfx view input sched freq idle am wm`, 2 pulls, 15:29; analysed per frame from the sched_switch events):
+  - The first frames of each pull run SystemUI's UI thread on an **A53** at ~1.4 GHz: 25 and 30 ms (`traversal` 19.7 and 12.8 ms; the first `Record View#draw()` 16.3 ms). It reaches an A57 (1536 MHz) only ~100 ms in.
+  - Then 9–21 ms frames: `input` 2–5 ms (the MOVE), `traversal` 5–15 ms. Up to 11.5 ms of a frame is spent asleep in `postAndWait`, while SystemUI's one RenderThread finishes the other window (`draw-VRI[StatusBar]` waited 5.5 ms).
+  - No display timeouts in any bench run (`pp done`: 0 in all 12). The 54 since boot all came at the framework restarts.
+  - **The GPU starts every pull at 27 MHz:** sampled, 148 MHz ~110 ms after the pull, 628 MHz at ~220 ms; again 303 → 628 MHz ~110 ms after the push. simple_ondemand polls every 50 ms.
+- **Build 31 (in progress):** two switches, off until an A/B sets them:
+  - The power HAL gets a fifth knob, the GPU's lowest speed (devfreq `min_freq`, Hz), lifted at a touch to `debug.cityman.boost_gpu_hz`. Its rest value is `debug.cityman.gpu_min` (0 is none); the `gpu_max` cap and thermal still win.
+  - `debug.cityman.gpu_poll`: the devfreq polling interval (ms; msm's default 50).
+- **Build 31** (15:34, 1:39): super `970fa70f…`. 15:34:33 `adb reboot bootloader` (58 %, 43.5 °C) → shell 15:35:35; A57s offline; 15:42:26 super written (read back `970fa70f…`, OK), `super-written.sh`. 56 %, 45.0 °C; charging to 65 %.

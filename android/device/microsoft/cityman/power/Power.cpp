@@ -30,6 +30,10 @@ constexpr char kA53[] = "/sys/devices/system/cpu/cpufreq/policy0/";
 constexpr char kA57[] = "/sys/devices/system/cpu/cpufreq/policy4/";
 constexpr char kTopAppUclamp[] = "/dev/cpuctl/top-app/cpu.uclamp.min";
 constexpr char kForegroundUclamp[] = "/dev/cpuctl/foreground/cpu.uclamp.min";
+// devfreq's floor, in Hz (0 is none); its ceiling (debug.cityman.gpu_max, thermal) wins over it.
+constexpr char kGpuMin[] = "/sys/class/devfreq/fdb00000.gpu/min_freq";
+// The Adreno 430's top rate here (msm's OPP table, #9).
+constexpr int kGpuTopHz = 628000000;
 constexpr char kBoostMs[] = "debug.cityman.boost_ms";
 constexpr int kBoostMsDefault = 600;
 // A start that never reports its first frame must not hold the lift for ever.
@@ -75,6 +79,8 @@ Power::Power()
                "debug.cityman.boost_a57_khz", "debug.cityman.a57_min",
                readInt(std::string(kA57) + "cpuinfo_min_freq"),
                readInt(std::string(kA57) + "cpuinfo_max_freq")},
+              {"GPU lowest speed (Hz)", kGpuMin, "debug.cityman.boost_gpu_hz",
+               "debug.cityman.gpu_min", 0, kGpuTopHz},
       } {
     for (const auto& knob : mKnobs) {
         LOG(INFO) << knob.name << ": " << knob.file << ", lifted by " << knob.boostProperty

@@ -27,11 +27,15 @@
  *                                 the shade open (18 Dec), and so out of top-app's reach
  *   debug.cityman.boost_a53_khz   the A53s' lowest speed (policy0's scaling_min_freq)
  *   debug.cityman.boost_a57_khz   the A57s' lowest speed (policy4's scaling_min_freq)
+ *   debug.cityman.boost_gpu_hz    the GPU's lowest speed, in Hz (msm's devfreq min_freq): a pull
+ *                                 of the shade starts with the GPU at 27 MHz, and simple_ondemand,
+ *                                 polling every 50 ms, takes 100-200 ms to reach 628 (18 Dec)
  *   debug.cityman.boost_ms        how long a touch holds it, after the last one
  * The ceilings stay: the A57 cap (debug.cityman.a57_max, #37) and the thermal trips win over a
  * floor above them. When a lift ends each knob it moved goes back to its value at rest:
- * debug.cityman.topapp_uclamp_min, debug.cityman.fg_uclamp_min, debug.cityman.a53_min and
- * debug.cityman.a57_min (init.cityman.rc writes those too) or, unset, 0 and the lowest speed.
+ * debug.cityman.topapp_uclamp_min, debug.cityman.fg_uclamp_min, debug.cityman.a53_min,
+ * debug.cityman.a57_min and debug.cityman.gpu_min (init.cityman.rc writes those too) or, unset, 0
+ * and the lowest speed.
  *
  * Nothing else: no hint sessions (the framework then makes none, and HWUI stops sending its frame
  * times over binder), no headroom, no composition data.
@@ -106,7 +110,7 @@ class Power : public BnPower {
     // The thread that ends a lift when its time is up.
     void lowerWhenDue();
 
-    Knob mKnobs[4];
+    Knob mKnobs[5];
 
     std::mutex mMutex;
     std::condition_variable mWake;

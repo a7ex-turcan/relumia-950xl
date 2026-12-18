@@ -129,6 +129,16 @@ on property:debug.cityman.gpu_down=*
     write /sys/kernel/debug/dri/0/devfreq/downdifferential ${debug.cityman.gpu_down}
     umount /sys/kernel/debug
 
+# The GPU at the start of a gesture (#9, 18 Dec): a pull of the shade starts at 27 MHz and the
+# governor, polling every 50 ms, reaches 628 MHz 100-200 ms later. debug.cityman.gpu_poll sets its
+# polling interval (ms, msm's default 50); debug.cityman.gpu_min its floor (Hz, 0 is none), which the
+# power HAL lifts at a touch to debug.cityman.boost_gpu_hz.
+on property:debug.cityman.gpu_poll=*
+    write /sys/class/devfreq/fdb00000.gpu/polling_interval ${debug.cityman.gpu_poll}
+
+on property:debug.cityman.gpu_min=*
+    write /sys/class/devfreq/fdb00000.gpu/min_freq ${debug.cityman.gpu_min}
+
 # /dev/watchdog is the APSS watchdog (qcom-wdt, built in, so registered first); watchdogd feeds it
 # every 10 s with a 30 s timeout. It is slow to bite on this phone (~4 min when idle, Linux 16 Dec)
 # and off in suspend: the PMIC watchdog above is the reliable one
