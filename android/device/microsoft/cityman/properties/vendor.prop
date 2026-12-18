@@ -31,3 +31,12 @@ debug.hwui.stretch_as_scale=true
 # uclamp.min 50 %, which puts its threads on the A57s. Settings p50/p90 22/29 -> 14/25 ms for no
 # measurable current; CPU floors on top cost 150-250 mA for nothing (A/B 18 Dec, docs/log.md)
 debug.cityman.boost_uclamp=50
+
+# SurfaceFlinger's wake-ups as work durations, and a 20.5 ms window for the app's frame (its default
+# is one vsync, 16.66 ms; SF keeps its own default, 15.66 ms). Frames whose UI and RenderThread work
+# add up to more than 16.66 ms now make it: Settings p50/p90 18/25 -> 13/20 ms, late frames ~45 -> 14,
+# 57.3 -> 59.1 fps; the drawer and the shade gain too. Costs ~4 ms of latency. SF at 10.5 ms (Pixel's)
+# lost ~2 fps: its commit to the command-mode panel needs the time (A/B 18 Dec, docs/log.md). Read as
+# SurfaceFlinger starts.
+debug.sf.use_phase_offsets_as_durations=1
+debug.sf.late.app.duration=20500000

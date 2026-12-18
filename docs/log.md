@@ -2277,3 +2277,14 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 
   - The app's longer window takes most late frames out of Settings, but SF waking only 10.5 ms ahead loses ~2 fps in the drawer and the shade, both rounds. SF composites nothing on the GPU (all layers `DEVICE`, `usesClientComposition=false`): its time is the composer's commit to the command-mode panel, which must land before the TE. **Not adopted**; next: SF at its default and only the app at 20.5 ms (+4 ms of latency).
   - The battery: 58 %, **50.7 °C** at the end; the lowest voltage 3382 mV (shade, −1822 mA). The current during the runs was −950 to −1110 mA in Settings, against −700 to −800 mA in the morning: a fresh boot and framework restarts leave background work running.
+- **A/B, only the app's window widened: defaults vs late.app 20.5 ms with SF at its default 15.66 ms** (`ab.sh sfapp 2`, framework restart per arm, 14:14–14:22, 64 → 58 %, 43 → 50.5 °C):
+
+  | | defaults (A1, A2) | app 20.5 ms (B1, B2) |
+  |---|---|---|
+  | Settings p50 / p90 | 20 / 26, 16 / 25 ms | **13 / 20, 13 / 20 ms** |
+  | Settings, late frames (of 120); fps | 61, 26; 56.9, 57.7 | **13, 14; 59.2, 59.0** |
+  | drawer p50 / p90; fps | 23 / 34, 18 / 38 ms; 57.9, 57.1 | 15 / 28, 17 / 31 ms; 58.1, 59.6 |
+  | shade p50; late frames; fps | 25, 30 ms; 133, 137; 50.1, 51.0 | 21, 18 ms; 99, 91; 49.2, 53.6 |
+
+  - **Adopted** (vendor.prop, build 30): `debug.sf.use_phase_offsets_as_durations=1`, `debug.sf.late.app.duration=20500000`. About 4 ms more from input to screen.
+- **Build 30** (14:24, 1:31): the SurfaceFlinger durations above in vendor.prop; super `4107b115…`. 14:22:35 `adb reboot bootloader` (58 %, 50.5 °C) → shell 14:23:36 (48.0 °C); A57s offline; 14:31:27 super written (read back `4107b115…`, OK), `super-written.sh`. 57 %, 46.7 °C: cooling and charging to 65 % before the Mesa A/B.
