@@ -52,6 +52,11 @@ on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
     # the list and its order come from the kernel build (modules.load)
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
+    # Wi-Fi (#12, 19 Dec): the PCIe controller trains the link to the QCA6174 at ~11 s, but its bus
+    # scan 1-2 ms after link-up found no endpoint, so ath10k never bound and there was no wlan0 (in
+    # the Linux shell the same scan finds it). Scan the bus again now that the modules are in: when
+    # the endpoint is already there this does nothing.
+    write /sys/bus/pci/rescan 1
     trigger start_all_remoteproc
 
 on boot
@@ -123,6 +128,22 @@ on property:debug.cityman.prof=1
     start cityman_prof
 
 service cityman_prof /system/bin/sh /vendor/bin/cityman-prof.sh
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:su:s0
+
+# A root command for adb's shell, for bring-up (adb root would take USB down, #36): adb push a script
+# to /data/local/tmp/cityman-root.sh, then setprop debug.cityman.root 1; cityman-root.sh runs it as
+# root (the debug su domain, userdebug builds only) if adb's shell owns it, and its output goes to
+# /data/local/tmp/cityman-root.out (debug.cityman.root_state: running, then done). A bring-up tool:
+# it goes before this build is anyone's daily phone.
+on property:debug.cityman.root=1
+    setprop debug.cityman.root 0
+    start cityman_root
+
+service cityman_root /system/bin/sh /vendor/bin/cityman-root.sh
     user root
     group root
     disabled

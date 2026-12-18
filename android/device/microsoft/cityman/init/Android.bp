@@ -34,3 +34,9 @@ sh_binary {
     src: "cityman-prof.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-root.sh",
+    src: "cityman-root.sh",
+    vendor: true,
+}
