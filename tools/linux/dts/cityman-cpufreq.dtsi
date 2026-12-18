@@ -194,12 +194,18 @@
  * (17 Dec). Per MHz an A57 does about 1.77 times an A53's work: Arm's Juno r0 board (A57 + A53)
  * gives 1024 and 578. With the clusters' top rates (1958.4 and 1555.2 MHz) the A53s come to a
  * capacity of about 459, and busy threads go to the A57s.
+ *
+ * dynamic-power-coefficient (#19), also Juno r0's (A57 530, A53 140; Pre-arrival, not measured
+ * here): with CONFIG_ENERGY_MODEL (Android's kernel) cpufreq-dt registers each cluster's energy
+ * model from it and the OPPs' voltages, and the scheduler places tasks by energy (EAS) while no
+ * CPU is overutilized. At the top rates it makes an A57 at 1536 MHz (1.160 V) cost about 1.1 W
+ * and an A53 at 1555.2 MHz (1.180 V) about 0.3 W. Without the option it is not read.
  */
-&CPU0 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; };
-&CPU1 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; };
-&CPU2 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; };
-&CPU3 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; };
-&CPU4 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; };
-&CPU5 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; };
-&CPU6 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; };
-&CPU7 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; };
+&CPU0 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; dynamic-power-coefficient = <140>; };
+&CPU1 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; dynamic-power-coefficient = <140>; };
+&CPU2 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; dynamic-power-coefficient = <140>; };
+&CPU3 { clocks = <&cityman_cpu_clk 0>; operating-points-v2 = <&cityman_a53_opp>; cpu-supply = <&cityman_apc0_vreg>; capacity-dmips-mhz = <578>; dynamic-power-coefficient = <140>; };
+&CPU4 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <530>; };
+&CPU5 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <530>; };
+&CPU6 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <530>; };
+&CPU7 { clocks = <&cityman_cpu_clk 1>; operating-points-v2 = <&cityman_a57_opp>; cpu-supply = <&cityman_apc1_vreg>; capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <530>; };

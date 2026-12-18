@@ -26,3 +26,8 @@ persist.sys.zram_enabled=1
 # 2 rounds each (18 Dec 2026): the same fps (57.2-57.6), current -1025 -> -727 mA, lowest voltage
 # 3425 -> 3615 mV (#37), GPU 510 -> 305 MHz. Read when a process starts.
 debug.hwui.stretch_as_scale=true
+
+# The power HAL's lift at a touch and while an app starts (power/Power.h): the app on screen at
+# uclamp.min 50 %, which puts its threads on the A57s. Settings p50/p90 22/29 -> 14/25 ms for no
+# measurable current; CPU floors on top cost 150-250 mA for nothing (A/B 18 Dec, docs/log.md)
+debug.cityman.boost_uclamp=50

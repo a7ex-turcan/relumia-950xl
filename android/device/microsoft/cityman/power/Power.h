@@ -23,13 +23,15 @@
  * What a lift is, read from properties when one starts, so that adb's shell can change them
  * between two touches (setprop; 0 leaves that knob alone):
  *   debug.cityman.boost_uclamp    top-app's cpu.uclamp.min, in % (0-100)
+ *   debug.cityman.boost_fg_uclamp foreground's cpu.uclamp.min, in %: SystemUI is there, also with
+ *                                 the shade open (18 Dec), and so out of top-app's reach
  *   debug.cityman.boost_a53_khz   the A53s' lowest speed (policy0's scaling_min_freq)
  *   debug.cityman.boost_a57_khz   the A57s' lowest speed (policy4's scaling_min_freq)
  *   debug.cityman.boost_ms        how long a touch holds it, after the last one
  * The ceilings stay: the A57 cap (debug.cityman.a57_max, #37) and the thermal trips win over a
  * floor above them. When a lift ends each knob it moved goes back to its value at rest:
- * debug.cityman.topapp_uclamp_min, debug.cityman.a53_min and debug.cityman.a57_min (init.cityman.rc
- * writes those too) or, unset, 0 and the lowest speed.
+ * debug.cityman.topapp_uclamp_min, debug.cityman.fg_uclamp_min, debug.cityman.a53_min and
+ * debug.cityman.a57_min (init.cityman.rc writes those too) or, unset, 0 and the lowest speed.
  *
  * Nothing else: no hint sessions (the framework then makes none, and HWUI stops sending its frame
  * times over binder), no headroom, no composition data.
@@ -89,6 +91,7 @@ class Power : public BnPower {
         const char* boostProperty;
         const char* restProperty;
         int restDefault = 0;
+        int highest = 0;  // what a lift may write at most
         int lifted = 0;  // what the lift wrote; 0 while not lifted
         int64_t failedWrites = 0;
     };
@@ -103,7 +106,7 @@ class Power : public BnPower {
     // The thread that ends a lift when its time is up.
     void lowerWhenDue();
 
-    Knob mKnobs[3];
+    Knob mKnobs[4];
 
     std::mutex mMutex;
     std::condition_variable mWake;

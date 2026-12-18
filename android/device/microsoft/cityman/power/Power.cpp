@@ -29,6 +29,7 @@ namespace {
 constexpr char kA53[] = "/sys/devices/system/cpu/cpufreq/policy0/";
 constexpr char kA57[] = "/sys/devices/system/cpu/cpufreq/policy4/";
 constexpr char kTopAppUclamp[] = "/dev/cpuctl/top-app/cpu.uclamp.min";
+constexpr char kForegroundUclamp[] = "/dev/cpuctl/foreground/cpu.uclamp.min";
 constexpr char kBoostMs[] = "debug.cityman.boost_ms";
 constexpr int kBoostMsDefault = 600;
 // A start that never reports its first frame must not hold the lift for ever.
@@ -63,13 +64,17 @@ int64_t bit(Boost boost) {
 Power::Power()
     : mKnobs{
               {"top-app uclamp.min (%)", kTopAppUclamp, "debug.cityman.boost_uclamp",
-               "debug.cityman.topapp_uclamp_min", 0},
+               "debug.cityman.topapp_uclamp_min", 0, 100},
+              {"foreground uclamp.min (%)", kForegroundUclamp, "debug.cityman.boost_fg_uclamp",
+               "debug.cityman.fg_uclamp_min", 0, 100},
               {"A53 lowest speed (kHz)", std::string(kA53) + "scaling_min_freq",
                "debug.cityman.boost_a53_khz", "debug.cityman.a53_min",
-               readInt(std::string(kA53) + "cpuinfo_min_freq")},
+               readInt(std::string(kA53) + "cpuinfo_min_freq"),
+               readInt(std::string(kA53) + "cpuinfo_max_freq")},
               {"A57 lowest speed (kHz)", std::string(kA57) + "scaling_min_freq",
                "debug.cityman.boost_a57_khz", "debug.cityman.a57_min",
-               readInt(std::string(kA57) + "cpuinfo_min_freq")},
+               readInt(std::string(kA57) + "cpuinfo_min_freq"),
+               readInt(std::string(kA57) + "cpuinfo_max_freq")},
       } {
     for (const auto& knob : mKnobs) {
         LOG(INFO) << knob.name << ": " << knob.file << ", lifted by " << knob.boostProperty
@@ -90,8 +95,8 @@ bool Power::writeLocked(Knob& knob, int value) {
 
 void Power::liftLocked() {
     for (auto& knob : mKnobs) {
-        int value = ::android::base::GetIntProperty(knob.boostProperty, 0);
-        if (&knob == &mKnobs[0]) value = std::min(value, 100);
+        const int value =
+                std::min(::android::base::GetIntProperty(knob.boostProperty, 0), knob.highest);
         if (value > 0 && writeLocked(knob, value)) knob.lifted = value;
     }
 }

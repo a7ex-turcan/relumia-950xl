@@ -96,6 +96,17 @@ on property:debug.cityman.a53_min=*
 on property:debug.cityman.topapp_uclamp_min=*
     write /dev/cpuctl/top-app/cpu.uclamp.min ${debug.cityman.topapp_uclamp_min}
 
+on property:debug.cityman.fg_uclamp_min=*
+    write /dev/cpuctl/foreground/cpu.uclamp.min ${debug.cityman.fg_uclamp_min}
+
+# The power HAL (power/Power.h) lifts these at a touch and writes the values above back after it.
+
+# The scheduler's energy-aware task placement (EAS, #19), on by itself once the kernel has an energy
+# model (CONFIG_ENERGY_MODEL and the CPU nodes' dynamic-power-coefficient): 0 turns it off, so that it
+# can be measured both ways from adb's shell. setprop debug.cityman.eas 0|1
+on property:debug.cityman.eas=*
+    write /proc/sys/kernel/sched_energy_aware ${debug.cityman.eas}
+
 # A framework restart from adb's shell (adb root would take USB down, #36), for what SurfaceFlinger reads
 # only as it starts: its wake-up durations (debug.sf.use_phase_offsets_as_durations, debug.sf.*.duration).
 # surfaceflinger.rc restarts zygote with it; adbd and the composer keep running. The debug.sf.* set

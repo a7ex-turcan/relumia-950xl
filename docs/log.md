@@ -2225,3 +2225,38 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - **A power HAL of our own, build 28** (`android/device/microsoft/cityman/power/`, after the 830's, see `Power.h`). It lifts the CPUs at a touch (Boost `INTERACTION`, held `debug.cityman.boost_ms`, 600 ms, after the last) and while an app starts (Mode `LAUNCH`, until its first frame + 250 ms, 3 s at most), never with the screen off or in battery saver. A lift is read from properties when it starts, so adb's shell can A/B it without a build: `debug.cityman.boost_uclamp` (top-app `cpu.uclamp.min`, %), `boost_a53_khz` and `boost_a57_khz` (`scaling_min_freq` floors); unset or 0 leaves a knob alone, and the end of a lift writes back the rest values (`topapp_uclamp_min`, `a53_min`, `a57_min`, or 0 and the lowest speed). Unset by default until the A/B settles them. No hint sessions. `TARGET_POWER_HAL := cityman` drops device/mainline's example APEX (`com.android.hardware.power`, which answered every call and did nothing).
   - Build 28 (13:39, a full Soong analysis for the new module; super sha256 `0eb8e95048c6e3a1…`): the HAL, `debug.hwui.stretch_as_scale=true`.
   - 11:06:27 `adb reboot bootloader` (54 %, 3867 mV) → shell at 11:07:28; `session-up.sh` (54 %, 43.5 °C); resets.log: no new reset. A57s offline, `write_block.py super … --base super-live.img`.
+- 11:14:32 **super written: build 28** (42 ranges, 95 MiB; read back `0eb8e950…`, OK); `super-written.sh`. Charging in the shell: chg-watch held 500 mA (break-even) until the battery cooled from 45.5 to 40.0 °C (11:29; the owner raised the phone onto an SSD heatsink), then 1200 mA, +730 mA.
+- **The kernel has no energy model** (`# CONFIG_ENERGY_MODEL is not set`, no `/proc/sys/kernel/sched_energy_aware`): the scheduler is not energy-aware, and a light task wakes on any idle CPU it fits, the A57s included. Prepared (not on the phone yet):
+  - `tools/linux/android.config`: `CONFIG_ENERGY_MODEL=y`. Android's kernel build (`ANDROID=1`, 11:28, 5 min): `vmlinuz.efi` `ad2d1f1a…`. It adds `em_pd` to `struct device`, so its modules are not interchangeable with the old kernel's: kernel and modules (super) go out together.
+  - `cityman-cpufreq.dtsi`: `dynamic-power-coefficient` 140 (A53) and 530 (A57), Juno r0's (*Pre-arrival*), from which cpufreq-dt registers the model with the OPPs' voltages. The DT Android gets is EFIESP's (`kexec_file_load` hands on the running DT), so it needs an EFIESP write: `repack-efiesp.sh` with `SRC_DIR=out/android-kernel`, DTB only, base `efiesp-cityman-k98.bin` (`bf83e34c…` = live): `dumps/wpinternals/efiesp-cityman-eas.bin` **`4d098203…`**, DTB `3a39022b…`, 157 other entries byte-identical, `SbcpFlightPolicy.p7b` present. The shell kernel (#98, no energy model) does not read the property.
+  - `init.cityman.rc`: `debug.cityman.eas` writes `sched_energy_aware`, for an A/B.
+- 11:52:15 65 % (4220 mV, 40.0 °C), A57s online, `reboot.sh` → LineageOS build 28, adb at 11:54:19, boot completed 11:54:53. **The power HAL runs** (`android.hardware.power-service.cityman`, pid 636): by boot completion it had been told 5 touches and 1 app start; init handed it `policy0/4 scaling_min_freq` and top-app's `cpu.uclamp.min` (system 0664). With `boost_uclamp 50` and `boost_a57_khz 1248000` a swipe lifted the files to 50.00 and 1248000 (read 0.3 s in), and 1.5 s later they were back at 0.00 and 384000.
+- **A/B, a touch's lift: top-app `uclamp.min` 0 vs 50** (`ab.sh boost-uc 2 'setprop debug.cityman.boost_uclamp 0' '… 50'`, settings drawer shade, 11:55–11:59, 65 → 61 %):
+
+  | | nothing (A1, A2) | uclamp 50 at a touch (B1, B2) |
+  |---|---|---|
+  | Settings p50 / p90 | 22 / 29, 22 / 28 ms | **15 / 25, 14 / 26 ms** |
+  | Settings, frames over 16.7 ms (framestats, of 120) | 51, 95 | 47, 45 |
+  | Settings, issue (median) | 7.0, 14.1 ms | 5.6, 5.6 ms |
+  | Settings, current | −830, −659 mA | −701, −756 mA |
+  | drawer p50 / p90 | 26 / 42, 25 / 38 ms | 23 / 48, 24 / 40 ms |
+  | shade fps; p50 / p90 | 50.7, 49.5; 29 / 73, 27 / 69 ms | 51.2, 50.4; 30 / 73, 27 / 65 ms |
+
+  - The held boost of 10:39 got the same in Settings for 50 to 100 mA; at a touch only it costs nothing measurable. The HAL lifted 83 times, 181 s in all. **Adopted: `debug.cityman.boost_uclamp=50`.**
+  - The shade does not move: **SystemUI is in the `foreground` cpu cgroup, also with the shade open** (`/proc/<pid>/cgroup`), so top-app's clamp never reaches it; its main thread was on cpu5, its RenderThread on cpu2 (an A53). For build 29 the HAL gets a `foreground` knob (`debug.cityman.boost_fg_uclamp`).
+- **A/B, CPU floors at a touch on top of it** (`boost-fl`: uclamp 50 vs uclamp 50 + `boost_a53_khz` and `boost_a57_khz` 1248000, 12:00–12:05):
+
+  | | uclamp 50 (A1, A2) | + floors 1248 MHz (B1, B2) |
+  |---|---|---|
+  | Settings p50 / p90; current | 14 / 26, 15 / 25 ms; −753, −792 mA | 16 / 27, 15 / 27 ms; −921, −960 mA |
+  | drawer p90, fps; current | 53, 53 ms; 56.3, 57.1; −600, −634 mA | 36, 44 ms; 56.7, 57.5; −870, −669 mA |
+  | shade fps, p90; current | 51.2, 47.0; 61, 73 ms; −532, −640 mA | 52.5, 49.9; 81, 69 ms; −643, −890 mA |
+
+  - 150 to 250 mA more for nothing beyond the noise. **No floors.** The battery came out at 59 %, 47.0 °C.
+- **Build 29** (12:08, 1:32): the energy-model kernel (`vmlinuz.efi` `ad2d1f1a…`, `Image` `f75ca908…`, 36 modules), `debug.cityman.boost_uclamp=50`, the HAL's `foreground` knob, init's `debug.cityman.eas` and `fg_uclamp_min` switches; super `d893c045…`. Build 28's Android kernel and modules are kept in WSL `~/cityman-kernel-b28` (`9d61bb99…`) for a way back.
+  - 12:08:58 `adb reboot bootloader` (59 %, 44.0 °C) → shell 12:09:59, `session-up.sh`.
+  - **12:10:12 EFIESP written** (`write_efiesp.py efiesp-cityman-eas.bin --expect-current bf83e34c…`): read back **`4d098203…`**, OK. It is k98's image with the DTB carrying `dynamic-power-coefficient`.
+  - 12:10:20 XBOOTLDR (`xbootldr-sync.sh`): `Image f75ca908…`, `cityman.dtb 3a39022b…`, `cmdline.txt c783e639…`, `ramdisk.img 64944289…`, `vmlinuz.efi ad2d1f1a…`, all read back OK.
+  - A57s offline, `write_block.py super … --base super-live.img` (build 28).
+  - 12:17:09 super written: build 29 (43 ranges, 68 MiB; read back `d893c045…`, OK); `super-written.sh`. 59 %, 45.2 °C.
+  - 12:17:20 `reboot.sh` → adb 12:18:50. **Android runs on the energy-model kernel** (`#10 … Fri Dec 18 09:26:17 UTC`): `cpu0: EM: created perf domain`, `cpu4: EM: created perf domain`, `sched_energy_aware` 1. ("starting EAS" prints only with `sched_verbose`.) The HAL has its `foreground` knob (file system 0664) and lifts top-app to 50 by default. The boot left the battery at 57 %, **48.0 °C**.
