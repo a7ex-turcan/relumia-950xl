@@ -2260,3 +2260,20 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - A57s offline, `write_block.py super … --base super-live.img` (build 28).
   - 12:17:09 super written: build 29 (43 ranges, 68 MiB; read back `d893c045…`, OK); `super-written.sh`. 59 %, 45.2 °C.
   - 12:17:20 `reboot.sh` → adb 12:18:50. **Android runs on the energy-model kernel** (`#10 … Fri Dec 18 09:26:17 UTC`): `cpu0: EM: created perf domain`, `cpu4: EM: created perf domain`, `sched_energy_aware` 1. ("starting EAS" prints only with `sched_verbose`.) The HAL has its `foreground` knob (file system 0664) and lifts top-app to 50 by default. The boot left the battery at 57 %, **48.0 °C**.
+- **Idle A/B of EAS** (`tools/android/idle-ab.sh`, new: 90 s of the battery's current every 2 s and each core's busy share from `/proc/stat`, after 20 s on the home screen; 2 rounds, alternating):
+  - 12:19–12:27, by mistake on the **lock screen** (build 29 booted to the swipe keyguard, and HOME does not dismiss it): EAS on −274, −292 mA, off −287, −255 mA; CPUs 38 to 44 % busy (sum of 8). **On the lock screen SystemUI redraws its `NotificationShade` layer ~13 times a second** (RenderThread 13.4 % of a core, SurfaceFlinger 4.5 %, the composer 3.2 %, `sugov:0` 4.9 %); on the home screen it draws nothing. Filed **#40**.
+  - 12:31–12:38 on the home screen (`wm dismiss-keyguard` first): EAS on −115, −115 mA, A57 busy 3.2, 2.8 %; off −118, −120 mA, A57 3.7, 4.1 %. **EAS moves the idle work to the A53s and saves ~4 mA**, the same way in both rounds. It stays on. The lock screen costs ~160 mA over the home screen (#40).
+- **SurfaceFlinger's durations** (A/B prepared). By default SF uses phase offsets (1 ms each), which at 60 Hz come to an app window of 16.66 ms and SF waking 15.66 ms before the frame is shown. The `debug.sf.late.*.duration` properties count only with `debug.sf.use_phase_offsets_as_durations=1` (read by the factory as SF starts): with it and late.sf 10.5 ms / late.app 20.5 ms (Pixel's values) and `debug.cityman.fw_restart 1`, SF showed app 20500000 ns, SF 10500000 ns (the early and GL-early ones follow the late ones). Setting them at runtime (`service call SurfaceFlinger 1047`) is refused from adb's shell (root only), so each arm restarts the framework (~45 s); after a restart the swipe keyguard is back (`wm dismiss-keyguard`).
+  - 12:42 the battery read 53 %, **49.0 °C** after two framework restarts: too hot for benches. 12:42:08 `adb reboot bootloader` → shell 12:43:11 (54 %, 46.2 °C; the firmware's warm limits, 950 mA and 4.24 V), cooling and charging to 65 %.
+- 13:30:20 65 % (42.0 °C) → `reboot.sh` → boot completed 13:32:22 (63 %, 46.0 °C).
+- **A/B, SurfaceFlinger's durations: defaults (SF 15.66 ms, app 16.66 ms) vs Pixel's (late.sf 10.5 ms, late.app 20.5 ms)**, in duration mode, a framework restart per arm (`ab.sh sfdur` and `sfdur2`, one round each, the second in reverse order; 13:33–13:42):
+
+  | | defaults (A1, B2) | 10.5 / 20.5 (B1, A2) |
+  |---|---|---|
+  | Settings p50 / p90 | 15 / 25, 19 / 27 ms | 14 / 24, 13 / 21 ms |
+  | Settings, frames over 16.7 ms (framestats, of 120) | 45, 56 | **18, 18** |
+  | drawer p50 / p90; fps | 18 / 32, 23 / 42 ms; 57.2, 57.4 | 16 / 34, 16 / 34 ms; **55.9, 55.3** |
+  | shade fps; p50 / p90 | 50.1, 50.6; 27 / 69, 26 / 73 ms | **47.0, 49.0**; 27 / 73, 23 / 65 ms |
+
+  - The app's longer window takes most late frames out of Settings, but SF waking only 10.5 ms ahead loses ~2 fps in the drawer and the shade, both rounds. SF composites nothing on the GPU (all layers `DEVICE`, `usesClientComposition=false`): its time is the composer's commit to the command-mode panel, which must land before the TE. **Not adopted**; next: SF at its default and only the app at 20.5 ms (+4 ms of latency).
+  - The battery: 58 %, **50.7 °C** at the end; the lowest voltage 3382 mV (shade, −1822 mA). The current during the runs was −950 to −1110 mA in Settings, against −700 to −800 mA in the morning: a fresh boot and framework restarts leave background work running.
