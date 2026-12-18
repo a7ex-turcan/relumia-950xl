@@ -2413,3 +2413,33 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - `tools/android/prof.sh <label> <scenario> [s]` (PC side of build 35's hook): records every CPU while one fps-bench scenario runs, then reports per thread and the app's UI thread and RenderThreads by function. Mesa's library on the phone has no symbol table, so `prof-sym.sh` makes a copy without debug info (23 MB, build id `6c3e5a54…`, unchanged since build 34), pushed 21:18 to `/data/local/tmp/symfs`.
 - 21:20 `settings put system screen_brightness 20` (backlight 211 → 121 of 255) for the night: −56…−65 mA from the battery on the home screen with the 500 mA USB input (−70…−170 before).
 - **#39, the first mark passed:** 22:47:47 uptime 8434 s (2 h 20 min), no reset at ~22:41 (the last run reset every 2 h 13 min 15 s). Battery 75 %, −36 mA, 36.5 °C; A53s at 768 MHz, load 0.13. This run differs from the last one: build 34 not 22, and the home screen with the keyguard dismissed (the last run sat at the lock screen, which redraws, #40). The next marks are ~00:54 and ~03:08.
+- **#39 parked (owner, 19 Dec 00:08):** build 34 ran 3 h 39 min on the home screen with no reset (00:06:47, uptime 13174 s, 72 %, 36.7 °C), past the last run's 2 h 13 min mark. Watchers stopped; the hunt is parked in favour of performance work. Untested: the lock screen (the last run's state) for that long.
+- 00:08:31 `adb reboot bootloader` → the Linux shell (up 00:09:31), `session-up.sh`: 72 %, 37.0 °C. XBOOTLDR `resets.log` ends at the planned reboot, 3 h 42 min after the boot before it: no reset in between.
+- 00:09:57 `write_block.py super` build 35 (`64f785a0…`, delta against build 34's `super-live.img`), log `out/write-b35.log`.
+  - 00:16:01 OK: 44 changed ranges, 66 MiB; read back `64f785a0…` = the image. `super-written.sh`: `~/super-live.img` is build 35.
+- 00:47 the charge target lowered to 90 % (the cell at its 4.35 V float, the current tapering); stopped at 89 % (01:06).
+- 01:07:01 `reboot.sh` → LineageOS **build 35**, adb 01:08:26, boot completed 01:09:04.
+  - `wm size`: physical 1440x2560, **override 1080x1920**, density 420: the overlay works.
+  - `wm size 1440x2560` still gives 1080x1920: WindowManager applies `config_maxUiWidth` on top of any forced size (`DisplayContent.updateBaseDisplayMetrics`), so the overlay's comment and CLAUDE.md no longer claim a one-command way back to 1440p.
+  - The boot heats it: A57s 76–84 °C, battery 41 °C at 01:10; 61–68 °C and 40 °C at 01:11.
+- **Wi-Fi in Android (owner: "I think Wi-Fi is broken in Android"):** the stack is there (the mainline common tree's `com.android.hardware.wpa_supplicant` APEX, `android.hardware.wifi.xml`, NL80211), `wifi_on` is 1, but **there is no `wlan0`**, so `cmd wifi status` says disabled.
+  - `ath10k_pci`, `ath10k_core`, `mac80211`, `cfg80211` and the PCIe PHY module are loaded. `dmesg`: PHY ready 11.156 s, "PCIe Gen.1 x1 link up" 11.356 s, the root port `17cb:0300` at 11.358, but **no endpoint on bus `0001:01`** (in the shell `168c:003e` appears there), so ath10k never binds.
+  - The difference from the shell, where it works: `hci_uart` loads right after `ath10k_pci` and starts the same QCA6174's Bluetooth half at 10.947 s ("setting up ROME/QCA6390", BT_EN), 0.2 s before WLAN_EN (11.148 s) and the link; the bus scan runs 1–2 ms after link-up. Next: in the Linux shell, Bluetooth first then the PCIe PHY, and a PCI rescan, to tell a Bluetooth/power-up interaction from a too-early scan.
+- **A/B, the A57 cap 1536 vs 1958.4 MHz** (`debug.cityman.a57_max` 1536000 vs 9999999, `ab.sh a57top 2 ... shade settings drawer`, 01:11–01:16, 87 %, 40–44 °C; the cap back at 1536000 after):
+
+  | | 1536 MHz (A1, A2) | 1958 MHz (B1, B2) |
+  |---|---|---|
+  | shade fps; ui median; A57 mean | 46.4, 47.8; 9.4, 9.9 ms; 1115, 1140 MHz | 49.9, 49.0; 10.0, 9.4 ms; 1334, 1249 MHz |
+  | Settings fps | 58.7, 58.4 | 58.0, 57.8 |
+  | drawer fps | 59.1, 58.9 | 59.8, 56.8 |
+  | lowest battery voltage; most drawn | 3821–3919 mV; 1130 mA | 3757–3881 mV; 1326 mA |
+
+  About +2 fps in the shade, inside its usual spread (47–53), and nothing elsewhere. The A57s average only 1.1–1.3 GHz in the shade either way (schedutil with the touch boost's uclamp 50 floor), so the cap is not what holds it back. No reset at 87 % (lowest 3757 mV at 1.33 A). Not a reason to lift the cap.
+- **CPU profile of the shade** (`prof.sh shade1 shade 20`, 01:16, build 35; `out/prof/shade1-1219-011620.txt`): SystemUI's own CPU time splits UI thread 44 %, RenderThread 24 %, **HeapTaskDaemon (the GC) 22 %**.
+  - The UI thread by library: SystemUI.odex 36 % (Compose runtime, coroutines), libart 17 % (allocation, some nterp for uncompiled framework code, exception unwinding: `StackVisitor::WalkStack`, `QuickExceptionHandler`), kernel 14 %, boot-framework 12 %, boot 7 %. No single hotspot. SystemUI is compiled `speed` (prebuilt); Settings `speed-profile`.
+  - The GC is ART's userfaultfd mark-compact (`ro.dalvik.vm.enable_uffd_gc` true): `MarkRoots` 32 %, `CompactPage` 20 %, `move_pages` 9 %.
+  - The heap settings are the 2 GB template's (`phone-xhdpi-2048-dalvik-heap.mk`: `heapminfree` 512k, `heapmaxfree` 8m, `heaptargetutilization` 0.75) on a 3 GB phone (MemTotal 2.88 GB, 1.7 GB available).
+  - RenderThread: kernel 37 %, about 10 % of it zeroing and cache-cleaning new pages (`__pi_clear_page`, `dcache_clean_poc`, `shmem_get_folio_gfp`, memcg charging): new GPU buffers every frame, a later lead.
+- **A/B, the heap settings of a 4 GB phone** (`dalvik.vm.heapminfree` 512k → 8m, `heapmaxfree` 8m → 16m, `heaptargetutilization` 0.75 → 0.6: `phone-xhdpi-4096-dalvik-heap.mk`; setprop works from adb's shell with SELinux permissive, then a framework restart per arm; `ab.sh heap4g 3 ... shade`, 01:19–01:28, 84 → ~75 %):
+  - 2 GB settings: 45.5, 47.0, 45.5 fps, UI median 10.8, 11.1, 14.6 ms. 4 GB settings: 45.8, 43.4, 43.2 fps, UI median 11.1, 11.4, 12.2 ms. No gain; not adopted, the defaults restored. (Lower than the A57 run's ~48: each arm runs 50 s after a framework restart, with the system's start-up work still drawing 700–870 mA.)
+- From the 01:16 profile, by cluster (`simpleperf report --cpu`): SystemUI's UI thread 95 % on the A57s (2460 of 2591 samples), RenderThread and the GC 99 %. So the boost places them right; the UI thread's frame time just does not follow the clock (uclamp 100 on 18 Dec, 1958 MHz tonight): its Compose/Kotlin work looks bound by memory latency or waits, not by compute. The shade's ~48 fps is SystemUI's own work; clock, boost and heap settings are ruled out.
