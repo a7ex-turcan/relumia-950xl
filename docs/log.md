@@ -2382,3 +2382,28 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 
   - No change: a frame's GL work has to be done by its swap either way, so moving it to another thread doesn't shorten the frame. **Not adopted.** Both Mesa switches stay off, and the patches stay for later tries.
   - Build 34's baseline at 63–59 %: Settings 58.9–59.4 fps (p50 13 ms, p90 16–18 ms, 5–6 late frames); drawer 58.3–60.1 fps; shade 49.4–50.3 fps.
+- 18:34 → the shell (60 %, 45.2 °C) → charged to 85 % by ~20:25 (`chg-wait.sh 85`; chg-watch: 1200 mA once ≤40 °C).
+- **#39 overnight run, the second try.** 20:26:25 `reboot.sh` → build 34 (super `983dc587…`), boot completed 20:28:27.
+  - The keyguard dismissed at once (`wm dismiss-keyguard`; #40), so it idles on the home screen with the screen on ("Stay awake while charging", `stay_on_while_plugged_in` 7). On the PC's charger.
+  - PC side: `tools/android/watch.sh 60` (logcat `-b all` and a minute sample to `out/android/`) and `out/reset-watch.sh` (exits when the uptime goes back or adb is gone 5 min).
+  - The last run's resets came 2 h 13 min 15 s apart: ~22:41, ~00:54 and ~03:08 if they recur.
+- **The memory bus is already at its fastest** (from the 6.12 source): `clk-smd-rpm` votes msm8994's bus clocks (BIMC, the NoCs, OCMEM) `INT_MAX` in the RPM's active and sleep sets at probe, and with no msm8994 interconnect driver nothing ever lowers them. Not an FPS lead; filed as an idle-power issue, #41.
+- **The UI at 1080p, scaled by the display engine** (20:28–20:37, Android up since 20:28).
+  - `dumpsys SurfaceFlinger`: drm_hwcomposer puts every layer on a display plane ("DEVICE", "Pixel operations ... GPU: 0" since the boot, no failed test commits). The wallpaper is already scaled by its plane.
+  - `wm size 1080x1920; wm density 420`: apps draw 1080×1920 buffers, and the planes scale them to 1440×2560, still all "DEVICE".
+  - `input` takes logical coordinates (a tap at the 1080p position of the dialer opened it). `tools/android/fps-bench.sh` now scales its gestures to `wm size`'s width.
+  - **A/B** (`ab.sh res1080 2`, 1440p vs 1080p, 20:31–20:36, 83 → 81 %, 39.0 → 43.5 °C):
+
+    | | 1440p (A1, A2) | 1080p (B1, B2) |
+    |---|---|---|
+    | Settings fps; p50 / p90; GPU stage (median) | 59.0, 59.4; 12 / 17, 12 / 18 ms; 5.7, 5.8 ms | 58.3, 58.9; 10 / 15, 10 / 15 ms; 3.6, 3.6 ms |
+    | Settings late frames | 3, 6 | 2, 2 |
+    | drawer fps; p90; GPU stage; late frames | 59.1, 57.2; 23, 23 ms; 7.8, 8.0 ms; 29, 37 | 57.6, 58.6; 20, 18 ms; 4.9, 4.9 ms; 16, 14 |
+    | shade fps; p90 | 49.9, 48.6; 65, 85 ms | 49.0, 47.6; 53, 53 ms |
+
+  - The GPU's part of a frame drops ~38 %, the frames ~2 ms, and the drawer's late frames halve. The shade is held by SystemUI's UI thread (10–12 ms median), so it stays at ~48–50 fps.
+  - The desk camera (Settings at 1080p) shows no seam where the two DSI halves meet; it is too far and angled to judge sharpness (1080p on 5.7" is 386 ppi). Frames deleted.
+  - **Adopted for build 35** as the device's default: `config_maxUiWidth` 1080 (`overlay/CitymanFrameworksOverlay`; WindowManager scales the density with it, 560 → 420). Back to 1440p: `wm size 1440x2560; wm density 560`.
+  - 20:39 `wm size reset; wm density reset`: the overnight run goes on at 1440p.
+- **A CPU profile needs root:** the Android kernel has perf events (`armv8_cortex_a53`, `perf_event_paranoid` −1), but simpleperf refuses `-a` when not root, there is no `su`, and adb root would take USB down. Build 35 adds `cityman-prof.sh`: `setprop debug.cityman.prof 1` makes init run simpleperf as root in the debug `su` domain (`allow init su:process transition` on userdebug).
+- **Build 35** (super `f22e567b…`, built 20:56, not written yet: the overnight run comes first): `CitymanFrameworksOverlay` (`config_maxUiWidth` 1080) and `cityman-prof.sh` with its init hook.

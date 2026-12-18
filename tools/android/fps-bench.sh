@@ -21,6 +21,14 @@ LABEL=${1:-run}
 mkdir -p out/fps
 OUT=out/fps/$LABEL-$(date +%m%d-%H%M%S).txt
 sh_() { $ADB shell "$@" 2>&1 | tr -d '\r'; }
+# The gestures below are in pixels of the 1440-wide panel; `input` takes the logical display's
+# (`wm size`'s override, if one is set), so they are scaled to its width
+W=$(sh_ 'wm size' | awk -F'[ x]' '/size:/ { w = $(NF - 1) } END { print w + 0 }')
+[ "$W" -gt 0 ] || W=1440
+s() { echo $(($1 * W / 1440)); }
+swipe() { # x1 y1 x2 y2 ms
+	sh_ "input swipe $(s $1) $(s $2) $(s $3) $(s $4) $5"
+}
 state() {
 	sh_ 'for c in 0 4; do printf "cpu%s %s kHz  " $c $(cat /sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq 2>/dev/null); done;
 	     for d in /sys/class/devfreq/*; do printf "%s %s  " ${d##*/} $(cat $d/cur_freq 2>/dev/null); done; echo;
@@ -49,7 +57,7 @@ tis_mean() { # before-file after-file
 			t["gpu"] ? f["gpu"] / t["gpu"] : 0, t["a53"] ? f["a53"] / t["a53"] : 0, t["a57"] ? f["a57"] / t["a57"] : 0 }' "$1" "$2"
 }
 fling() { # x y1 y2 ms
-	sh_ "input swipe $1 $2 $1 $3 $4"
+	swipe $1 $2 $1 $3 $4
 }
 scenario() {
 	local name=$1 pkg=$2
@@ -72,8 +80,8 @@ scenario() {
 			fling 720 2400 300 200; sleep 0.6; fling 720 2400 300 200; sleep 1; done ;;
 	recents)
 		for i in 1 2 3; do sh_ 'input keyevent KEYCODE_APP_SWITCH'; sleep 1.2
-			sh_ 'input swipe 300 1300 1300 1300 150'; sleep 0.7; sh_ 'input swipe 300 1300 1300 1300 150'; sleep 0.7
-			sh_ 'input swipe 1300 1300 300 1300 150'; sleep 0.7; sh_ 'input swipe 1300 1300 300 1300 150'; sleep 0.7
+			swipe 300 1300 1300 1300 150; sleep 0.7; swipe 300 1300 1300 1300 150; sleep 0.7
+			swipe 1300 1300 300 1300 150; sleep 0.7; swipe 1300 1300 300 1300 150; sleep 0.7
 			sh_ 'input keyevent KEYCODE_HOME'; sleep 1.2; done ;;
 	esac
 	sleep 1
@@ -110,7 +118,7 @@ launch() {
 SCEN=${*:2}
 [ -n "$SCEN" ] || SCEN="settings drawer shade recents"
 {
-	echo "# fps-bench $LABEL $(date '+%Y-%m-%d %H:%M:%S')  kernel $(sh_ 'uname -v' | cut -c1-40)"
+	echo "# fps-bench $LABEL $(date '+%Y-%m-%d %H:%M:%S')  kernel $(sh_ 'uname -v' | cut -c1-40)  logical width $W"
 	echo "before: $(state | tr '\n' ' ')"
 	for sc in $SCEN; do
 		sh_ 'input keyevent KEYCODE_HOME'; sleep 1.5

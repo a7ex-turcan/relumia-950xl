@@ -18,6 +18,9 @@ TARGET_POWER_HAL := cityman
 $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 
 # Display: 1440x2560, 5.7" (515 ppi)
+# The UI at 1080x1920, scaled up by the display engine (overlay/CitymanFrameworksOverlay, #9)
+PRODUCT_PACKAGES += \
+    CitymanFrameworksOverlay
 PRODUCT_AAPT_CONFIG := normal
 PRODUCT_AAPT_PREF_CONFIG := xxxhdpi
 TARGET_SCREEN_HEIGHT := 2560
@@ -32,6 +35,7 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 
 # Init, fstab
 PRODUCT_PACKAGES += \
+    cityman-prof.sh \
     cityman-usb-heal.sh \
     fstab.cityman \
     fstab.cityman.ramdisk \

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: relumia-950xl contributors
+    SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- The UI is drawn at 1080x1920 (density 420, so everything keeps its size), and the display
+         engine's planes scale it to the 1440x2560 panel; SurfaceFlinger still composes nothing on
+         the GPU (drm_hwcomposer puts every layer on a plane). On 18 Dec this took the GPU's part of
+         a frame from 5.7 to 3.6 ms in Settings and from 7.9 to 4.9 ms in the app drawer, and halved
+         the drawer's late frames (#9, docs/log.md). The full resolution stays one command away:
+         adb shell wm size 1440x2560; adb shell wm density 560 (undo: wm size reset; wm density reset) -->
+    <integer name="config_maxUiWidth">1080</integer>
+</resources>

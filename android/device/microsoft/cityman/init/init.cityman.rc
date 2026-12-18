@@ -115,6 +115,20 @@ on property:debug.cityman.fw_restart=1
     setprop debug.cityman.fw_restart 0
     restart surfaceflinger
 
+# A whole-system CPU profile for adb's shell (cityman-prof.sh says how): simpleperf samples every CPU
+# only as root, and adb root would take USB down (#36). Root in the debug su domain, as the mainline
+# trees' device_generic_settings: userdebug builds only. setprop debug.cityman.prof 1
+on property:debug.cityman.prof=1
+    setprop debug.cityman.prof 0
+    start cityman_prof
+
+service cityman_prof /system/bin/sh /vendor/bin/cityman-prof.sh
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:su:s0
+
 # msm's GPU devfreq (simple_ondemand) jumps to the top rate whenever a 50 ms window is more than
 # upthreshold % busy (msm sets 50, for double buffering stuck at 30 fps). Android scrolls at the same
 # fps with the GPU capped at 388 MHz and ~100 mA less from the battery (#9, #37, 17 Dec). The knobs are

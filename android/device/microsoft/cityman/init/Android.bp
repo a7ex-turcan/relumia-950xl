@@ -28,3 +28,9 @@ sh_binary {
     src: "cityman-usb-heal.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-prof.sh",
+    src: "cityman-prof.sh",
+    vendor: true,
+}

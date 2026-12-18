@@ -1,0 +1,9 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+
+runtime_resource_overlay {
+    name: "CitymanFrameworksOverlay",
+    vendor: true,
+}
