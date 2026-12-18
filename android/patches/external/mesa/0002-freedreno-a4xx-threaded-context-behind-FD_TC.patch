@@ -1,0 +1,39 @@
+freedreno/a4xx: Gallium's threaded context, behind FD_TC
+
+Freedreno has Gallium's threaded context (u_threaded_context) in its core code (resources, batches,
+fences, queries: fd_context_init_tc), but only a6xx turns it on. On a4xx every GL call runs the
+driver on the app's own thread. Android's HWUI draws on one RenderThread per app, and its "issue"
+stage (the GL calls into Mesa) is the longest stage of most frames on the Lumia 950 XL's Adreno 430.
+In SystemUI's shade one frame spent 53 ms there, on an A53 (18 Dec 2026, docs/log.md).
+
+With the threaded context the calls are queued, and a driver thread ("gdrv") runs them on another
+core. A switch for an A/B, read when a context is made (an app restarted takes it):
+- FD_TC=1, on Android debug.mesa.fd.tc=1: threaded context on a4xx (default off).
+- GALLIUM_THREAD=0 (debug.mesa.gallium.thread=0) still turns it off for everyone.
+
+diff --git a/src/gallium/drivers/freedreno/a4xx/fd4_context.c b/src/gallium/drivers/freedreno/a4xx/fd4_context.c
+index 2126e5e..6f007c4 100644
+--- a/src/gallium/drivers/freedreno/a4xx/fd4_context.c
++++ b/src/gallium/drivers/freedreno/a4xx/fd4_context.c
+@@ -6,6 +6,8 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include "util/u_debug.h"
++
+ #include "freedreno_query_hw.h"
+ 
+ #include "fd4_blend.h"
+@@ -104,5 +106,12 @@ fd4_context_create(struct pipe_screen *pscreen, void *priv,
+       fd4_ctx->csampler_swizzles[i] = 0x688;
+    }
+ 
++   /* Gallium's threaded context, as a6xx has it: the GL calls are queued and a driver thread
++    * runs them, so the app's thread (Android's RenderThread) no longer does the driver's work.
++    * Off unless FD_TC=1 (on Android debug.mesa.fd.tc=1, read as a context is made).
++    */
++   if (debug_get_bool_option("FD_TC", false))
++      return fd_context_init_tc(pctx, flags);
++
+    return pctx;
+ }
