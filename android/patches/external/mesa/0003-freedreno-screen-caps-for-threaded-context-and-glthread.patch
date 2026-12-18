@@ -1,0 +1,39 @@
+freedreno: screen caps for the threaded context and glthread on a4xx
+
+Two switches for an A/B (#9), both off by default and read as the screen is made (per process):
+
+- FD_TC=1 (debug.mesa.fd.tc=1; patch 0002 makes fd4_context_create use the threaded context):
+  also sets prefer_real_buffer_in_constbuf0. u_threaded_context cannot pass the state tracker's
+  user constant buffers on ("drivers must set this"). Without it, Settings drew garbled text and no
+  icons, and stopped scrolling (18 Dec 2026).
+- FD_GLTHREAD=1 (debug.mesa.fd.glthread=1): sets map_unsynchronized_thread_safe and
+  allow_mapped_buffers_during_execution, without which _mesa_glthread_init refuses the driver. A
+  buffer object's mapping belongs to its BO and lasts the BO's life (fd_bo_map), so both hold.
+  glthread itself is mesa_glthread (debug.mesa.mesa.glthread=true).
+
+diff --git a/src/gallium/drivers/freedreno/freedreno_screen.c b/src/gallium/drivers/freedreno/freedreno_screen.c
+index e33674e..ab6b3ed 100644
+--- a/src/gallium/drivers/freedreno/freedreno_screen.c
++++ b/src/gallium/drivers/freedreno/freedreno_screen.c
+@@ -392,6 +392,21 @@ fd_init_screen_caps(struct fd_screen *screen)
+        */
+       caps->prefer_real_buffer_in_constbuf0 = true;
+    }
++   /* The threaded context on a4xx (FD_TC, fd4_context_create) needs it too: it cannot pass the
++    * state tracker's user constant buffers on (u_threaded_context.c, "drivers must set this").
++    * Without it every uniform came out wrong (garbled text, no icons).
++    */
++   if (is_a4xx(screen) && debug_get_bool_option("FD_TC", false))
++      caps->prefer_real_buffer_in_constbuf0 = true;
++   /* glthread (mesa_glthread; on Android debug.mesa.mesa.glthread=true) refuses a driver without
++    * these two. A buffer object's mapping is the BO's own, kept for its life (fd_bo_map), so an
++    * unsynchronized map from the app's thread and a mapping held while the GPU runs are both
++    * fine. Off unless FD_GLTHREAD=1 (debug.mesa.fd.glthread=1), read as the screen is made.
++    */
++   if (debug_get_bool_option("FD_GLTHREAD", false)) {
++      caps->map_unsynchronized_thread_safe = true;
++      caps->allow_mapped_buffers_during_execution = true;
++   }
+    caps->npot_textures = true;
+    caps->mixed_framebuffer_sizes = true;
+    caps->anisotropic_filter = true;

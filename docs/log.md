@@ -2347,3 +2347,26 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - **Build 32** (16:26, 1:36): the two lifts in vendor.prop; super `5cc50214…`. 16:27:49 `adb reboot bootloader` → shell 16:28:48 (60 %, 45.0 °C); A57s offline; 16:35:41 super written (read back `5cc50214…`, OK), `super-written.sh`. 58 %, 45.2 °C; charging to 65 %.
 - **Mesa's threaded context on the a4xx (patch `external/mesa` 0002).** Freedreno has Gallium's threaded context in its core (`fd_context_init_tc`), but only a6xx calls it. So on the Adreno 430 every app's RenderThread runs the whole driver itself: the "issue" stage, and 53 ms of one SystemUI frame on an A53. The patch calls it from `fd4_context_create` when `FD_TC=1` (`debug.mesa.fd.tc=1`, read as a context is made). Build 33 = build 32 + the patch, off by default, for an A/B.
 - **Build 33** (16:38–16:42, 4:23: Mesa rebuilt whole, 1221 steps; meson's wrap fallback warns that it can't download libarchive, harmlessly): super `7af7f1e8…`, written in the same shell session over build 32 (never booted): 16:49:14 read back `7af7f1e8…`, OK, `super-written.sh`. 59 %, 40.5 °C.
+- 17:12:51 65 % → `reboot.sh` → build 33, boot completed 17:14:52 (63 %, 45.5 °C); `boost_fg_uclamp` 50 and `boost_gpu_hz` 303000000 from vendor.prop.
+- **The threaded context on the a4xx, first try** (`debug.mesa.fd.tc 1`, Settings restarted):
+  - Settings gets the driver thread (`com.andr:gdrv0`) but draws garbled text (bars), no icons, a black search bar, and doesn't scroll. The same with the damage region off (`debug.mesa.fd.damage 0`).
+  - Off again, Settings is fine. Screenshots deleted after viewing.
+  - Cause, from the code: `threaded_context_create` asserts the driver sets `prefer_real_buffer_in_constbuf0` ("drivers must set this"). Freedreno sets it only for a6xx, so on a4xx the threaded context got the state tracker's user constant buffers.
+- **glthread** (`debug.mesa.mesa.glthread true`) makes no worker thread: `_mesa_glthread_init` refuses a driver without `map_unsynchronized_thread_safe` and `allow_mapped_buffers_during_execution`, and freedreno sets neither.
+- **Mesa patch 0003, build 34:** `FD_TC=1` also sets `prefer_real_buffer_in_constbuf0` on a4xx. `FD_GLTHREAD=1` (`debug.mesa.fd.glthread`) sets glthread's two caps: a BO's mapping is its own for its life (`fd_bo_map`). Both off by default.
+- **Build 34** (17:18–17:22, 4:21): super `983dc587…`. 17:23:04 `adb reboot bootloader` → shell 17:24:03 (64 %, 42.0 °C); A57s offline; 17:30:57 super written (read back `983dc587…`, OK), `super-written.sh`. 65 %, 44.5 °C.
+- 17:31:06 → build 34, boot completed 17:33:10.
+  - **The threaded context now draws correctly** (`debug.mesa.fd.tc 1`, Settings restarted: text, icons and scrolling fine; `com.andr:gdrv0`).
+  - **glthread works too** (`debug.mesa.fd.glthread 1` + `debug.mesa.mesa.glthread true`: `com.androi:gl0`, Settings fine).
+  - With the threaded context on and a framework restart, SystemUI and the launcher each get a `gdrv` thread. But **the boot animation never ends**: `service.bootanim.exit` is 1, yet its `BootAnimation` thread keeps running and its window covers the screen. `setprop ctl.stop bootanim` from adb's shell stops it. To solve before the threaded context could be a default.
+- **A/B, the threaded context** (`debug.mesa.fd.tc` 0 vs 1, a framework restart per arm with the boot animation stopped by hand; `ab.sh mesatc 2`, Settings, drawer and shade, 17:37–17:46):
+
+  | | off (A1, A2) | on (B1, B2) |
+  |---|---|---|
+  | Settings fps; p50 / p90; issue (median) | 58.7, 59.1; 13 / 18, 14 / 18 ms; 5.4, 5.6 ms | 58.5, 57.7; 15 / 20, 15 / 22 ms; 5.6, 5.2 ms |
+  | Settings current | −966, −903 mA | −1219, −1287 mA |
+  | drawer fps; p90 | 55.9, 57.5; 27, 22 ms | 60.1, 58.1; 22, 24 ms |
+  | shade fps; p90 | 45.5, 47.0; 81, 77 ms | 46.8, 45.4; 69, 65 ms |
+
+  - The issue stage does not shrink: it is Skia and Mesa's GL frontend, not the gallium driver the threaded context moves away. It costs ~300 mA more in Settings. **Not adopted** (`FD_TC` stays off by default).
+  - The battery reached 51.2 °C (58 %). The shade ran slow in both arms (45–47 fps vs 52 at 16:25; its UI thread at 10.5–12 ms median vs 6–9): heat, very likely. To the shell to cool.
