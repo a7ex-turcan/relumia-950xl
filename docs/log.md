@@ -2288,3 +2288,21 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 
   - **Adopted** (vendor.prop, build 30): `debug.sf.use_phase_offsets_as_durations=1`, `debug.sf.late.app.duration=20500000`. About 4 ms more from input to screen.
 - **Build 30** (14:24, 1:31): the SurfaceFlinger durations above in vendor.prop; super `4107b115…`. 14:22:35 `adb reboot bootloader` (58 %, 50.5 °C) → shell 14:23:36 (48.0 °C); A57s offline; 14:31:27 super written (read back `4107b115…`, OK), `super-written.sh`. 57 %, 46.7 °C: cooling and charging to 65 % before the Mesa A/B.
+- 15:04:30 65 % (41 °C) → `reboot.sh` → build 30, boot completed 15:06:29: SF app duration 20500000 ns, SF 15663569 ns, `boost_uclamp` 50, `sched_energy_aware` 1. 63 %, 46.0 °C.
+- **A/B, Mesa's `KHR_no_error`** (`debug.mesa.no.error` 0 vs 1, Mesa's Android option lookup: `MESA_NO_ERROR` → `debug.mesa.no.error`, read as a GL context is made; `ab.sh noerr 2`, Settings and the drawer, 15:06–15:09):
+
+  | | off (A1, A2) | on (B1, B2) |
+  |---|---|---|
+  | Settings p50 / p90; late frames; fps | 13 / 20, 12 / 20 ms; 12, 7; 59.2, 58.4 | 13 / 20, 13 / 21 ms; 14, 18; 58.4, 58.6 |
+  | Settings, issue (median) | 5.0, 4.7 ms | 4.9, 5.0 ms |
+  | drawer p50 / p90; fps | 15 / 27, 15 / 27 ms; 59.0, 58.4 | 16 / 30, 15 / 26 ms; 55.0, 57.5 |
+
+  - Nothing to gain: with the touch's lift the issue stage is 5 ms (14 ms this morning). **Not adopted.** The off arms are build 30's baseline: **Settings 58.4–59.2 fps, p50 12–13 ms, p90 20 ms; the drawer 58.4–59.0 fps, p50 15 ms, p90 27 ms** (this morning: Settings p50 22 ms, the drawer 18–26 ms).
+- **A/B, SystemUI's lift at a touch** (`debug.cityman.boost_fg_uclamp` 0 vs 50, the HAL's `foreground` knob; `ab.sh fgboost 2`, shade only, 15:10–15:12): fps 48.7, 52.4 vs 49.9, 50.7; p50 22, 25 vs 21, 21 ms; late frames 100, 80 vs 85, 83; RenderThread issue 5.3, 4.8 vs 3.8, 3.7 ms, but **the UI thread 8.9, 7.7 vs 9.9, 9.4 ms**; current −521, −518 vs −588, −550 mA. The shade waits on SystemUI's UI thread, which a higher clock does not speed up. **Off stays** (the knob is kept for a later look). Next for the shade: a perfetto trace of that thread.
+- **A/B mode checks** (15:13–15:27, `debug.*` props, framework restarts): HWUI's buffer age is fine.
+  - Settings search's blinking cursor draws only the search box (`Drawing 364 189 1132 315`). That holds with SF in phase-offset mode (3 BLAST buffers per window) and in build 30's duration mode (4 buffers: app 20.5 + SF 15.66 ms is 3 vsyncs, so 2 acquired).
+- **#40 explained and closed.** The lock screen's indication line rotates between "Charging" and "Unlock for all features and data" (`lockscreen_storage_locked`, shown while `STRONG_AUTH_REQUIRED_AFTER_BOOT` holds, until the first unlock after a boot or a framework restart).
+  - Each fade runs ~2 s at 60 fps, and HWUI draws the whole window on every frame (`Drawing 0 0 1440 2560`, 65 of 65 frames; Mesa's damage log agrees).
+  - After one `wm dismiss-keyguard`, the lock screen is static: 0 frames in 6 s, −90 mA (−277 mA while rotating).
+  - Tools: `debug.hwui.show_dirty_regions`, `atrace gfx view`, `debug.mesa.fd.damage.log`, and a screencap diff (nothing saved).
+- ART: SystemUI and Launcher3 `speed` (prebuilt), Settings `speed-profile` (bg-dexopt). Nothing to gain from compiling.
