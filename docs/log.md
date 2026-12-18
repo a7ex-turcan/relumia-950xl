@@ -2140,3 +2140,32 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - The fix, for build 26: `suspended` counts only after `configured` since the last bind, and every change of state, host or functions goes to the kernel log.
   - The log of this boot (`/metadata/cityman/kmsg.txt`, the whole boot since build 23) will show which check misjudged it.
 - Build 26, in the same build: `persist.sys.zram_enabled=1` in `vendor.prop`, and `/proc/sys/vm/page-cluster 0` (no swap read-ahead, which zram gains nothing from; the 830 measured it, its #65).
+- 09:01 the owner restarted the phone. adb 09:02:05, `boot_completed` 09:02:40. Set `persist.debug.cityman.usb_fallback_min 10` (it persists) before anything else.
+- 09:02:47 `adb reboot bootloader` → shell 09:03:50, 54 %, 44.5 °C.
+- **The failed test's kernel log** (`kmsg-prev.txt`, the whole boot to the owner's restart at 1457 s):
+  - 162.0 s "test: re-bind", then 173.5 s "test: POL low, re-bind". Both re-binds printed `dwc3: request … was not queued to ep0out`.
+  - 0.09 s after the second unbind, `UDC core: g1: couldn't find an available UDC or it's busy`: adbd had reopened its functionfs, and Android's gadget HAL tried to bind while the unbind was still going on. The script's own bind 1 s later went through.
+  - **After that the script logged nothing for 21 minutes:** for every 5 s check it saw a host, the `adb` function and a state it took for a link.
+  - healthd's lines show the charger online the whole time (`chg=u`).
+  - So the state was `configured` or `suspended`. `configured` is impossible with the lanes flipped and no device on the PC, which leaves `suspended`. Build 26 logs the state, which will confirm it.
+- 09:04:27 the A57s offline, `write_block.py super` (build 26 `cca784bf…`, a delta against build 25).
+- 09:11:19 the read-back matched (`cca784bf…`); `super-written.sh`. 09:11:33 `reboot.sh` → adb 09:13:05, `boot_completed` 09:13:40.
+  - **zram on:** `SwapTotal 1441708 kB`, lz4, `page-cluster 0`.
+  - The USB script logged `'not attached'`, then `'configured'`.
+- 09:14:00 `usb_rebind 2` again, with the 10-minute fallback set: **no USB, and no fallback either.** At 09:30 the camera showed LineageOS alive on its home screen. The owner restarted the phone.
+- **09:36 that restart came up with no USB at all**, before any test: the 23:52 failure again. That is about one Android boot in three (23:52 and 09:36; fine at 06:32, 08:37, 09:02, 09:13). No fallback after 15 minutes.
+  - The owner restarted it again at 10:02, with USB this time. 10:03:11 `adb reboot bootloader` → shell 10:04:10, 57 %.
+- **The 09:36 boot's kernel log** (`kmsg-prev.txt`, the whole boot to 1388 s):
+  - 31.3 s init starts `cityman_usb_heal` (pid 687).
+  - 35.3 s the gadget HAL starts (`sys.usb.configfs=2`: the HAL binds the UDC, not init).
+  - 36.9 s the script logs `'not attached', host 1, adb`.
+  - 37.5 s `usbd` starts adbd and calls the HAL. 39.4 s `UDC core: g1: couldn't find an available UDC or it's busy`, then 40.2 s `dwc3: request … was not queued to ep0out` (a disconnect or an unbind).
+  - **After that the script logged nothing for 23 minutes**: no re-bind and no fallback, yet init only stopped it at shutdown. With that state, host and functions every pass is "bad", so after 30 s it must re-bind and log. So it was blocked in something it reads or writes.
+  - No suspend (healthd's line every 60 s), and no hung-task report.
+  - The good 10:02 boot has the same "busy" line at 37.0 s (the HAL binds twice, the second bind fails, harmless), but no disconnect after it, and `'configured'` at 40.8 s.
+  - So both failing tests and both failing boots end the same way: after an unbind or disconnect, the link never comes back and the script stops acting.
+  - The `usb` power supply that the script reads is our FG driver's (plain SMBCHG register reads), and healthd kept reading it, so those reads are not the block.
+- **Build 27** (`cityman-usb-heal.sh`): a watcher beside the loop that reads no USB file. The loop leaves a heartbeat in `/dev` every pass.
+  - When the loop has not beaten for 60 s, the watcher logs the wchan and kernel stack of the loop and all its descendants, once.
+  - The fallback moved into the watcher: a host on VBUS with no good link for N minutes reboots into the shell even when the loop is stuck.
+  - Tested off the phone with `tools/android/usb-heal-test.sh` (WSL, root): stand-ins for `getprop`/`setprop`/`kmsg`, and the UDC state as a FIFO, so the loop blocks as it did on the phone. The watcher logged `cat …/state: wait_for_partner` / `fifo_open`, then fell back after the minute set. With `MODE=link` (a state that only says `not attached`): re-bind at 30 s, fallback at 60 s.
