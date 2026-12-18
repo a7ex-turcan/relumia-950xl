@@ -2370,3 +2370,15 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 
   - The issue stage does not shrink: it is Skia and Mesa's GL frontend, not the gallium driver the threaded context moves away. It costs ~300 mA more in Settings. **Not adopted** (`FD_TC` stays off by default).
   - The battery reached 51.2 °C (58 %). The shade ran slow in both arms (45–47 fps vs 52 at 16:25; its UI thread at 10.5–12 ms median vs 6–9): heat, very likely. To the shell to cool.
+- 18:21:01 65 % (39.0 °C) → `reboot.sh` → build 34, boot completed 18:23:00.
+- **A/B, glthread** (`debug.mesa.fd.glthread` + `debug.mesa.mesa.glthread` off vs on, a framework restart per arm; `ab.sh glthread 2`, Settings, drawer and shade, 18:24–18:33):
+
+  | | off (A1, A2) | on (B1, B2) |
+  |---|---|---|
+  | Settings fps; p90; issue (median) | 58.9, 59.4; 16, 18 ms; 4.9, 4.9 ms | 59.8, 58.5; 17, 17 ms; 4.9, 5.2 ms |
+  | drawer fps; p90 | 60.1, 58.3; 23, 24 ms | 59.0, 57.7; 26, 25 ms |
+  | shade fps; p90 | 50.3, 49.4; 65, 97 ms | 48.4, 50.2; 77, 65 ms |
+  | current, Settings | −771, −815 mA | −807, −815 mA |
+
+  - No change: a frame's GL work has to be done by its swap either way, so moving it to another thread doesn't shorten the frame. **Not adopted.** Both Mesa switches stay off, and the patches stay for later tries.
+  - Build 34's baseline at 63–59 %: Settings 58.9–59.4 fps (p50 13 ms, p90 16–18 ms, 5–6 late frames); drawer 58.3–60.1 fps; shade 49.4–50.3 fps.
