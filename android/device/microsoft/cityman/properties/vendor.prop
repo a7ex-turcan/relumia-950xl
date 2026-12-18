@@ -20,3 +20,9 @@ debug.cityman.a57_max=1536000
 # this is 1, and the framework manages it (Settings.Global.zram_enabled) only when it is set at all.
 # Without it LineageOS ran with no swap at all (SwapTotal 0, 18 Dec 2026).
 persist.sys.zram_enabled=1
+
+# HWUI draws the overscroll stretch as a plain scale (android/patches/frameworks/base/0001), the
+# low-end behaviour without a layer and a shader on every frame of it. A/B in Settings' scroll,
+# 2 rounds each (18 Dec 2026): the same fps (57.2-57.6), current -1025 -> -727 mA, lowest voltage
+# 3425 -> 3615 mV (#37), GPU 510 -> 305 MHz. Read when a process starts.
+debug.hwui.stretch_as_scale=true

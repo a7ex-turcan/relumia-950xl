@@ -2169,3 +2169,55 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
   - When the loop has not beaten for 60 s, the watcher logs the wchan and kernel stack of the loop and all its descendants, once.
   - The fallback moved into the watcher: a host on VBUS with no good link for N minutes reboots into the shell even when the loop is stuck.
   - Tested off the phone with `tools/android/usb-heal-test.sh` (WSL, root): stand-ins for `getprop`/`setprop`/`kmsg`, and the UDC state as a FIFO, so the loop blocks as it did on the phone. The watcher logged `cat …/state: wait_for_partner` / `fifo_open`, then fell back after the minute set. With `MODE=link` (a state that only says `not attached`): re-bind at 30 s, fallback at 60 s.
+- 10:19:24 the A57s offline, `write_block.py super` (build 27 `74ab5b55…`, a delta against build 26). 10:26:04 the read-back matched; `super-written.sh`. 63 % after charging in the shell.
+- 10:26:15 `reboot.sh` → `boot_completed` 10:30:06 (the kernel up at ~10:28:56).
+  - The script's watcher was running, and its heartbeat in `/dev`. `'configured'` 40 s into the boot.
+  - `tools/android/watch.sh` running from 10:30 for the 2 h 13 min question (#39): a reset would come at ~12:42.
+- **A/B, the overscroll stretch as a plain scale** (`debug.hwui.stretch_as_scale` 0 vs 1, Settings, 2 rounds each, 10:33–10:35):
+
+  | | Stock stretch (A1, A2) | As a scale (B1, B2) |
+  |---|---|---|
+  | fps while animating | 57.2, 57.4 | 57.6, 56.8 |
+  | current, mean | −1008, −1043 mA | −748, −706 mA |
+  | lowest voltage | 3440, 3410 mV | 3596, 3633 mV |
+  | GPU, mean | 498, 527 MHz | 307, 302 MHz |
+  | frame time p50 / p90 | 26 / 34, 26 / 36 ms | 22 / 31, 22 / 32 ms |
+  | janky (hwui) | 6.7, 6.5 % | 6.9, 7.2 % |
+  | framestats median: issue / gpu | 13.9 / 9.3, 14.4 / 9.3 ms | 14.0 / 5.9, 14.3 / 5.9 ms |
+
+  - The same fps for about 300 mA less, and 190 mV more headroom above the battery's undervoltage (#37). **It becomes the default** (`vendor.prop`, `debug.hwui.stretch_as_scale=true`, from build 28).
+  - The longest stage of almost every frame is **issue**: the RenderThread's GL calls into Mesa, 14 ms at the median. The CPU is the limit, not the GPU.
+- **A/B, the GPU governor's up-threshold** (`debug.cityman.gpu_up` 50 vs 80, stretch as a scale on both sides, Settings and the drawer, 2 rounds, 10:35–10:38):
+  - 80 did take effect: mean GPU 300/307 → 183/190 MHz in Settings, 317/310 → 254/233 in the drawer.
+  - But frames got slower: Settings p50/p90 22/30, 23/31 → 25/32, 27/36 ms; the drawer's p90 32, 38 → 48, 53 ms.
+  - The current did not drop (Settings −787/−751 vs −819/−708 mA; the drawer within noise).
+  - **50 (msm's default) stays.**
+- **A/B, top-app `uclamp.min`** (`debug.cityman.topapp_uclamp_min` 0 vs 50, Settings, drawer and shade, 2 rounds, 10:39–10:43). The A53s' capacity is 459 of 1024, so 50 % moves the app's threads to the A57s and holds them at ≥ ~1.25 GHz.
+
+  | | 0 (A1, A2) | 50 (B1, B2) |
+  |---|---|---|
+  | Settings p50 / p90 | 22 / 32, 22 / 29 ms | 16 / 25, 18 / 25 ms |
+  | Settings, issue (median) | 13.3, 14.0 ms | 6.4, 8.3 ms |
+  | Settings, current | −796, −850 mA | −857, −897 mA |
+  | drawer p50 / p90 | 22 / 40, 25 / 42 ms | 24 / 42, 24 / 36 ms |
+  | shade fps | 53.2, 51.4 | 50.6, 49.3 |
+  | shade, current | −723, −814 mA | −844, −899 mA |
+
+  - A permanent boost halves the RenderThread's issue stage in Settings, but changes nothing in the drawer and makes the shade a little worse, for 50 to 100 mA more. **Off stays the default.**
+  - A boost on touch (a power HAL, as the 830 has) is the way to get the Settings gain without the cost.
+- **Apps are never compiled on this phone.** 116 of 125 packages were `verify` (interpreted and JIT), Settings among them. LineageOS speed-compiles only SystemUI and Launcher3QuickStep; the rest is left to ART's background dexopt job, which runs during idle maintenance (screen off and charging). With "stay awake while charging" on (#36), this phone never reaches idle.
+  - 10:44:18 `cmd package bg-dexopt-job` (13 s): `speed-profile` for the 4 apps that had profiles (Settings, SettingsIntelligence, the phone app, the settings provider). The rest have none until they are used.
+- **Baseline, build 27** (stretch as a scale, Settings compiled; `fps-bench.sh b27-base`, 10:45, 56 %):
+
+  | | fps | janky | p50 / p90 | current | lowest |
+  |---|---|---|---|---|---|
+  | settings | 57.7 | 7.0 % | 22 / 31 ms | −714 mA | 3534 mV |
+  | drawer | 59.2 | 12.0 % | 18 / 34 ms | −620 mA | 3549 mV |
+  | shade | 53.0 | 27.6 % | 38 / 73 ms | −784 mA | 3478 mV |
+  | recents | 59.1 | 7.0 % | 14 / 25 ms | −703 mA | **3322 mV** |
+
+  - Against build 18 (17 Dec 22:02):
+    - the drawer went from 53.8 to 59.2 fps;
+    - Settings frames over 16.7 ms fell from 117 to 82, and the issue median from 14 to 10.6 ms;
+    - the shade stayed at 52.5 → 53.0. Its limit is SystemUI's main thread (ui median 15.6 ms).
+  - **Recents drew a −2078 mA burst, and the battery fell to 3322 mV at 55 %,** close to the undervoltage reset (#37). No heavy runs until it is charged.
