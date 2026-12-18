@@ -65,6 +65,10 @@ on boot
     write /dev/cpuset/background/cpus 0-3
     write /dev/cpuset/system-background/cpus 0-3
     write /dev/cpuset/restricted/cpus 0-3
+    # No swap read-ahead: zram gains nothing from the 2^3 neighbours the kernel reads in with each
+    # page it swaps in, and they cost CPU and memory (the 830 measured it, its #65). The swap
+    # itself is zram.rc's swapon_all, which runs once persist.sys.zram_enabled is 1 (vendor.prop)
+    write /proc/sys/vm/page-cluster 0
 
 # Clock caps, for measurements over adb and for a weak battery (#9, 17 Dec: a hot battery at 37 %
 # sagged to 3.38 V at 0.8 A, and LineageOS reset itself three times under load). debug.* can be set

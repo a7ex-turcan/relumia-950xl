@@ -2100,3 +2100,43 @@ The owner asked for faster UI and higher fps. Frames are measured from the PC wi
 - **Build 25** (`83b5fdf2…`, not written yet): `cityman_usb_heal` starts `on boot`, not at `boot_completed`, so a boot that stalls before `boot_completed` is retried too.
   - From the survey, also checked and nothing to change: MGLRU on, zram 50 % lz4, the touch bus already at 400 kHz.
   - The power HAL waits: a declared HAL that fails to start can hold system_server, and an untested one should not go into an image that nobody can reach.
+
+## 18 Dec 2026, 08:24–: LineageOS reset itself every 2 h 13 min overnight; build 25 written (#38)
+
+- 08:24 adb answered: LineageOS (build 22) had been up since 06:33, with USB. Battery 57 %, charging, 45.7 °C. Nobody had touched the phone.
+- `sys.boot.reason` `reboot`; `persist.sys.boot.reason.history` `reboot,72843`, `reboot,64850`, `reboot,56855`. Those are times on the PMIC RTC's clock (it counts from 1970 until Android gets the network time), 7995 s and 7993 s apart.
+- Post-boot checks (`out/android-checks.sh`): SystemUI and Launcher3 are `speed`, but Settings is only `verify`. SystemUI was in the `foreground` cpuset at the lock screen. top-app `uclamp.min` 0.
+- 08:24:45 `adb reboot bootloader` → shell 08:25:46, `session-up.sh`: 58 %, 3859 mV, 45.2 °C. This boot the firmware set the charger to 300 mA input, 950 mA FCC and 4240 mV.
+- **XBOOTLDR `/cityman/resets.log`, with the RTC times converted to local time** (the 08:25:30 entry is RTC 22:06:29):
+
+  | Local time | RTC | 808–80f | What |
+  |---|---|---|---|
+  | 23:52:45 | 13:33:44 | `21 00 00 00 02 00 00 00` | `reboot.sh` → build 22, the boot without USB |
+  | 02:06:01 | 15:47:00 | `21 00 00 00 02 00 00 00` | by itself, 2 h 13 min 16 s later |
+  | 04:19:16 | 18:00:15 | `21 00 00 00 02 00 00 00` | by itself, 2 h 13 min 15 s later |
+  | 06:32:31 | 20:13:30 | `21 00 00 00 02 00 00 00` | by itself, 2 h 13 min 15 s later; USB came up |
+  | 08:25:30 | 22:06:29 | `21 00 00 00 02 00 00 00` | my `adb reboot bootloader` |
+
+  - Each of these resets is PS_HOLD (POFF1 `0x02`), the same signature as a normal reboot. It is not UVLO (`0x20` in POFF2, #37), and not the PMIC watchdog, which Android feeds (`watchdogd` interval 10 s, margin 20 s, on `pm8916-wdt`) and which leaves `0x04`.
+  - That leaves an orderly reboot (by Android or the kernel) or a reset from TrustZone.
+  - Every earlier Android run was shorter than 2 h 13 min (the longest was 88 min).
+  - The 23:52 boot's kernel log is gone (it rotated out twice).
+  - Build 22's kernel-log copy stops at `boot_completed` (77 s), so neither saved log shows the end of its boot.
+- XBOOTLDR's Android files match build 25's (sha256), so only `super` changes. 08:28 the A57s offline, then `write_block.py super` (build 25 `83b5fdf2…` as a delta against build 22).
+- 08:35:00 the write's read-back matched (`83b5fdf2…`); `super-written.sh`. 08:35:31 `reboot.sh` → adb 08:36:58, `boot_completed` 08:37:33.
+  - `cityman_usb_heal` and `cityman_klog` running.
+  - Android's own records: `dumpsys dropbox` has only `SYSTEM_BOOT` entries for the night's boots (00:07, 02:20, 04:33 UTC), and no tombstone or crash since 17 Dec 13:50 UTC.
+  - `/data/system/shutdown-checkpoints` (Android records who asked for a shutdown) has none for them. The newest is 17 Dec 16:16 UTC, a reboot from SystemUI's power menu.
+  - **So the framework did not ask for the night's reboots.** That leaves init, the kernel, or TrustZone.
+- 08:37:53, 102 s after the boot: **−945 mA**, 3585 mV, 54 %, cores up to 83 °C, the A57s held at 864 MHz by the thermal trips. Launcher3 was at 37 % CPU and system_server at 25 %.
+- **No swap: `SwapTotal 0`.** zram0 exists, but device/mainline's `zram.rc` runs `swapon_all` only on `persist.sys.zram_enabled=1`, and nothing sets that. device/mainline's own generic `vendor.prop` does set it, and the framework only manages zram when the property exists. So LineageOS has run with no swap since its first boot.
+- `tools/android/watch.sh`: streams `logcat -b all` to the PC and samples uptime, memory, battery, temperatures and clocks every 60 s, for resets that leave nothing behind (`out/android/`).
+- 08:38:56 `setprop debug.cityman.usb_rebind 1`: "cityman-usb: test: re-bind", adb back within 4 s.
+- 08:39 `setprop debug.cityman.usb_rebind 2` (flip the polarity and re-bind): **the link never came back.** Windows showed no device from the phone at 08:45:58, 7 min later. The script should have re-bound after 30 s and flipped back after 60 s more.
+  - 08:46 camera: LineageOS alive on its home screen.
+  - The fallback reboot into the shell was not set, so it did not fire. My mistake: it should have been set before this test.
+  - Asked the owner to restart the phone.
+- Likely cause: the script took a UDC state of `suspended` for a healthy link with a sleeping host. With the lanes flipped, the controller can drop to the dead D+/D- pair and report a suspend.
+  - The fix, for build 26: `suspended` counts only after `configured` since the last bind, and every change of state, host or functions goes to the kernel log.
+  - The log of this boot (`/metadata/cityman/kmsg.txt`, the whole boot since build 23) will show which check misjudged it.
+- Build 26, in the same build: `persist.sys.zram_enabled=1` in `vendor.prop`, and `/proc/sys/vm/page-cluster 0` (no swap read-ahead, which zram gains nothing from; the 830 measured it, its #65).

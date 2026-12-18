@@ -15,3 +15,8 @@ ro.surface_flinger.use_content_detection_for_refresh_rate=false
 # under-voltage (PM8994 POFF2 0x20, UVLO) even at 61 %. init.cityman.rc writes it to policy4; adb's
 # shell can change it (setprop debug.cityman.a57_max 9999999 lifts it). For a healthy battery, remove.
 debug.cityman.a57_max=1536000
+
+# zram swap (fstab.cityman: half the RAM, lz4). device/mainline's zram.rc runs swapon_all only when
+# this is 1, and the framework manages it (Settings.Global.zram_enabled) only when it is set at all.
+# Without it LineageOS ran with no swap at all (SwapTotal 0, 18 Dec 2026).
+persist.sys.zram_enabled=1

@@ -13,7 +13,10 @@
 #
 # From early in the boot (init.cityman.rc, on boot), every 5 s: when a USB host is on VBUS (the
 # charger sees SDP/CDP, not a wall charger), the gadget has functions (sys.usb.config not none)
-# and the UDC has not been "configured" (or "suspended", a sleeping host) for 30 s, re-bind the UDC.
+# and the UDC has not been "configured" for 30 s, re-bind the UDC. "suspended" counts as a link
+# (a sleeping host) only after "configured" since the last bind: on 18 Dec a link with the lanes
+# flipped never came back, and nothing was re-bound for 7 min (#38). Each change of the state,
+# the host or the functions is logged.
 # Every second re-bind first flips the HD3SS460's POL (PMI8994 gpio8, cityman-usb-ss.dtsi: starts
 # high, this cable's orientation), so a flipped plug is found too. The wait doubles up to 120 s
 # while it fails, and starts over once configured. Each step goes to the kernel log
@@ -55,12 +58,15 @@ flip() {
 }
 
 rebind() {
+	seen=0
 	echo "" > $G
 	sleep 1
 	echo "$UDC" > $G
 }
 
 say "watching $UDC (POL gpio ${POLG:-none})"
+seen=0
+last=""
 bad=0
 wait=30
 n=0
@@ -77,7 +83,12 @@ while :; do
 	fi
 	st=$(cat $STATE 2>/dev/null)
 	cfg=$(getprop sys.usb.config)
-	if [ $host = 0 ] || [ -z "$cfg" ] || [ "$cfg" = none ] || [ "$st" = configured ] || [ "$st" = suspended ]; then
+	[ "$st" = configured ] && seen=1
+	now="'$st', host $host, $cfg, configured since the bind $seen"
+	[ "$now" != "$last" ] && say "$now"
+	last=$now
+	if [ $host = 0 ] || [ -z "$cfg" ] || [ "$cfg" = none ] || [ "$st" = configured ] ||
+		{ [ "$st" = suspended ] && [ $seen = 1 ]; }; then
 		[ $n -gt 0 ] && [ "$st" = configured ] && say "configured again after $n re-binds"
 		bad=0
 		wait=30
