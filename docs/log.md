@@ -2551,3 +2551,11 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
   - Harness results: `resume` (a suspend counted at 12 s, no interrupts after it): re-bind at ~45 s, the fallback at 60 s. `resume-ok` (40 interrupts 8 s after it): "the host enumerated", no re-bind, no reboot. `unplug` (DCP at 12 s): "wakelock released". `link` and the stuck-loop FIFO mode: as before.
   - On the phone: awk is in `/system/bin`; the dwc3 IRQ line sums to a few hundred after boot; `/sys/power/wake_lock` exists (radio:wakelock 0660, the service runs as root, SELinux permissive).
   - The screen-off test that proves it live waits until the owner is at the phone. A stranded phone costs the owner a trip to the office.
+- **Build 42** (15:29–15:31, 1:28): `cityman-usb-heal.sh` only; super `6f4324a3…`. The ramdisk is unchanged since 17 Dec; the kernel stays Android #12.
+  - 15:32:45 `adb reboot bootloader` (66 %, 39.5 °C) → shell 15:33:46, `session-up.sh`; POFF 0x02 (the reboot).
+  - 15:34:08 A57s offline, `write_block.py super … --base super-live.img` (build 41): 42 changed ranges, 85 MiB; read back `6f4324a3…`, OK at 15:40:41. `super-written.sh`.
+  - Shell kernel #100 to EFIESP: `repack-efiesp.sh efiesp-cityman-eas.bin efiesp-cityman-k100.bin --kernel` (`vmlinuz.efi` `afe884b5…`, Image `46cd7465…`; the DTB `3a39022b…` is the live one). 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present; out `adf58ceb…`.
+  - 15:40:53 `write_efiesp.py efiesp-cityman-k100.bin --expect-current 4d098203…` (the full hash; a prefix is refused): read back `adf58ceb…`, OK.
+  - 15:41:04 `reboot.sh` → adb 15:42:28, `boot_completed` 15:43:04 (#100 → kexec → Android #12).
+  - **The wakelock is held:** "cityman-usb: a host on VBUS: wakelock held, no system suspend" at 28.2 s, wakeup source `cityman-usb-host` active; `'configured'` at 38.9 s.
+  - wlan0 2 s after the PHY (30.8 s), BT on, NFC on. Wi-Fi had been left disabled by the 06:00 test: re-enabled, connected.
