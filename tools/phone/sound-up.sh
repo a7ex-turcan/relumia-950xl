@@ -35,4 +35,4 @@ C=$(grep -m1 "Lumia" /proc/asound/cards | awk '{print $1}')
 [ -n "$C" ] || die "no card: $(dmesg | grep -iE 'msm8994|tas2552|asoc|q6' | tail -5)"
 ./tinymix -D $C set "QUAT_MI2S_RX Audio Mixer MultiMedia1" 1
 ./tinymix -D $C set "Speaker Driver Playback Volume" ${GAIN:-8}
-echo "card $C ready: ./tinyplay <wav> -D $C -d 3 (MultiMedia1)"
+echo "card $C ready: ./tinyplay <wav> -D $C -d 0 (MultiMedia1)"

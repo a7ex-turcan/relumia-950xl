@@ -2677,4 +2677,8 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
   - 20:21:33 `reboot.sh shell` → shell #102 at 20:22:26 on the new DTB: "Reserved memory: created DMA memory pool at 0x0ef00000, size 3 MiB". session-up OK.
   - 20:22:45 `kexec-up.sh` (no `KARGS`) → #110; `sound-push.sh`, `sound-up.sh`: "q6asm-dai …: PCM buffers in 0x0ef00000+0x300000, shared with the DSP", card 0 ready.
   - **20:24:30–20:25:34: the tune with `tinyplay`'s default periods, no test modules: the mic heard 122 of 124 notes; no reset.** The loudspeaker works with in-tree code (RAM-only kernel #110 on EFIESP's #102 + the new DTB).
+  - 20:27:57 `reboot.sh` (default: LineageOS) to check Android on the new DTB: **boot_completed at 20:30:00**, kernel #12, Wi-Fi on, battery 90 %; `cnss_mem` shows `shared-dma-pool`, unused there.
+  - 20:33:43 back in the shell (`adb reboot bootloader`). Kernel #111 = #110 + 0401 sorting the card's front-end links first by stream id (a DT overlay reverses the link nodes): **MultiMedia1 is now PCM device 0**, which AOSP's default audio HAL opens. Kexec'd ~20:36; DTB unchanged.
+  - **The ADSP and the IIO sensors coexist:** `sensors-up.sh` (IMU, magnetometer, barometer on BLSP1 I2C5, prox/ALS on BLSP2 I2C1), then `sound-up.sh` booting the ADSP while `out/sns-loop.sh` read the I2C5 sensors every 2 s for 90 s: **0 failed reads, no I2C errors**. So Android's sensors (#13) should survive an ADSP boot there.
+  - ~20:39 the three tones on `-d 0`: the mic heard them in order.
   - Battery 87–92 %, 37–40 °C throughout.
