@@ -61,9 +61,13 @@
 
 			/*
 			 * The ADSP's packet router on its SMD channel apr_audio_svc, with the core, the
-			 * ports (AFE), the streams (ASM: MultiMedia1) and the matrix (ADM) with its
+			 * ports (AFE), the streams (ASM: MultiMedia1 and 2) and the matrix (ADM) with its
 			 * routing, as msm8996.dtsi and the Lumia 830 have them. No IOMMU: this ADSP
 			 * reads memory at its physical address. Inert until the qdsp6 modules load.
+			 * TrustZone lets the ADSP into SMEM and its own image only, so the streams'
+			 * buffers come from cnss_mem (3 MiB, unused by Linux; a shared-dma-pool in the
+			 * base DT since cityman-audio.dtsi), which q6asm-dai shares with the LPASS
+			 * through TrustZone (patches 0404/0405). Any other buffer resets the phone.
 			 */
 			apr {
 				compatible = "qcom,apr-v2";
@@ -81,7 +85,7 @@
 					reg = <APR_SVC_AFE>;
 					compatible = "qcom,q6afe";
 
-					dais {
+					q6afedai: dais {
 						compatible = "qcom,q6afe-dais";
 						#address-cells = <1>;
 						#size-cells = <0>;
@@ -93,14 +97,20 @@
 					reg = <APR_SVC_ASM>;
 					compatible = "qcom,q6asm";
 
-					dais {
+					q6asmdai: dais {
 						compatible = "qcom,q6asm-dais";
+						memory-region = <&cnss_mem>;
+						qcom,tz-share-memory-region;
 						#address-cells = <1>;
 						#size-cells = <0>;
 						#sound-dai-cells = <1>;
 
 						dai@0 {
 							reg = <0>;
+						};
+
+						dai@1 {
+							reg = <1>;
 						};
 					};
 				};
@@ -109,7 +119,7 @@
 					reg = <APR_SVC_ADM>;
 					compatible = "qcom,q6adm";
 
-					routing {
+					q6routing: routing {
 						compatible = "qcom,q6adm-routing";
 						#sound-dai-cells = <0>;
 					};

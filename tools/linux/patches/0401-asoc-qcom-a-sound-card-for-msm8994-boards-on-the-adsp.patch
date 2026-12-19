@@ -1,0 +1,254 @@
+ASoC: qcom: a sound card for MSM8994 boards on the ADSP (#14)
+
+MSM8994 (Lumia 950 XL) plays and records through the ADSP's QDSP6 services over APR, like MSM8996,
+but its MI2S back ends need what the MSM8916 QDSP6 card in apq8016_sbc.c does: the ADSP sets an MI2S
+port's LPASS bit clock with AFE_PARAM_ID_LPAIF_CLK_CONFIG (LPAIF_BIT_CLK); the AFE_MODULE_CLOCK_SET
+ids of SDM845 and later are newer than this ADSP. apq8016_sbc cannot be reused as is: it routes MI2S
+through MSM8916's LPASS I/O mux registers ("mic-iomux", "spkr-iomux"), which MSM8994 does not have
+(its MI2S pins are plain TLMM functions), and it sets a 9.6 MHz MCLK and a headset jack on every
+codec. apq8096.c sets WCD9335's MCLK on every back end's codec.
+
+snd-soc-msm8994 ("qcom,msm8994-qdsp6-sndcard") parses the card with qcom_snd_parse_of(). For each MI2S
+back end it makes the SoC the bit and frame clock provider (the codec a consumer, I2S), fixes it at
+48 kHz, 2 x 16 bit, and turns the port's 1.536 MHz bit clock on at the first startup and off at the
+last shutdown of its interface (RX and TX share it). A TAS2552/TAS2553 amplifier on a back end gets
+the bit clock as its PLL input (TAS2552_PLL_CLKIN_BCLK): the driver has no clock source otherwise
+and fails hw_params.
+
+Verified on the Lumia 950 XL (19 Dec 2026): with kmod/mi2s_clk (the same q6afe calls), the
+primary, secondary and quaternary MI2S ports all clock their SCK/WS pins; the quaternary one locks the
+loudspeaker amplifier's PLL (TAS2553, BCLK as its PLL source).
+
+--- a/sound/soc/qcom/Kconfig	2026-12-19 16:02:35.989955222 +0000
++++ b/sound/soc/qcom/Kconfig	2026-12-19 16:02:35.999955218 +0000
+@@ -151,6 +151,16 @@
+ 	  APQ8096 SoC-based systems.
+ 	  Say Y if you want to use audio device on this SoCs
+ 
++config SND_SOC_MSM8994
++	tristate "SoC Machine driver for MSM8994 boards"
++	depends on QCOM_APR
++	select SND_SOC_QDSP6
++	select SND_SOC_QCOM_COMMON
++	help
++	  Support for audio through the ADSP (QDSP6) on MSM8994 boards:
++	  MI2S back ends whose bit clock the ADSP sets.
++	  Say Y if you want to use audio devices on this SoC.
++
+ config SND_SOC_SDM845
+ 	tristate "SoC Machine driver for SDM845 boards"
+ 	depends on QCOM_APR && I2C && SOUNDWIRE
+--- a/sound/soc/qcom/Makefile	2026-12-19 16:02:35.989955222 +0000
++++ b/sound/soc/qcom/Makefile	2026-12-19 16:02:35.999955218 +0000
+@@ -22,6 +22,7 @@
+ snd-soc-storm-y := storm.o
+ snd-soc-apq8016-sbc-y := apq8016_sbc.o
+ snd-soc-apq8096-y := apq8096.o
++snd-soc-msm8994-y := msm8994.o
+ snd-soc-sc7180-y := sc7180.o
+ snd-soc-sc7280-y := sc7280.o
+ snd-soc-sdm845-y := sdm845.o
+@@ -34,6 +35,7 @@
+ obj-$(CONFIG_SND_SOC_STORM) += snd-soc-storm.o
+ obj-$(CONFIG_SND_SOC_APQ8016_SBC) += snd-soc-apq8016-sbc.o
+ obj-$(CONFIG_SND_SOC_MSM8996) += snd-soc-apq8096.o
++obj-$(CONFIG_SND_SOC_MSM8994) += snd-soc-msm8994.o
+ obj-$(CONFIG_SND_SOC_SC7180) += snd-soc-sc7180.o
+ obj-$(CONFIG_SND_SOC_SC7280) += snd-soc-sc7280.o
+ obj-$(CONFIG_SND_SOC_SC8280XP) += snd-soc-sc8280xp.o
+--- a/sound/soc/qcom/msm8994.c	1970-01-01 00:00:00.000000000 +0000
++++ b/sound/soc/qcom/msm8994.c	2026-12-19 16:02:35.989955222 +0000
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Sound card for MSM8994 boards whose audio goes through the ADSP (QDSP6 over APR).
++ *
++ * The back ends are MI2S ports with the SoC as the bit and frame clock provider. This ADSP
++ * generation sets an MI2S port's LPASS bit clock with AFE_PARAM_ID_LPAIF_CLK_CONFIG
++ * (LPAIF_BIT_CLK), as the MSM8916 QDSP6 card in apq8016_sbc.c does; the AFE_MODULE_CLOCK_SET
++ * clock ids that SDM845 and later use are newer. Unlike MSM8916, MSM8994 has no LPASS I/O mux to
++ * set: the MI2S pins are plain TLMM functions. Every back end runs at 48 kHz, 2 x 16 bit, so the
++ * bit clock is 1.536 MHz. A TAS2552/TAS2553 speaker amplifier on a back end runs its PLL from
++ * that bit clock.
++ */
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include <dt-bindings/sound/tas2552.h>
++#include "common.h"
++#include "qdsp6/q6afe.h"
++
++#define MSM8994_MI2S_COUNT	4
++#define MSM8994_MI2S_BCLK_RATE	1536000
++
++struct msm8994_snd_data {
++	struct snd_soc_card card;
++	unsigned int mi2s_clk_count[MSM8994_MI2S_COUNT];
++};
++
++static int msm8994_mi2s_index(struct snd_soc_dai *cpu_dai)
++{
++	switch (cpu_dai->id) {
++	case PRIMARY_MI2S_RX:
++	case PRIMARY_MI2S_TX:
++		return 0;
++	case SECONDARY_MI2S_RX:
++	case SECONDARY_MI2S_TX:
++		return 1;
++	case TERTIARY_MI2S_RX:
++	case TERTIARY_MI2S_TX:
++		return 2;
++	case QUATERNARY_MI2S_RX:
++	case QUATERNARY_MI2S_TX:
++		return 3;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int msm8994_be_init(struct snd_soc_pcm_runtime *rtd)
++{
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai;
++	int i, ret;
++
++	if (msm8994_mi2s_index(cpu_dai) < 0)
++		return 0;
++
++	ret = snd_soc_dai_set_fmt(cpu_dai, SND_SOC_DAIFMT_BP_FP | SND_SOC_DAIFMT_I2S);
++	if (ret)
++		return ret;
++
++	for_each_rtd_codec_dais(rtd, i, codec_dai) {
++		ret = snd_soc_dai_set_fmt(codec_dai, SND_SOC_DAIFMT_CBC_CFC |
++					  SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S);
++		if (ret && ret != -ENOTSUPP)
++			return ret;
++
++		if (!strcmp(codec_dai->driver->name, "tas2552-amplifier")) {
++			/* frequency 0: the PLL input is whatever the stream's bit clock is */
++			ret = snd_soc_dai_set_sysclk(codec_dai, TAS2552_PLL_CLKIN_BCLK, 0,
++						     SND_SOC_CLOCK_IN);
++			if (ret)
++				return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int msm8994_be_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct msm8994_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int mi2s, ret;
++
++	mi2s = msm8994_mi2s_index(cpu_dai);
++	if (mi2s < 0)
++		return 0;
++
++	if (++data->mi2s_clk_count[mi2s] > 1)
++		return 0;
++
++	ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_BIT_CLK, MSM8994_MI2S_BCLK_RATE, 0);
++	if (ret) {
++		dev_err(rtd->card->dev, "MI2S %d: bit clock on: %d\n", mi2s, ret);
++		data->mi2s_clk_count[mi2s]--;
++	}
++
++	return ret;
++}
++
++static void msm8994_be_shutdown(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct msm8994_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	int mi2s, ret;
++
++	mi2s = msm8994_mi2s_index(cpu_dai);
++	if (mi2s < 0 || !data->mi2s_clk_count[mi2s])
++		return;
++
++	if (--data->mi2s_clk_count[mi2s] > 0)
++		return;
++
++	ret = snd_soc_dai_set_sysclk(cpu_dai, LPAIF_BIT_CLK, 0, 0);
++	if (ret)
++		dev_err(rtd->card->dev, "MI2S %d: bit clock off: %d\n", mi2s, ret);
++}
++
++static const struct snd_soc_ops msm8994_be_ops = {
++	.startup = msm8994_be_startup,
++	.shutdown = msm8994_be_shutdown,
++};
++
++static int msm8994_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
++				      struct snd_pcm_hw_params *params)
++{
++	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
++	struct snd_interval *channels = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
++	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
++
++	rate->min = rate->max = 48000;
++	channels->min = channels->max = 2;
++	snd_mask_none(fmt);
++	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
++
++	return 0;
++}
++
++static int msm8994_snd_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm8994_snd_data *data;
++	struct snd_soc_dai_link *link;
++	struct snd_soc_card *card;
++	int i, ret;
++
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	card = &data->card;
++	card->dev = dev;
++	card->owner = THIS_MODULE;
++	card->components = "qdsp6";
++
++	ret = qcom_snd_parse_of(card);
++	if (ret)
++		return ret;
++
++	snd_soc_card_set_drvdata(card, data);
++
++	for_each_card_prelinks(card, i, link) {
++		if (!link->no_pcm)
++			continue;
++		link->init = msm8994_be_init;
++		link->ops = &msm8994_be_ops;
++		link->be_hw_params_fixup = msm8994_be_hw_params_fixup;
++	}
++
++	return devm_snd_soc_register_card(dev, card);
++}
++
++static const struct of_device_id msm8994_snd_device_id[] = {
++	{ .compatible = "qcom,msm8994-qdsp6-sndcard" },
++	{},
++};
++MODULE_DEVICE_TABLE(of, msm8994_snd_device_id);
++
++static struct platform_driver msm8994_snd_driver = {
++	.probe = msm8994_snd_probe,
++	.driver = {
++		.name = "msm8994-qdsp6-sndcard",
++		.of_match_table = msm8994_snd_device_id,
++	},
++};
++module_platform_driver(msm8994_snd_driver);
++MODULE_DESCRIPTION("MSM8994 QDSP6 sound card");
++MODULE_LICENSE("GPL");

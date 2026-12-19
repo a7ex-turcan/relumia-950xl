@@ -28,3 +28,4 @@ build/
 __pycache__/
 *.pyc
 tools/modem/out/
+tools/audio/out/

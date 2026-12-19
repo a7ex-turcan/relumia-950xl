@@ -1,0 +1,85 @@
+firmware: qcom: scm: share a region of the OS's memory with a subsystem (#14)
+
+On the Lumia 950 XL (MSM8994, Windows-era TrustZone) the ADSP may read only its own
+image and SMEM: the first read of an audio buffer anywhere else in DDR is an MPU
+violation, and TrustZone resets the SoC (PON POFF 0x02). Windows' qcpil8994.sys gets
+the ADSP in with a "share subsystem memory" request, the PIL service's command 0xb
+(SiP, SMC32 0x0200020b, four value arguments). TrustZone's handler takes
+(start, size, subsystem 1, perms): with perms bit 0 (read) and/or bit 1 (write) it
+adds a DDR MPU partition [start, start + size) for VMID 3 (the OS) plus VMID 5 (the
+LPASS); perms 0 removes it; start and size must be page aligned, and there are two
+such partitions.
+
+Add qcom_scm_pil_share_mem() for it. Verified live (19 Dec 2026): with the region
+shared, the ADSP plays from it; without, the same read resets the phone.
+
+--- a/drivers/firmware/qcom/qcom_scm.h
++++ b/drivers/firmware/qcom/qcom_scm.h
+@@ -101,6 +101,7 @@
+ #define QCOM_SCM_PIL_PAS_SHUTDOWN	0x06
+ #define QCOM_SCM_PIL_PAS_IS_SUPPORTED	0x07
+ #define QCOM_SCM_PIL_PAS_MSS_RESET	0x0a
++#define QCOM_SCM_PIL_SHARE_MEM		0x0b
+ 
+ #define QCOM_SCM_SVC_IO			0x05
+ #define QCOM_SCM_IO_READ		0x01
+--- a/include/linux/firmware/qcom/qcom_scm.h
++++ b/include/linux/firmware/qcom/qcom_scm.h
+@@ -84,6 +84,12 @@
+ int qcom_scm_pas_shutdown(u32 pas_id);
+ bool qcom_scm_pas_supported(u32 pas_id);
+ 
++#define QCOM_SCM_PIL_SHARE_LPASS	1
++#define QCOM_SCM_PIL_SHARE_READ		BIT(0)
++#define QCOM_SCM_PIL_SHARE_WRITE	BIT(1)
++
++int qcom_scm_pil_share_mem(phys_addr_t addr, phys_addr_t size, u32 subsys, u32 perms);
++
+ int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val);
+ int qcom_scm_io_writel(phys_addr_t addr, unsigned int val);
+ 
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -780,6 +780,42 @@
+ EXPORT_SYMBOL_GPL(qcom_scm_pas_shutdown);
+ 
+ /**
++ * qcom_scm_pil_share_mem() - Let a subsystem reach a region of the OS's memory
++ * @addr:	start of the region, page aligned
++ * @size:	size of the region, page aligned
++ * @subsys:	the subsystem: QCOM_SCM_PIL_SHARE_LPASS (the only one MSM8994's TrustZone takes)
++ * @perms:	QCOM_SCM_PIL_SHARE_READ and/or QCOM_SCM_PIL_SHARE_WRITE, or 0 to end the sharing
++ *
++ * MSM8994's TrustZone keeps the subsystems out of the OS's DDR: an access by the
++ * LPASS outside its own image and SMEM is an MPU violation, which resets the SoC.
++ * This PIL call (Windows' "share subsystem memory") adds a DDR MPU partition for
++ * [addr, addr + size) that the OS keeps full access to and the subsystem may read
++ * and/or write; perms 0 removes it again. TrustZone has two such partitions.
++ *
++ * Return: 0 on success.
++ */
++int qcom_scm_pil_share_mem(phys_addr_t addr, phys_addr_t size, u32 subsys, u32 perms)
++{
++	struct qcom_scm_desc desc = {
++		.svc = QCOM_SCM_SVC_PIL,
++		.cmd = QCOM_SCM_PIL_SHARE_MEM,
++		.arginfo = QCOM_SCM_ARGS(4),
++		.args[0] = addr,
++		.args[1] = size,
++		.args[2] = subsys,
++		.args[3] = perms,
++		.owner = ARM_SMCCC_OWNER_SIP,
++	};
++	struct qcom_scm_res res;
++	int ret;
++
++	ret = qcom_scm_call(__scm->dev, &desc, &res);
++
++	return ret ? : res.result[0];
++}
++EXPORT_SYMBOL_GPL(qcom_scm_pil_share_mem);
++
++/**
+  * qcom_scm_pas_supported() - Check if the peripheral authentication service is
+  *			      available for the given peripherial
+  * @pas_id:	peripheral authentication service id

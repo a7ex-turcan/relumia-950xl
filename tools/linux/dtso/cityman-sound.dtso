@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The loudspeaker (#14), as an overlay for the running shell (tools/phone/kmod/dtov), after
+ * cityman-adsp.dtbo and before the qdsp6 modules load (q6afe-dai reads its dai nodes at probe).
+ *
+ * The amplifier is a TI TAS2553 (octagon's tas2553@40 on I2C2, "ti,tas2552", enable on PM8994
+ * GPIO12). It takes I2S from the quaternary MI2S (tools/phone/amp-probe.sh, 19 Dec: with the ADSP
+ * clocking each MI2S port in turn, only QUAT's bit clock locked the amp's PLL): SCK gpio58, WS gpio59,
+ * the data to the amp on SD2 (gpio62), its I/V sense back on SD0 (gpio60). Pin settings are ACPI's
+ * (PEP, AUDD components 8 and 9): MI2S function, pull-down, 4 mA out, 2 mA in.
+ *
+ * I2C2 has no pull-ups on the board: ACPI's PEP sets TLMM gpio6/7 to the SoC's internal pull-up in
+ * both of the bus's states, and msm8994.dtsi has bias-disable, so SDA/SCL read low and the amp never
+ * answers. bias-disable stays (an overlay cannot delete a property), but generic pinconf applies it
+ * before bias-pull-up. Rebind i2c_qup for f9924000.i2c after applying this: pinctrl reads its states
+ * at probe.
+ *
+ * The card (patch 0401, snd-soc-msm8994): MultiMedia1 plays through the routing matrix to
+ * QUATERNARY_MI2S_RX and the amp; MultiMedia2 records the amp's I/V sense from QUATERNARY_MI2S_TX.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+
+&i2c2_default {
+	bias-pull-up;
+};
+
+&i2c2_sleep {
+	bias-pull-up;
+};
+
+&tas2553 {
+	#sound-dai-cells = <0>;
+};
+
+&tlmm {
+	quat_mi2s_default: quat-mi2s-default-state {
+		out-pins {
+			pins = "gpio58", "gpio59", "gpio62";
+			function = "qua_mi2s";
+			drive-strength = <4>;
+			bias-pull-down;
+		};
+
+		in-pins {
+			pins = "gpio60";
+			function = "qua_mi2s";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+};
+
+&q6afedai {
+	dai@22 {
+		reg = <QUATERNARY_MI2S_RX>;
+		qcom,sd-lines = <2>;
+	};
+
+	dai@23 {
+		reg = <QUATERNARY_MI2S_TX>;
+		qcom,sd-lines = <0>;
+	};
+};
+
+&{/} {
+	sound {
+		compatible = "qcom,msm8994-qdsp6-sndcard";
+		model = "Lumia 950 XL";
+		pinctrl-names = "default";
+		pinctrl-0 = <&quat_mi2s_default>;
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+		};
+
+		speaker-dai-link {
+			link-name = "Speaker";
+			cpu {
+				sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&tas2553>;
+			};
+		};
+
+		speaker-sense-dai-link {
+			link-name = "Speaker Sense";
+			cpu {
+				sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&tas2553>;
+			};
+		};
+	};
+};

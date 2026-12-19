@@ -1,0 +1,55 @@
+ASoC: qcom: qdsp6: q6asm-dai: look a front end's DAI up by its id (#14)
+
+A front end's sound-dai phandle argument is its stream id (MSM_FRONTEND_DAI_MULTIMEDIAn), the reg of
+its dai node under the q6asm-dais node. The component has no of_xlate_dai_name, so snd_soc_get_dlc()
+takes the argument as an index into the registered DAIs, which follow the dai nodes' order: it gets
+the right DAI only when the dai nodes are listed in order from 0 with none missing. On the Lumia 950
+XL (MSM8994, 19 Dec 2026) the dai nodes come from a DT overlay, which attaches each new node at the
+head of its parent's children, so dai@1 came first: the card's MultiMedia1 link ran MultiMedia2's
+DAI, its playback walked MM_DL2, and with MultiMedia1 routed to the speaker the front end found no
+back end ("no backend DAIs enabled for MultiMedia1").
+
+Translate the argument to the DAI whose id it is, as q6afe-dai does for the back ends.
+
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c	2026-12-19 16:02:36.859955122 +0000
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c	2026-12-19 16:02:36.869955123 +0000
+@@ -1208,6 +1208,31 @@
+ 	SND_SOC_DAPM_AIF_OUT("MM_UL8", "MultiMedia8 Capture", 0, SND_SOC_NOPM, 0, 0),
+ };
+ 
++/*
++ * A front end's DAI phandle argument is its stream id (MSM_FRONTEND_DAI_MULTIMEDIAn), which is
++ * the reg of its dai node: look it up by that id, not by the dais' order (an overlay adds the
++ * nodes in reverse, and a node may be missing).
++ */
++static int q6asm_dai_of_xlate_dai_name(struct snd_soc_component *component,
++				       const struct of_phandle_args *args,
++				       const char **dai_name)
++{
++	struct q6asm_dai_data *pdata = dev_get_drvdata(component->dev);
++	int i;
++
++	if (args->args_count != 1)
++		return -EINVAL;
++
++	for (i = 0; i < pdata->num_dais; i++) {
++		if (pdata->dais[i].name && pdata->dais[i].id == args->args[0]) {
++			*dai_name = pdata->dais[i].name;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++
+ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
+ 	.name			= DRV_NAME,
+ 	.open			= q6asm_dai_open,
+@@ -1221,6 +1246,7 @@
+ 	.dapm_widgets		= q6asm_dapm_widgets,
+ 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
+ 	.legacy_dai_naming	= 1,
++	.of_xlate_dai_name	= q6asm_dai_of_xlate_dai_name,
+ };
+ 
+ static struct snd_soc_dai_driver q6asm_fe_dais_template[] = {

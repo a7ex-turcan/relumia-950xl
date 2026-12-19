@@ -1,0 +1,24 @@
+ASoC: qcom: qdsp6: q6routing: probe after the DAI components (#14)
+
+The routing matrix's DAPM routes name widgets of other components: the front ends' MM_DL1..8 and
+MM_UL1..8 (q6asm-dai) and the back ends' AIF widgets (q6afe-dai). ASoC probes a card's components
+in the order of its links within each probe order, and adds a component's routes when it probes it,
+so q6routing finds those widgets only if every front-end link comes before the first back end that
+has q6routing as its platform. Cards whose links come from a DT overlay do not keep their source
+order (the kernel attaches each new node at the head of its parent's children), and on the Lumia
+950 XL (MSM8994, 19 Dec 2026) every MM_DL/MM_UL route failed ("Failed to add route MM_DL1(*) ->
+[MultiMedia1] -> HDMI Mixer", 520 of them) and the card did not instantiate (-ENODEV).
+
+Probe q6routing late, after the normal-order DAI and codec components whose widgets it routes.
+
+--- a/sound/soc/qcom/qdsp6/q6routing.c	2026-12-19 15:52:06.290025866 +0000
++++ b/sound/soc/qcom/qdsp6/q6routing.c	2026-12-19 15:52:06.320025864 +0000
+@@ -1120,6 +1120,8 @@
+ 	.num_dapm_widgets = ARRAY_SIZE(msm_qdsp6_widgets),
+ 	.dapm_routes = intercon,
+ 	.num_dapm_routes = ARRAY_SIZE(intercon),
++	/* the routes name the front ends' and back ends' widgets: add them after those exist */
++	.probe_order = SND_SOC_COMP_ORDER_LATE,
+ 	.read = q6routing_reg_read,
+ 	.write = q6routing_reg_write,
+ };

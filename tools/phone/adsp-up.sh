@@ -24,7 +24,8 @@ P=/sys/module/dtov/parameters
 [ -d /proc/device-tree/soc@0/remoteproc@fe200000 ] || echo cityman/cityman-adsp.dtbo > $P/apply || die "ADSP overlay"
 echo 85710000 > $P/clk_rate
 echo /cityman-ce1-vote > $P/clk_on || die "CE1 vote"
-insmod qcom_q6v5_pas.ko || die "qcom_q6v5_pas"
+# PAS_ARGS: module parameters for a test build of qcom_q6v5_pas (empty for the kernel's own module)
+insmod qcom_q6v5_pas.ko ${PAS_ARGS:-} || die "qcom_q6v5_pas"
 i=0
 while [ "$(cat /sys/class/remoteproc/remoteproc0/state 2>/dev/null)" != running ] && [ $i -lt 20 ]; do
 	sleep 1; i=$((i + 1))

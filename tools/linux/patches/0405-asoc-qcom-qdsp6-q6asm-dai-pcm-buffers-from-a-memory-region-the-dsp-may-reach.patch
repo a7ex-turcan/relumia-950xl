@@ -1,0 +1,108 @@
+ASoC: qcom: qdsp6: q6asm-dai: PCM buffers from a memory-region the DSP may reach (#14)
+
+MSM8994's TrustZone keeps the ADSP out of the OS's DDR: on the Lumia 950 XL the first
+read of a PCM buffer from ordinary memory (CMA anywhere, or other reserved regions) is
+an MPU violation that resets the SoC, while the same stream played from SMEM. Windows
+shares the audio memory with the LPASS through TrustZone (qcom_scm_pil_share_mem(),
+previous patch), which offers two such regions, so all the buffers must come from one.
+
+Take an optional "memory-region" (a shared-dma-pool) for the PCM buffers, and with
+"qcom,tz-share-memory-region" share that region with the LPASS, read and write, while
+the device is bound (ending any sharing an earlier kernel left first, for kexec).
+
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -97,6 +97,7 @@
+ 
+ config SND_SOC_QDSP6_ASM_DAI
+ 	select SND_SOC_COMPRESS
++	select QCOM_SCM
+ 	tristate
+ 
+ config SND_SOC_QDSP6_APM_DAI
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -7,6 +7,8 @@
+ #include <linux/err.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <sound/soc.h>
+@@ -1312,6 +1314,63 @@
+ 	return 0;
+ }
+ 
++/*
++ * MSM8994's TrustZone keeps the DSP out of the OS's DDR: the buffers it reads and writes must
++ * lie in a region shared with it through TrustZone, which has two such regions. With
++ * "memory-region" (a shared-dma-pool) the PCM buffers come from that region; with
++ * "qcom,tz-share-memory-region" as well, it is shared with the LPASS here, read and write,
++ * for as long as the device is bound.
++ */
++static void q6asm_dai_release_mem(void *data)
++{
++	of_reserved_mem_device_release(data);
++}
++
++static void q6asm_dai_unshare_mem(void *data)
++{
++	struct reserved_mem *rmem = data;
++
++	qcom_scm_pil_share_mem(rmem->base, rmem->size, QCOM_SCM_PIL_SHARE_LPASS, 0);
++}
++
++static int q6asm_dai_memory_region_init(struct device *dev)
++{
++	struct device_node *np;
++	struct reserved_mem *rmem;
++	int ret;
++
++	np = of_parse_phandle(dev->of_node, "memory-region", 0);
++	if (!np)
++		return 0;
++	rmem = of_reserved_mem_lookup(np);
++	of_node_put(np);
++	if (!rmem)
++		return dev_err_probe(dev, -EINVAL, "memory-region is not reserved memory\n");
++
++	ret = of_reserved_mem_device_init(dev);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot use the memory-region\n");
++	ret = devm_add_action_or_reset(dev, q6asm_dai_release_mem, dev);
++	if (ret)
++		return ret;
++
++	if (!of_property_read_bool(dev->of_node, "qcom,tz-share-memory-region"))
++		return 0;
++	if (!qcom_scm_is_available())
++		return -EPROBE_DEFER;
++
++	/* an earlier probe or kernel (kexec) may have left it shared: start afresh */
++	qcom_scm_pil_share_mem(rmem->base, rmem->size, QCOM_SCM_PIL_SHARE_LPASS, 0);
++	ret = qcom_scm_pil_share_mem(rmem->base, rmem->size, QCOM_SCM_PIL_SHARE_LPASS,
++				     QCOM_SCM_PIL_SHARE_READ | QCOM_SCM_PIL_SHARE_WRITE);
++	if (ret)
++		return dev_err_probe(dev, ret, "TrustZone did not share %pa+%pa with the DSP\n",
++				     &rmem->base, &rmem->size);
++	dev_info(dev, "PCM buffers in %pa+%pa, shared with the DSP\n", &rmem->base, &rmem->size);
++
++	return devm_add_action_or_reset(dev, q6asm_dai_unshare_mem, rmem);
++}
++
+ static int q6asm_dai_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1332,6 +1391,10 @@
+ 
+ 	dev_set_drvdata(dev, pdata);
+ 
++	rc = q6asm_dai_memory_region_init(dev);
++	if (rc)
++		return rc;
++
+ 	rc = of_q6asm_parse_dai_data(dev, pdata);
+ 	if (rc)
+ 		return rc;

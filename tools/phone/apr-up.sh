@@ -3,7 +3,7 @@
 # q6adm + routing) as modules, on the apr node of cityman-adsp.dtbo. Run after slim-up.sh (or
 # adsp-up.sh). PC side: push.py out/day1-efi/modules/{the list below}.ko /tmp/t/rp
 cd /tmp/t/rp || exit 1
-L="soundcore snd snd-timer snd-pcm snd-compress snd-soc-core snd-q6dsp-common apr q6core q6afe q6afe-clocks q6afe-dai q6asm q6asm-dai q6adm q6routing"
+L="soundcore snd snd-timer snd-pcm snd-compress snd-soc-core snd-q6dsp-common qcom_pdr_msg pdr_interface apr q6core q6afe q6afe-clocks q6afe-dai q6asm q6asm-dai q6adm q6routing"
 for pass in 1 2 3 4; do
 	for m in $L; do
 		[ -f $m.ko ] || continue

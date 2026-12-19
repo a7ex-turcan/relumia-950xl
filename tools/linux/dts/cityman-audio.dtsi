@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): the audio streams' buffer pool (#14).
+ *
+ * TrustZone keeps the ADSP out of the OS's DDR: it may read SMEM and its own image, and a read
+ * anywhere else resets the phone (19 Dec, live). Windows shares its audio memory with the LPASS
+ * through TrustZone, which has two such regions, so every PCM buffer comes from one pool:
+ * cnss_mem (0x0ef00000, 3 MiB; UEFI's CNSS_DEBUG, reserved and unused by Linux). q6asm-dai takes
+ * it as its memory-region and shares it (patches 0404/0405; the node is in cityman-adsp.dtso).
+ */
+
+&cnss_mem {
+	compatible = "shared-dma-pool";
+};
