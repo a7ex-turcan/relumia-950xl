@@ -1,0 +1,65 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0102] PCI: qcom: keep the power domain on in suspend while the link is up
+
+qcom_pcie_suspend_noirq() keeps the controller's resources and the link up
+when an endpoint is there, but genpd then collapses the controller's GDSC
+(gcc-msm8994's PCIe GDSCs are PWRSTS_OFF_ON) under the live link, and the
+next access to the controller or the endpoint (MSI masking at the end of
+suspend, config space on resume) hangs the bus.
+
+Live 19 Dec 2026 on cityman (MSM8994, QCA6174 on PCIe1): s2idle with only
+the PCIe link up (PHY, link training and bus scan, no ath10k) hung the
+phone every time until the PMIC watchdog reset it (POFF 0x04), as did
+s2idle with ath10k up; without the link s2idle works. Under LineageOS the
+phone reset ~80 s after the screen went off.
+
+Not PWRSTS_RET_ON (as gcc-sc7280 has, and patch 0504 for USB30): tried
+first, it fixed suspend, but it also leaves the GDSC on from pcie-qcom's
+first deferred probe on (the PHY is a module, loaded at 30 s), and the
+QCA6174, which needs WLAN_EN low for over ~13 s to reset, then never
+answered on the bus (no endpoint, three boots of three; kernel #11). So
+the GDSCs stay OFF_ON and allow GENPD_FLAG_ACTIVE_WAKEUP, and the
+controller puts itself on the awake path when it keeps the link, which
+genpd honours by leaving the domain on through that suspend only.
+
+diff -ur a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -2425,6 +2425,9 @@
+ 		.gdscr = 0x1ac4,
+ 		.pd = {
+ 			.name = "pcie_0",
++			/* kept on in system suspend for a controller with a link up
++			 * (pcie-qcom sets its awake path) */
++			.flags = GENPD_FLAG_ACTIVE_WAKEUP,
+ 		},
+ 		.pwrsts = PWRSTS_OFF_ON,
+ };
+@@ -2433,6 +2436,9 @@
+ 		.gdscr = 0x1b44,
+ 		.pd = {
+ 			.name = "pcie_1",
++			/* kept on in system suspend for a controller with a link up
++			 * (pcie-qcom sets its awake path) */
++			.flags = GENPD_FLAG_ACTIVE_WAKEUP,
+ 		},
+ 		.pwrsts = PWRSTS_OFF_ON,
+ };
+diff -ur a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1854,6 +1854,14 @@
+ 	if (!dw_pcie_link_up(pcie->pci)) {
+ 		qcom_pcie_host_deinit(&pcie->pci->pp);
+ 		pcie->suspended = true;
++	} else {
++		/*
++		 * Keep the power domain on as well: genpd would otherwise collapse
++		 * it after this callback, under the live link, and the next access
++		 * hangs the bus. Domains that allow it (GENPD_FLAG_ACTIVE_WAKEUP)
++		 * stay on for a device on the awake path.
++		 */
++		device_set_awake_path(dev);
+ 	}
+ 
+ 	/*

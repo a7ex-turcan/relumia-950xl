@@ -50,7 +50,12 @@ Read [README.md](README.md), [docs/findings.md](docs/findings.md), and [docs/day
     - `HOST_LISTEN_TECH_MASK=0x03`: the chip refuses a T3T routing entry, so there is no HCE-F.
     - Toggle with `cmd nfc disable-nfc`/`enable-nfc` (`svc nfc` fails for the shell user).
     - Tests as root: `tools/android/root/nfc-state.sh`, `nfc-restart.sh` (NCI logs on; never with a tag near, they carry its ID); `tools/phone/pn54xtest` (`poll`, `conf`, `route`, `setclk`) talks to the chip directly with the HAL stopped.
-    - **Screen-off reset (19 Dec 05:12):** the phone reset (PS_HOLD) ~80 s after a screen-off, a first; Wi-Fi, BT and NFC were all up. Suspect suspend with one of them, under test in the shell.
+  - **Screen-off reset fixed (Android kernel #12 on XBOOTLDR, 19 Dec 05:55; patch 0102).** The phone used to reset ~80 s after the screen went off: suspend under a live PCIe link (the Wi-Fi chip) collapsed the PCIe GDSC and hung the bus.
+    - Now pcie-qcom puts itself on the awake path while it keeps the link, and the GDSC (`GENPD_FLAG_ACTIVE_WAKEUP`) stays on through that suspend only.
+    - Not `PWRSTS_RET_ON`: Android's kernel #11 tried it, and it left the GDSC on from the first deferred probe, so the QCA6174 never answered again (no wlan0).
+    - Shell kernel #100 has 0102 too, but was only RAM-tested (EFIESP still boots #98, where s2idle with Wi-Fi up hangs).
+    - With Wi-Fi on, Android cannot suspend at all: ath10k's WoW suspend times out (#43).
+    - `tools/android/root/screen-off-test.sh` tests a screen-off hands-free (RTC alarm, then `KEYCODE_WAKEUP`). USB still dies across a real suspend (#36), and `usb_fallback_min` did not fire.
   - **Root in Android** (build 36+): `bash tools/android/root.sh <script.sh>` runs a script as root (`debug.cityman.root` → `cityman-root.sh` in the userdebug `su` domain, USB stays up; never `adb root`); scripts in `tools/android/root/`.
   - **CPU profile** (build 35+): `bash tools/android/prof.sh <label> shade|settings|drawer [s]` records every CPU with simpleperf as root (`setprop debug.cityman.prof 1` → init runs `cityman-prof.sh` in the userdebug `su` domain) during one fps-bench scenario and reports per thread and by function; `tools/android/prof-sym.sh` gives it Mesa's symbol table.
   - The shade is SystemUI's own CPU work at the A57s' 1536 MHz cap; its touch boost is uclamp 50, and 100 gains nothing. The memory bus already runs at its top clock all the time (#41).
