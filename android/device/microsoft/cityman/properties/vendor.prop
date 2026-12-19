@@ -47,3 +47,9 @@ debug.cityman.boost_gpu_hz=303000000
 # SurfaceFlinger starts.
 debug.sf.use_phase_offsets_as_durations=1
 debug.sf.late.app.duration=20500000
+
+# Bluetooth (#12): this QCA6174's 2015 firmware advertises Android's LE vendor capabilities, but
+# answers their LE_ADV_FILTER (0xfd57) with the opcode 0x0157 in its Command Complete, and the stack
+# aborts on the mismatch at every enable (Live 19 Dec, docs/log.md). Without them the stack skips
+# those commands: Bluetooth turned on and discovered devices.
+bluetooth.core.le.vendor_capabilities.enabled=false

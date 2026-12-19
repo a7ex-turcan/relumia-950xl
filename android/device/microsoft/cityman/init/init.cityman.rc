@@ -55,6 +55,8 @@ on post-fs
     # Wi-Fi (#12): the PCIe PHY is not in modules.load; cityman-wlan.sh loads it at 30 s of uptime,
     # once the QCA6174 has been off long enough to come up (see the script)
     start cityman_wlan
+    # Bluetooth (#12): hci0 needs a public address before the HAL can open it (cityman-btaddr.c)
+    start cityman_btaddr
     trigger start_all_remoteproc
 
 on boot
@@ -200,6 +202,14 @@ service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
     user root
     group root
     disabled
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Gives hci0 its stable public address (#12): started at post-fs, above
+service cityman_btaddr /vendor/bin/cityman-btaddr
+    user root
+    group root
+    disabled
+    oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
 
 # Powers the Wi-Fi chip at 30 s of uptime (#12): started at post-fs, above
