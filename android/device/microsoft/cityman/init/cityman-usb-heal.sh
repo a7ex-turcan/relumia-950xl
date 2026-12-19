@@ -35,7 +35,8 @@
 #
 # Beside the loop runs a watcher that reads no USB file, so whatever holds the loop cannot hold it
 # too. The loop leaves a heartbeat in /dev (tmpfs) every pass. When it has not beaten for 60 s, the
-# watcher logs where the loop and its children wait (wchan and kernel stack), once.
+# watcher logs where the loop and its children wait (wchan and kernel stack), and every blocked
+# task's kernel stack (sysrq w), once.
 #
 # The last resort is the watcher's too, for bring-up, and off unless set (it persists): with
 #   setprop persist.debug.cityman.usb_fallback_min 10
@@ -59,6 +60,7 @@ WL=/sys/power/wake_lock
 WUL=/sys/power/wake_unlock
 SUSP=/sys/power/suspend_stats/success
 IRQS=/proc/interrupts
+SYSRQ=/proc/sysrq-trigger
 MAIN=$$
 
 POLG=""
@@ -124,6 +126,12 @@ watcher() {
 				say "  $p $cmd: $(cat /proc/$p/wchan 2>/dev/null)"
 				head -12 /proc/$p/stack 2>/dev/null | while read -r l; do say "    $l"; done
 			done
+			# The loop has blocked in the configfs gadget (19 Dec: a cat of g1/UDC in
+			# gadget_dev_desc_UDC_show, waiting for the gadget's lock), so whoever holds that lock
+			# is stuck too: every blocked task's kernel stack goes to the log. Android's llkd turns
+			# the hung-task detector off, which would otherwise have reported it.
+			say "every blocked task's kernel stack follows (sysrq w)"
+			echo w > $SYSRQ
 		fi
 		[ $((up - beat)) -lt 60 ] && dumped=0
 		fb=$(getprop persist.debug.cityman.usb_fallback_min)

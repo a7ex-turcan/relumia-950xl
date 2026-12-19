@@ -27,7 +27,7 @@ echo 1 > $T/usb/online; echo "Unknown SDP DCP [CDP]" > $T/usb/usb_type; : > $T/U
 S="$(dirname "$0")/../../android/device/microsoft/cityman/init/cityman-usb-heal.sh"
 sed -e "s|^STATE=.*|STATE=$T/state|" -e "s|^G=.*|G=$T/UDC|" -e "s|^U=.*|U=$T/usb|" \
 	-e "s|^HB=.*|HB=$T/hb|" -e "s|^WL=.*|WL=$T/wake_lock|" -e "s|^WUL=.*|WUL=$T/wake_unlock|" \
-	-e "s|^SUSP=.*|SUSP=$T/susp|" -e "s|^IRQS=.*|IRQS=$T/irqs|" -e "s|> /dev/kmsg|>> $T/log|" "$S" > $T/heal.sh
+	-e "s|^SUSP=.*|SUSP=$T/susp|" -e "s|^IRQS=.*|IRQS=$T/irqs|" -e "s|^SYSRQ=.*|SYSRQ=$T/sysrq|" -e "s|> /dev/kmsg|>> $T/log|" "$S" > $T/heal.sh
 cat > $T/run.sh <<EOS
 getprop() {
 	case \$1 in
@@ -50,3 +50,4 @@ EOS
 timeout 95 bash $T/run.sh
 sed 's/^<5>//' $T/log
 echo "wake_lock: '$(cat $T/wake_lock)', wake_unlock: '$(cat $T/wake_unlock)', UDC writes end with: '$(cat $T/UDC)'"
+[ -f $T/sysrq ] && echo "sysrq: '$(cat $T/sysrq)'"
