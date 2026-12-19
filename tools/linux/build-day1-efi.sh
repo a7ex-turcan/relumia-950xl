@@ -157,6 +157,31 @@ if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
 	ls -l "$OUT/modules"
 fi
 
+echo "=== 3c. DT overlays for RAM-only tests (tools/linux/dtso/*.dtso -> $OUT/dtbo) ==="
+# Applied to the running kernel by tools/phone/kmod/dtov. The DTB on EFIESP has no __symbols__,
+# so cityman-symbols.dtbo carries them: the same source compiled with -@, its /__symbols__ node
+# wrapped as a plain node for "/". It matches the live tree only while the DTB matches EFIESP's.
+rm -rf "$OUT/dtbo"; mkdir -p "$OUT/dtbo"
+DTC="$BUILD/kbuild/scripts/dtc/dtc"
+DTMP="$BUILD/kbuild/arch/arm64/boot/dts/qcom/.msm8994-msft-lumia-octagon-cityman.dtb.dts.tmp"
+"$DTC" -q -@ -I dts -O dts -o "$BUILD/cityman-sym.dts" "$DTMP"
+{
+	printf '/dts-v1/;\n/plugin/;\n\n&{/} {\n'
+	awk '/^\t__symbols__ \{/ { on = 1 } on { print } on && /^\t\};/ { exit }' "$BUILD/cityman-sym.dts"
+	printf '};\n'
+} > "$BUILD/cityman-symbols.dtso"
+"$DTC" -q -I dts -O dtb -o "$OUT/dtbo/cityman-symbols.dtbo" "$BUILD/cityman-symbols.dtso"
+shopt -s nullglob
+for so in "$REPO"/tools/linux/dtso/*.dtso; do
+	bn=$(basename "$so" .dtso)
+	sed 's/\r$//' "$so" > "$BUILD/$bn.dtso"
+	cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I "$SRC/include" -I "$SRC/arch/arm64/boot/dts" \
+		-I "$SRC/scripts/dtc/include-prefixes" -o "$BUILD/$bn.dtso.pp" "$BUILD/$bn.dtso"
+	"$DTC" -@ -I dts -O dtb -o "$OUT/dtbo/$bn.dtbo" "$BUILD/$bn.dtso.pp"
+done
+shopt -u nullglob
+ls -l "$OUT/dtbo"
+
 echo "=== 4. Exporting artifacts to $OUT ==="
 cp "$BUILD/kbuild/arch/arm64/boot/vmlinuz.efi" "$OUT/vmlinuz.efi"
 # The plain Image: Android's build wants it as TARGET_PREBUILT_KERNEL (tools/lineage/stage-kernel.sh),

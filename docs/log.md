@@ -2580,3 +2580,21 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
   - 212.5 s "no configured link for 182 s with a host on VBUS (the loop ran 151 s ago): rebooting into the Linux shell". init's shutdown then waited on the heal script's process group (the `cat` can't be killed while it waits on the mutex) until its timeout.
   - **So the 18 Dec "blocked loop" of #38 is a stuck configfs gadget lock, held since the unbind at 40.3 s.** Android's `llkd` sets `khungtask.enable=false`, so the hung-task detector stayed silent.
 - `cityman-usb-heal.sh` (for the next build): when the loop is stuck, the watcher also writes `w` to `/proc/sysrq-trigger`, so every blocked task's kernel stack (the mutex's holder too) lands in the saved kernel log. Harness FIFO mode: "sysrq: 'w'", then the fallback.
+- **RAM-only DT tests, and the ADSP boots (#14), 19 Dec 16:24–16:28.**
+  - **Shell kernel #102** = #100 + 0103 + `CONFIG_OF_OVERLAY=y` and the remoteproc core; `qcom_q6v5_pas`, `qcom_sysmon`, `qrtr`, `qrtr-smd` as modules (Image `d0940fdb…`). The DTB is unchanged (`3a39022b…`, = EFIESP's).
+  - With `CONFIG_OF_DYNAMIC`, `of_node_get/put` become real exports, so #102's modules don't load into #100 and back.
+  - 16:24:24 `kexec-linux.sh go` from #100 (boot-shell-once set on XBOOTLDR); #102 up at 16:24:59; session-up OK.
+  - **`tools/phone/kmod/dtov`**: applies DT overlays (`echo <firmware name> > /sys/module/dtov/parameters/apply`) to the running kernel. kexec hands the running DT on, so before this a new DT block needed an EFIESP write.
+  - Two catches, both handled:
+    - The EFIESP DTB has no `__symbols__`. `build-day1-efi.sh` now makes `cityman-symbols.dtbo` (the same source with `dtc -@`, its `/__symbols__` as a plain node), applied first.
+    - Only referenced nodes have phandles, so the first try failed: "find target, node: /fragment@1, phandle 0x0 not found". dtov now gives each node named in the overlay's `__fixups__` a new phandle when it has none (here `adsp_smp2p_in`, `adsp_smp2p_out`, `adsp_mem`). Overlays target `/soc@0` by path.
+  - `tools/linux/dtso/cityman-adsp.dtso`:
+    - `qcom,msm8996-adsp-pil`, whose data matches downstream's msm8994 lpass node (PAS 1, SMEM 423, SSCTL 0x14, CX proxy).
+    - Watchdog SPI 162, smp2p-lpass 0–3, stop on master-kernel bit 0. SMD edge 1, SPI 156, APCS bit 8.
+    - `adsp_mem` 0x0ca00000 (24 MiB).
+    - A `cityman-ce1-vote` node holds RPM CE1 at 85.71 MHz (downstream's proxy vote while TZ checks the image), turned on by dtov's `clk_on`.
+  - **16:27:22 `insmod qcom_q6v5_pas`: "remote processor adsp is now up" 165 ms after "Booting fw image cityman/qcadsp8994.mbn"** (Windows' file, unmodified). Ready and handover arrived over SMP2P; the watchdog stayed silent.
+    - SMD channels: `apr_audio_svc`, `apr`, `apr_apps2`, `IPCRTR`, `sys_mon`, `DIAG`, `DIAG_CNTL`, `fastrpcsmd-apps-dsp`.
+    - QRTR services (`tools/phone/qrtr-lookup`, node 5): 0x301 **SLIMbus**, 0x18 TMD, 0x303, 0xf (×2), 0x100, 0x10d, 0x12c. No service registry (0x40), so no PDR, as on the 830's 2014 ADSP.
+  - 0x100/0x10d/0x12c look like Qualcomm's sensor services (SNS_SMGR = 0x100). Windows' sensors go through the ADSP (`SEN1`), so with the ADSP up it may drive the sensor I2C bus (BLSP1 QUP5) itself. **Don't load our sensor drivers alongside it until that is checked.**
+  - `tools/phone/adsp-up.sh` does it all. The kernel log was streamed to the PC (`kmsg_stream.py`) throughout.

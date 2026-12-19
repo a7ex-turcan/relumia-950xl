@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The ADSP (LPASS Hexagon), first try (#14), as an overlay applied in the running shell
+ * (tools/phone/kmod/dtov), RAM-only.
+ *
+ * Mainline has no msm8994 entry in qcom_q6v5_pas, but msm8996's ADSP data matches downstream's
+ * msm8994 lpass node (vendor/ref-msm8994): PAS id 1, crash reason in SMEM item 423, SSCTL
+ * instance 0x14, the CX corner as a proxy vote. Interrupts and SMP2P as downstream: watchdog
+ * SPI 162, smp2p-lpass entries 0-3 (fatal, ready, handover, stop-ack), stop on master-kernel
+ * bit 0. SMD edge 1, SPI 156, APCS IPC bit 8, as downstream's smd node.
+ *
+ * Firmware: Windows' qcadsp8994.mbn (plain, relocatable, 24 MiB span), unmodified, in octagon's
+ * adsp_mem (0x0ca00000, 24 MiB). Downstream also holds TrustZone's crypto clock (RPM CE1, 85.71
+ * MHz) while TZ checks the image: cityman-ce1-vote carries it, for dtov's clk_on.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/qcom-rpmpd.h>
+
+&{/} {
+	cityman-ce1-vote {
+		clocks = <&rpmcc RPM_SMD_CE1_CLK>;
+	};
+};
+
+&{/soc@0} {
+	remoteproc@fe200000 {
+		compatible = "qcom,msm8996-adsp-pil";
+		reg = <0xfe200000 0x100>;
+
+		interrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+
+		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "xo";
+
+		memory-region = <&adsp_mem>;
+
+		qcom,smem-states = <&adsp_smp2p_out 0>;
+		qcom,smem-state-names = "stop";
+
+		power-domains = <&rpmpd MSM8994_VDDCX>;
+		power-domain-names = "cx";
+
+		firmware-name = "cityman/qcadsp8994.mbn";
+
+		smd-edge {
+			interrupts = <GIC_SPI 156 IRQ_TYPE_EDGE_RISING>;
+			label = "lpass";
+			mboxes = <&apcs 8>;
+			qcom,smd-edge = <1>;
+			qcom,remote-pid = <2>;
+		};
+	};
+};
