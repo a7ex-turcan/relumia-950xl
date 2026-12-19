@@ -22,6 +22,17 @@
 # starts over once configured. Each change of the state, the host or the functions, and each
 # step, goes to the kernel log ("cityman-usb:").
 #
+# While a USB host is on VBUS the loop holds a kernel wakelock (cityman-usb-host), as Qualcomm's
+# dwc3-msm does, so Android never suspends while plugged into a computer; on a wall charger or
+# unplugged it lets go within 5 s. Mainline dwc3 soft-disconnects the gadget at every system suspend,
+# adbd's FunctionFS goes down with it, and on this link the reconnect after the resume did not come
+# back (19 Dec 06:00, a screen-off test: no USB until the owner restarted the phone 9 h later).
+#
+# After a resume (suspend_stats/success went up) the UDC's "configured" is stale: on 19 Dec it said
+# "configured" for 9 h on a dead link, so the loop called it good and nothing acted. So after a
+# resume "configured" counts again only once the host has enumerated the gadget, proven by 8 or more
+# dwc3 interrupts since the resume (an enumeration raises dozens; an idle link raises none).
+#
 # Beside the loop runs a watcher that reads no USB file, so whatever holds the loop cannot hold it
 # too. The loop leaves a heartbeat in /dev (tmpfs) every pass. When it has not beaten for 60 s, the
 # watcher logs where the loop and its children wait (wchan and kernel stack), once.
@@ -44,6 +55,10 @@ STATE=/sys/class/udc/$UDC/state
 G=/config/usb_gadget/g1/UDC
 U=/sys/class/power_supply/usb
 HB=/dev/cityman-usb.hb
+WL=/sys/power/wake_lock
+WUL=/sys/power/wake_unlock
+SUSP=/sys/power/suspend_stats/success
+IRQS=/proc/interrupts
 MAIN=$$
 
 POLG=""
@@ -59,6 +74,21 @@ host_now() {
 	host=0
 	if [ "$(cat $U/online 2>/dev/null)" = 1 ]; then
 		case "$(cat $U/usb_type 2>/dev/null)" in *"[DCP]"*) ;; *) host=1 ;; esac
+	fi
+}
+
+# The dwc3 core's interrupts so far, all CPUs summed
+dwc3_irqs() {
+	awk '/[ \t]dwc3$/ { s = 0; for (i = 2; i <= NF; i++) if ($i ~ /^[0-9]+$/) s += $i; else break; print s; exit }' $IRQS 2>/dev/null
+}
+
+# No system suspend while a host is on VBUS (see above)
+held=0
+hold() {
+	if [ $host = 1 ] && [ $held = 0 ]; then
+		echo cityman-usb-host > $WL && held=1 && say "a host on VBUS: wakelock held, no system suspend"
+	elif [ $host = 0 ] && [ $held = 1 ]; then
+		echo cityman-usb-host > $WUL && held=0 && say "no host on VBUS: wakelock released"
 	fi
 }
 
@@ -108,9 +138,13 @@ watcher() {
 }
 
 host_now
+hold
 uptime_s
 okt=$up
 echo "$up $okt $host" > $HB
+susp=$(cat $SUSP 2>/dev/null)
+resumed=0
+irq0=0
 watcher &
 say "watching $UDC (POL gpio ${POLG:-none}), watcher $!"
 seen=0
@@ -125,15 +159,32 @@ while :; do
 	2) setprop debug.cityman.usb_rebind 0; say "test: $(flip), re-bind"; rebind; continue ;;
 	esac
 	host_now
+	hold
+	s=$(cat $SUSP 2>/dev/null)
+	if [ "$s" != "$susp" ]; then
+		susp=$s
+		resumed=1
+		seen=0
+		irq0=$(dwc3_irqs)
+		say "resumed from a suspend ($s so far): the gadget was disconnected, so 'configured' counts" \
+			"again only once the host enumerates it (dwc3 interrupts from ${irq0:-?})"
+	fi
+	if [ $resumed = 1 ]; then
+		irq=$(dwc3_irqs)
+		if [ $((${irq:-0} - ${irq0:-0})) -ge 8 ]; then
+			resumed=0
+			say "the host enumerated the gadget after the resume ($((irq - irq0)) dwc3 interrupts)"
+		fi
+	fi
 	st=$(cat $STATE 2>/dev/null)
 	cfg=$(getprop sys.usb.config)
-	[ "$st" = configured ] && seen=1
-	now="'$st', host $host, $cfg, configured since the bind $seen"
+	[ "$st" = configured ] && [ $resumed = 0 ] && seen=1
+	now="'$st', host $host, $cfg, configured since the bind $seen, unproven since a resume $resumed"
 	[ "$now" != "$last" ] && say "$now"
 	last=$now
 	good=0
-	if [ $host = 0 ] || [ -z "$cfg" ] || [ "$cfg" = none ] || [ "$st" = configured ] ||
-		{ [ "$st" = suspended ] && [ $seen = 1 ]; }; then
+	if [ $host = 0 ] || [ -z "$cfg" ] || [ "$cfg" = none ] ||
+		{ [ $resumed = 0 ] && { [ "$st" = configured ] || { [ "$st" = suspended ] && [ $seen = 1 ]; }; }; }; then
 		good=1
 	fi
 	uptime_s
