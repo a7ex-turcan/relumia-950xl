@@ -40,3 +40,9 @@ sh_binary {
     src: "cityman-root.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-wlan.sh",
+    src: "cityman-wlan.sh",
+    vendor: true,
+}

@@ -17,6 +17,11 @@ if [ -z "$(ps | grep -v grep | grep 'watchdog .*/dev/watchdog1')" ]; then
 	echo "refusing: PMIC watchdog feeder not running (see the header)"; exit 2
 fi
 mask() { sed -E 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g'; }
+# The QCA6174 must have been off (WLAN_EN low) for more than ~13 s (24 s is enough) before the PHY
+# load powers it, or it trains the link but never answers on the bus, until it is off that long
+# again (Live 19 Dec, #12). WLAN_EN stays high through a reset and the firmware, until the regulator
+# driver drives it low ~0.7 s into the boot, so wait for 30 s of uptime.
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 30 ]; do sleep 1; done
 echo -n "$FW" > /sys/module/firmware_class/parameters/path
 ld() { grep -q "^$(echo $1 | tr - _) " /proc/modules || insmod "$MOD/$1.ko" $2 || echo "insmod $1 failed"; }
 

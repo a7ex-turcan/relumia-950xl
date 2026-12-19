@@ -52,11 +52,9 @@ on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
     # the list and its order come from the kernel build (modules.load)
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
-    # Wi-Fi (#12, 19 Dec): the PCIe controller trains the link to the QCA6174 at ~11 s, but its bus
-    # scan 1-2 ms after link-up found no endpoint, so ath10k never bound and there was no wlan0 (in
-    # the Linux shell the same scan finds it). Scan the bus again now that the modules are in: when
-    # the endpoint is already there this does nothing.
-    write /sys/bus/pci/rescan 1
+    # Wi-Fi (#12): the PCIe PHY is not in modules.load; cityman-wlan.sh loads it at 30 s of uptime,
+    # once the QCA6174 has been off long enough to come up (see the script)
+    start cityman_wlan
     trigger start_all_remoteproc
 
 on boot
@@ -202,4 +200,12 @@ service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
     user root
     group root
     disabled
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Powers the Wi-Fi chip at 30 s of uptime (#12): started at post-fs, above
+service cityman_wlan /vendor/bin/cityman-wlan.sh
+    user root
+    group root
+    disabled
+    oneshot
     seclabel u:r:vendor_qcom_init_sh:s0

@@ -3,7 +3,6 @@ qcom-pmi8994-haptics
 ocmem
 msm
 panel-microsoft-cityman
-phy-qcom-qmp-pcie-msm8994
 ath10k_pci
 hci_uart
 inv_icm20x4x
