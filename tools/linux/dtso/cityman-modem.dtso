@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The modem (MSS, QDSP6v55), first try (#18), as an overlay applied in the running shell
+ * (tools/phone/kmod/dtov), RAM-only. Needs patch 0505 (qcom_q6v5_mss's MSM8994 entry).
+ *
+ * As downstream's qcom,mss@fc880000 (vendor/ref-msm8994): QDSP6 at 0xfc880000, RMB at
+ * 0xfc820000, the AXI halt registers at 0xfd485000 + 0x180/0x200/0x280 (Q6, modem, NC), the
+ * restart register is GCC's MSS_RESET (0x1680). Watchdog SPI 24; smp2p-modem entries 0-3
+ * (fatal, ready, handover, stop-ack), stop on master-kernel bit 0. Clocks: xo (RPM), iface (the
+ * RPM's MSS_CFG_AHB), bus (MSS_Q6_BIMC_AXI), mem (BOOT_ROM_AHB), gpll0_mss (GPLL0_OUT_MSSCC).
+ * Supplies: S7 (the MSS rail, 1.0 V fixed by octagon) and L12 (the PLL's 1.8 V); MX and CX as
+ * proxy domains. SMD edge 0, SPI 25, APCS IPC bit 12.
+ *
+ * Firmware: Windows' qcdsp1v28994.mbn's one segment as cityman/mba.b00 (it begins with a secure
+ * boot header whose destination is the MSS's own memory, so the PBL copies it from DDR), and
+ * qcdsp28994.mbn (plain ELF, 0x07000000 to 0x0ca00000: octagon's mpss_mem) unmodified.
+ * The MBA's DDR copy goes in octagon's venus_mem (0x0e200000, 5 MiB, unused here), inside
+ * Windows' PIL carveout (ACPI PILC's PGCM: 0x07000000 + 0x07900000) and outside the modem's
+ * segments: downstream keeps the MBA's buffer until the whole image is authenticated. At the
+ * start of mpss_mem (19 Dec, 17:15) the MBA booted, and the first segment's copy over it reset
+ * the phone (PS_HOLD, TrustZone).
+ *
+ * The EFS buffer: ACPI's PILC hands Windows' PIL the RMT buffer, octagon's comment calls
+ * 0x06e80000 + 0x180000 MPSS_EFS (octagon's "mba_mem" node), and octagon's two 64 KiB regions
+ * below it match ACPI's RFSA buffers (RFMB, RFAB). So the rmtfs region is mba_mem, client 1,
+ * and the RFSA one (which octagon tags "qcom,rmtfs-mem" client 1) is disabled: the kernel made
+ * it a device at boot, and the status change takes that device away. dtov's populate makes the
+ * EFS node a device (reserved-memory children become devices only at boot).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/qcom-rpmpd.h>
+
+&rfsa_mpss_mem {
+	status = "disabled";
+};
+
+&mba_mem {
+	compatible = "qcom,rmtfs-mem";
+	qcom,client-id = <1>;
+};
+
+&{/soc@0} {
+	mss_halt: syscon@fd485000 {
+		compatible = "syscon";
+		reg = <0xfd485000 0x400>;
+	};
+
+	remoteproc@fc880000 {
+		compatible = "qcom,msm8994-mss-pil";
+		reg = <0xfc880000 0x100>, <0xfc820000 0x020>;
+		reg-names = "qdsp6", "rmb";
+
+		interrupts-extended = <&intc GIC_SPI 24 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+
+		clocks = <&rpmcc RPM_SMD_MSS_CFG_AHB_CLK>,
+			 <&gcc GCC_MSS_Q6_BIMC_AXI_CLK>,
+			 <&gcc GCC_BOOT_ROM_AHB_CLK>,
+			 <&gcc GPLL0_OUT_MSSCC>,
+			 <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "iface", "bus", "mem", "gpll0_mss", "xo";
+
+		resets = <&gcc MSS_RESET>;
+		reset-names = "mss_restart";
+
+		qcom,halt-regs = <&mss_halt 0x180 0x200 0x280>;
+
+		qcom,smem-states = <&modem_smp2p_out 0>;
+		qcom,smem-state-names = "stop";
+
+		power-domains = <&rpmpd MSM8994_VDDMX>, <&rpmpd MSM8994_VDDCX>;
+		power-domain-names = "mx", "cx";
+
+		pll-supply = <&vreg_l12a_1p8>;
+		mss-supply = <&vreg_s7a_1p0>;
+
+		firmware-name = "cityman/mba.b00", "cityman/qcdsp28994.mbn";
+
+		mba {
+			memory-region = <&venus_mem>;
+		};
+
+		mpss {
+			memory-region = <&mpss_mem>;
+		};
+
+		smd-edge {
+			interrupts = <GIC_SPI 25 IRQ_TYPE_EDGE_RISING>;
+			label = "modem";
+			mboxes = <&apcs 12>;
+			qcom,smd-edge = <0>;
+			qcom,remote-pid = <1>;
+		};
+	};
+};

@@ -2629,3 +2629,26 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
   - `tools/phone/apr-up.sh` loads the stack after `slim-up.sh`. "Adding APR/GPR dev" for services 3, 4, 7 and 8 at 38.5 s; all four bound (`qcom-q6core`, `-q6afe`, `-q6asm`, `-q6adm`), no errors.
   - **`tools/phone/kmod/q6_ping`: "ADSP ready (0 ms)"**: `q6core_is_adsp_ready()`, one AVCS request answered over APR in under 1 ms. A missing answer takes the 100 ms timeout.
   - So mainline's remoteproc, SLIMbus (with 0400) and qdsp6 all work with Windows' ADSP firmware. Left for sound: the WCD9330 codec driver (none in mainline), the codec's MCLK (ACPI: PM8994 GPIO15 on RPM DIV_CLK1, 9.6 MHz), the sound card, and the TAS2552 loudspeaker amplifier (I2C2 0x40).
+- **The modem boots and answers QMI (#18), 17:14–17:30, RAM-only in shell #102 with #106's modules.**
+  - **Patch 0505** (`remoteproc: qcom_q6v5_mss: MSM8994`). The QDSP6v55 reset is downstream's `__pil_q6v55_reset` (the Sony msm8994 kernel's `pil-q6v5.c`): mainline's MSM8909 path plus the ACC override and the QMC clamp removed last. Resources as downstream's `qcom,mss@fc880000`. The MBA is `mba.b00`: the one segment of Windows' `qcdsp1v28994.mbn` (file offset `0x1000`, `0x59cd0` bytes), whose secure boot header points the PBL at `0xfcc08000`. The modem is Windows' `qcdsp28994.mbn`, unmodified (plain ELF, 24 segments, `0x07000000`–`0x0ca00000`).
+  - `tools/linux/dtso/cityman-modem.dtso`:
+    - the MSS node, the AXI halt syscon at `0xfd485000` (`0x180`/`0x200`/`0x280`) and SMD edge 0 (SPI 25, APCS bit 12);
+    - the EFS buffer: octagon's `mba_mem` (`0x06e80000`+`0x180000`, "MPSS_EFS" in its comment) becomes `qcom,rmtfs-mem` client 1;
+    - octagon's `rfsa_mpss_mem` (64 KiB, which matches ACPI's RFSA buffer, wrongly tagged rmtfs) is disabled.
+  - `dtov` gained `populate=` (a reserved-memory node becomes a device only at boot).
+  - Config: `QCOM_Q6V5_MSS`, `QCOM_RMTFS_MEM`, `WWAN`, `RPMSG_WWAN_CTRL` as modules.
+  - Userspace: `tools/modem/` (the Lumia 830's rmtfs/qrtr-lookup/qmi-peek/rpmsg-ept build for arm64; qmi-peek gained `dpm`). `tools/phone/modem-up.sh up|start|look|down`: the EFS partitions are copied into `/tmp/efs` (only read; the copies never leave the phone), and rmtfs runs with `-o`.
+  - **17:15:01, first start, MBA in `mpss_mem`'s first MiB:** "MBA booted without debug policy, loading mpss" 140 ms after power-up, then a reset within a second (PS_HOLD `0x02`, TrustZone). The first segment's copy overwrote the MBA's buffer, which downstream keeps until the whole image is authenticated. `boot-shell-once` (set before) brought the shell back.
+  - **17:17:55, MBA moved to `venus_mem` (`0x0e200000`):**
+    - the headers authenticated, then 24 segments loaded with RMB status 3 throughout (debug build of the module with a line per segment);
+    - **"remote processor fc880000.remoteproc is now up" 1.1 s after start**;
+    - QRTR services from node 0: SSCTL, Time, TMD, thermal sensors, PDC, IPA control, SAR, coexistence, QCHAT, RFRPE, then Data Port Mapper, Location, DSD, DFS. Our rmtfs on node 1 opened all four copies, and the modem wrote to its `modem_fs2` copy.
+    - SMD channels DATA1–4, DIAG*, IPCRTR, SSM_RTR_MODEM_APPS, `apr_voice_svc`, sys_mon. `rpmsg_wwan_ctrl`: `wwan0at0`/`wwan0at1`.
+  - **No QMUX control channel until asked:** `qmi-peek dpm DATA5_CNTL` (DPM Open Port, one control port, endpoint type 4 "embedded", interface 1) answered success, and DATA5_CNTL appeared at once as `/dev/wwan0qmi0`.
+  - **QMI over it (17:22):**
+    - DMS: manufacturer Microsoft, model Lumia, revision `MPSS.BO.2.5.c4.3-00024-M8994FAAAANAZM-1` (May 2016, product CITYMAN_LTE).
+    - Operating mode **5 ("shutting down")** at first; `lowpower` took it to 1, `online` to 0, `lowpower` back to 1 (the change shows after a second or two).
+    - UIM: both slots "card error, error 3" (no ATR): **most likely no SIM in the phone** (to ask the owner).
+    - NAS: serving system and system info "information unavailable" (`0x4a`), online for ~2 min too; mode preference GSM/UMTS/LTE.
+  - Left in low power. Battery 87%, charging.
+  - Next: a SIM (owner), then the 830's steps (provision, subscription OK, attach), the data path (IPA v2, not in mainline), and voice (`apr_voice_svc`).

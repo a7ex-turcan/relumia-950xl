@@ -22,6 +22,11 @@
  *
  * clk_on takes a node path and turns on every clock in its "clocks", at clk_rate (Hz) first
  * when that is not 0 (an RPM clock sends no vote before its rate is set).
+ *
+ * populate takes a node path and makes a platform device of that node, for nodes the kernel only
+ * makes devices of at boot (a reserved-memory region an overlay turned into "qcom,rmtfs-mem"):
+ *   echo /reserved-memory/memory@6e80000 > /sys/module/dtov/parameters/populate
+ * rmmod takes those devices away first.
  */
 #include <linux/clk.h>
 #include <linux/firmware.h>
@@ -30,11 +35,13 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_fdt.h>
+#include <linux/of_platform.h>
 #include <linux/slab.h>
 #include <linux/platform_device.h>
 
 #define MAX_OV 16
 #define MAX_CLK 8
+#define MAX_DEV 8
 
 static struct platform_device *pdev;
 static DEFINE_MUTEX(lock);
@@ -42,6 +49,8 @@ static int ov_ids[MAX_OV];
 static int n_ov;
 static struct clk *clks[MAX_CLK];
 static int n_clk;
+static struct platform_device *devs[MAX_DEV];
+static int n_dev;
 static unsigned long clk_rate;
 module_param(clk_rate, ulong, 0644);
 MODULE_PARM_DESC(clk_rate, "rate (Hz) clk_on sets before it enables a clock, 0 for none");
@@ -169,6 +178,41 @@ static const struct kernel_param_ops clk_on_ops = { .set = clk_on_set };
 module_param_cb(clk_on, &clk_on_ops, NULL, 0200);
 MODULE_PARM_DESC(clk_on, "write a node path to turn on the clocks in its \"clocks\"");
 
+static int populate_set(const char *val, const struct kernel_param *kp)
+{
+	struct platform_device *d;
+	struct device_node *np;
+	char path[128];
+	int ret = 0;
+
+	strscpy(path, val, sizeof(path));
+	strim(path);
+	np = of_find_node_by_path(path);
+	if (!np)
+		return -ENOENT;
+	mutex_lock(&lock);
+	if (n_dev == MAX_DEV) {
+		ret = -ENOSPC;
+	} else if (of_node_check_flag(np, OF_POPULATED)) {
+		ret = -EEXIST;
+	} else {
+		d = of_platform_device_create(np, NULL, NULL);
+		if (d) {
+			devs[n_dev++] = d;
+			pr_info("dtov: %s is device %s\n", path, dev_name(&d->dev));
+		} else {
+			ret = -ENODEV;
+		}
+	}
+	mutex_unlock(&lock);
+	of_node_put(np);
+	return ret;
+}
+
+static const struct kernel_param_ops populate_ops = { .set = populate_set };
+module_param_cb(populate, &populate_ops, NULL, 0200);
+MODULE_PARM_DESC(populate, "write a node path to make a platform device of it");
+
 static int __init dtov_init(void)
 {
 	pdev = platform_device_register_simple("dtov", -1, NULL, 0);
@@ -177,6 +221,14 @@ static int __init dtov_init(void)
 
 static void __exit dtov_exit(void)
 {
+	while (n_dev) {
+		struct platform_device *d = devs[--n_dev];
+		struct device_node *np = of_node_get(d->dev.of_node);
+
+		platform_device_unregister(d);
+		of_node_clear_flag(np, OF_POPULATED);
+		of_node_put(np);
+	}
 	while (n_clk) {
 		clk_disable_unprepare(clks[--n_clk]);
 		clk_put(clks[n_clk]);

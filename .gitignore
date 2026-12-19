@@ -27,3 +27,4 @@ build/
 .venv/
 __pycache__/
 *.pyc
+tools/modem/out/

@@ -1,0 +1,120 @@
+remoteproc: qcom_q6v5_mss: MSM8994 (#18)
+
+The Lumia 950 XL's modem is an MSM8994 QDSP6v55, booted by an MBA (self authentication) as the
+vendor kernel's pil-q6v5-mss does ("qcom,pil-q6v55-mss", "qcom,override-acc",
+"qcom,mba-image-is-not-elf"). Its reset sequence is the one mainline runs for MSM8909 (the XO branch,
+the headswitch, LDO bypass, the memories through PWR_CTL bits 8 to 19, then the L2 banks one at a
+time, the word line and IO clamps off), with two differences from the vendor code: the ACC override
+(MSM8994 sets it), and the QMC memory clamp, which comes off last.
+
+The MBA is the raw image the vendor kernel calls mba.b00: Windows' MBA ELF has one segment, which
+begins with a secure boot header whose destination is the MSS's own memory (0xfcc08000), so the PBL
+copies it from wherever it lies in DDR. The modem is one ELF with its hash segment.
+
+Resources as the vendor device tree has them: xo as the proxy clock; iface (the RPM's MSS_CFG_AHB),
+bus (MSS_Q6_BIMC_AXI), mem (BOOT_ROM_AHB) and gpll0_mss (GPLL0_OUT_MSSCC) active; mx and cx proxy
+domains; the PLL supply (L12) as proxy and the MSS rail (S7) active, both at the voltages the device
+tree fixes. No memory protection calls: MSM8994's MBA locks the regions itself.
+
+--- a/drivers/remoteproc/qcom_q6v5_mss.c	2026-12-19 15:09:47.890311358 +0000
++++ b/drivers/remoteproc/qcom_q6v5_mss.c	2026-12-19 15:09:47.920311352 +0000
+@@ -250,6 +250,7 @@
+ 	MSS_MSM8916,
+ 	MSS_MSM8953,
+ 	MSS_MSM8974,
++	MSS_MSM8994,
+ 	MSS_MSM8996,
+ 	MSS_MSM8998,
+ 	MSS_SC7180,
+@@ -704,6 +705,7 @@
+ 		goto pbl_wait;
+ 	} else if (qproc->version == MSS_MSM8909 ||
+ 		   qproc->version == MSS_MSM8953 ||
++		   qproc->version == MSS_MSM8994 ||
+ 		   qproc->version == MSS_MSM8996 ||
+ 		   qproc->version == MSS_MSM8998 ||
+ 		   qproc->version == MSS_SDM660) {
+@@ -754,7 +756,8 @@
+ 		val |= QDSP6v56_LDO_BYP;
+ 		writel(val, qproc->reg_base + QDSP6SS_PWR_CTL_REG);
+ 
+-		if (qproc->version != MSS_MSM8909) {
++		if (qproc->version != MSS_MSM8909 &&
++		    qproc->version != MSS_MSM8994) {
+ 			int mem_pwr_ctl;
+ 
+ 			/* Deassert QDSP6 compiler memory clamp */
+@@ -837,6 +840,12 @@
+ 	val &= ~Q6SS_CLAMP_IO;
+ 	writel(val, qproc->reg_base + QDSP6SS_PWR_CTL_REG);
+ 
++	/* MSM8994's QDSP6v55: the QMC memory clamp comes off last, after the IO clamp */
++	if (qproc->version == MSS_MSM8994) {
++		val &= ~QDSP6v56_CLAMP_QMC_MEM;
++		writel(val, qproc->reg_base + QDSP6SS_PWR_CTL_REG);
++	}
++
+ 	/* Bring core out of reset */
+ 	val = readl(qproc->reg_base + QDSP6SS_RESET_REG);
+ 	val &= ~Q6SS_CORE_ARES;
+@@ -2362,6 +2371,52 @@
+ 	.version = MSS_MSM8996,
+ };
+ 
++/*
++ * MSM8994: a QDSP6v55 that powers its memories up as MSM8909's does (PWR_CTL bits 8 to 19, then the
++ * L2 banks one at a time), with the ACC override and the QMC clamp. The MBA is the raw image (its
++ * secure boot header points the PBL at the MSS's own memory), the modem one ELF. The supplies keep
++ * the voltages the device tree fixes.
++ */
++static const struct rproc_hexagon_res msm8994_mss = {
++	.hexagon_mba_image = "mba.b00",
++	.proxy_supply = (struct qcom_mss_reg_res[]) {
++		{
++			.supply = "pll",
++		},
++		{}
++	},
++	.active_supply = (struct qcom_mss_reg_res[]) {
++		{
++			.supply = "mss",
++		},
++		{}
++	},
++	.proxy_clk_names = (char*[]){
++		"xo",
++		NULL
++	},
++	.active_clk_names = (char*[]){
++		"iface",
++		"bus",
++		"mem",
++		"gpll0_mss",
++		NULL
++	},
++	.proxy_pd_names = (char*[]){
++		"mx",
++		"cx",
++		NULL
++	},
++	.need_mem_protection = false,
++	.has_alt_reset = false,
++	.has_mba_logs = false,
++	.has_spare_reg = false,
++	.has_qaccept_regs = false,
++	.has_ext_cntl_regs = false,
++	.has_vq6 = false,
++	.version = MSS_MSM8994,
++};
++
+ static const struct rproc_hexagon_res msm8909_mss = {
+ 	.hexagon_mba_image = "mba.mbn",
+ 	.proxy_supply = (struct qcom_mss_reg_res[]) {
+@@ -2534,6 +2589,7 @@
+ 	{ .compatible = "qcom,msm8916-mss-pil", .data = &msm8916_mss},
+ 	{ .compatible = "qcom,msm8953-mss-pil", .data = &msm8953_mss},
+ 	{ .compatible = "qcom,msm8974-mss-pil", .data = &msm8974_mss},
++	{ .compatible = "qcom,msm8994-mss-pil", .data = &msm8994_mss},
+ 	{ .compatible = "qcom,msm8996-mss-pil", .data = &msm8996_mss},
+ 	{ .compatible = "qcom,msm8998-mss-pil", .data = &msm8998_mss},
+ 	{ .compatible = "qcom,sc7180-mss-pil", .data = &sc7180_mss},
