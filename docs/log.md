@@ -2607,3 +2607,19 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
   - The master's capability message came 1 ms after the NGD's enable; our "report satellite" was taken (CFG 1, STATUS 0x240e).
   - Address queries: **00:01:30:01:17:02 (the codec) → logical address 0xcd; 00:00:30:01:17:02 (its interface device) → 0xcc.** The 830's WCD9306 addresses and the 0xd0 product codes are not on the bus.
   - Codec registers 0x04–0x08 (chip ID, version): **01 00 05 01, 01**. The bus works from the apps CPU without the BAM.
+- **The kernel drives the SLIMbus (#14), 16:45 and again 16:47 after a reboot (shell #102 + modules of build #104, same code).**
+  - **Patch 0400** (`slimbus: qcom-ngd-ctrl: register access mode when the NGD has no BAM pipes`):
+    - A controller node without `dmas` sends through `NGD_TX_MSG`, with "sent" or an error as an interrupt. The handler reads a received message from `NGD_RX_MSG`, then clears.
+    - From the Lumia 830's port: the SLIMbus QMI service appearing starts the bus too (no PDR on this ADSP); `enable()` and the up worker are idempotent; the NGD's base is set before its device is added; an NGD that kept its address gets its interrupts set.
+    - The 830's own 0400–0402 didn't apply to 6.12 (its probe/remove differ), so this is one patch for 6.12.
+  - `CONFIG_SLIMBUS=m`, `CONFIG_SLIM_QCOM_NGD_CTRL=m`.
+  - `tools/linux/dtso/cityman-slimbus.dtso`: `qcom,slim-ngd-v1.5.0` at `fe12f000`, SPI 163, no `dmas`, `ngd@1` with `slim217,130` at 0,0 (interface) and 1,0 (codec, reset gpio68).
+  - `tools/phone/kmod/slim_id`: a test driver that releases the reset, then logs the address and the chip ID from `device_status`.
+  - `tools/phone/slim-up.sh`: the controller and slim_id first, then `adsp-up.sh`.
+  - Result, both runs:
+    - "no BAM pipes: messages through the NGD's registers".
+    - 1.4 s later "SLIM SAT: Rcvd master capability".
+    - **slim_id 217:130:1:0 "status up, logical address 0xcd", "chip ID 01 00 05 01, version 01"** (the kernel's `slim_readb`); 217:130:0:0 at 0xcc.
+    - "SLIM controller Registered (register access mode)".
+  - The first build also logged "QMI wait timeout" 1 s later: the "lpass" SSR notification's second start, waiting for a completion the first had used. Since #104 the up worker returns when the controller is registered; gone in the 16:47 run.
+- `tools/session-up.sh` also pushes `reboot.sh` (it was missing in every new shell session).

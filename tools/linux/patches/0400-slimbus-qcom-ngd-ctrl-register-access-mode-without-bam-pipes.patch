@@ -1,0 +1,312 @@
+slimbus: qcom-ngd-ctrl: register access mode when the NGD has no BAM pipes (#14)
+
+On MSM8994 (Lumia 950 XL) the SLIMbus BAM at 0xfe104000 belongs to the ADSP: an apps-side read of
+it resets the phone through TrustZone (19 Dec 2026), and ACPI gives Windows' SLIMbus driver only the
+controller's registers and its interrupt. The driver sends and receives every message through two
+BAM pipes, so it cannot run here. The NGD can do without them: in register access mode a message's
+words go to NGD_TX_MSG (the first word's length tells the NGD when it has them all) and "sent" or an
+error comes as an interrupt, and a received message waits in NGD_RX_MSG behind RX_MSG_RCVD. That is
+the vendor driver's mode without message queues, and tools/phone/slimprobe.c did the whole
+capability exchange, address queries and the WCD9330's register reads that way.
+
+So a controller node without "dmas" runs in register access mode: no BAM channels and no message
+queue enables, xfer_msg writes the words under tx_lock and waits for the interrupt, which reads a
+received message out before it clears the status (the next one can set it again at once) and hands
+it to the same receive path as the BAM's callback.
+
+Also, from the Lumia 830's port of this driver (its patches 0400 and 0402, on MSM8926):
+  - an ADSP without the service registry (no PDR, as on these 2014/2015 firmwares) that was started
+    before this driver never gives an "up" notification: the SLIMbus QMI service appearing now starts
+    the bus too. enable() does nothing if the controller is registered already, so the SSR
+    notification and the service cannot register it twice, and the up worker returns at once once
+    it is (the second reason no longer waits out the QMI timeout);
+  - the NGD's register base is set before its device is added, since the NGD's probe can find the
+    service and start the bus at once;
+  - an NGD that kept its logical address (driven before in this boot) gets its interrupts and receive
+    timeout written as on the fresh path, or nothing is received.
+And each device whose logical address the controller learns is logged.
+
+--- a/drivers/slimbus/qcom-ngd-ctrl.c	2026-12-19 14:45:32.850473007 +0000
++++ b/drivers/slimbus/qcom-ngd-ctrl.c	2026-12-19 14:45:32.880473008 +0000
+@@ -42,6 +42,9 @@
+ #define	NGD_INT_TX_MSG_SENT	BIT(31)
+ #define	NGD_INT_STAT		0x14
+ #define	NGD_INT_CLR		0x18
++/* register access mode: one message at a time through these, no BAM pipes */
++#define	NGD_TX_MSG		0x30
++#define	NGD_RX_MSG		0x70
+ #define DEF_NGD_INT_MASK (NGD_INT_TX_NACKED_2 | NGD_INT_MSG_BUF_CONTE | \
+ 				NGD_INT_MSG_TX_INVAL | NGD_INT_IE_VE_CHG | \
+ 				NGD_INT_DEV_ERR | NGD_INT_TX_MSG_SENT | \
+@@ -168,6 +171,10 @@
+ 	void *notifier;
+ 	struct pdr_handle *pdr;
+ 	enum qcom_slim_ngd_state state;
++	bool registered;	/* with the SLIMbus core; under ssr_lock */
++	bool reg_mode;		/* messages through NGD_TX_MSG/NGD_RX_MSG, no BAM */
++	struct completion *reg_tx_comp;	/* the message being sent; under tx_buf_lock */
++	int reg_tx_err;
+ 	dma_addr_t rx_phys_base;
+ 	dma_addr_t tx_phys_base;
+ 	void *rx_base;
+@@ -599,6 +606,28 @@
+ 	return 0;
+ }
+ 
++/*
++ * Register access mode: the message's words go to NGD_TX_MSG, the first word carrying its length,
++ * and the NGD sends it once it has them all; the interrupt handler completes comp on "sent" or an
++ * error. For a controller whose BAM the apps processor may not touch (MSM8994: the ADSP's, and
++ * TrustZone resets the phone on an access), as the vendor driver does without message queues.
++ */
++static void qcom_slim_ngd_tx_msg_write(struct qcom_slim_ngd_ctrl *ctrl, u32 *buf, int len,
++				       struct completion *comp)
++{
++	void __iomem *base = ctrl->ngd->base;
++	unsigned long flags;
++	int i;
++
++	spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
++	ctrl->reg_tx_comp = comp;
++	ctrl->reg_tx_err = 0;
++	spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
++
++	for (i = 0; i < DIV_ROUND_UP(len, 4); i++)
++		writel(buf[i], base + NGD_TX_MSG + 4 * i);
++}
++
+ static void qcom_slim_ngd_rx(struct qcom_slim_ngd_ctrl *ctrl, u8 *buf)
+ {
+ 	u8 mc, mt, len;
+@@ -771,6 +800,40 @@
+ 
+ 	stat = readl(base + NGD_INT_STAT);
+ 
++	if (ctrl->reg_mode) {
++		u32 rx[SLIM_MSGQ_BUF_LEN / 4];
++		int i, len = 0;
++
++		if (stat & NGD_INT_RX_MSG_RCVD) {
++			rx[0] = readl(base + NGD_RX_MSG);
++			len = rx[0] & 0x1f;
++			for (i = 1; i < DIV_ROUND_UP(len, 4) && i < ARRAY_SIZE(rx); i++)
++				rx[i] = readl(base + NGD_RX_MSG + 4 * i);
++		}
++		/* clear first: the next message may set the bits again at once */
++		writel(stat, base + NGD_INT_CLR);
++
++		if (stat & (NGD_INT_MSG_BUF_CONTE | NGD_INT_MSG_TX_INVAL |
++			    NGD_INT_DEV_ERR | NGD_INT_TX_NACKED_2))
++			dev_err(ctrl->dev, "Error Interrupt received 0x%x\n", stat);
++
++		if (stat & (NGD_INT_TX_MSG_SENT | NGD_INT_MSG_TX_INVAL | NGD_INT_TX_NACKED_2)) {
++			spin_lock(&ctrl->tx_buf_lock);
++			if (ctrl->reg_tx_comp) {
++				if (!(stat & NGD_INT_TX_MSG_SENT))
++					ctrl->reg_tx_err = -EIO;
++				complete(ctrl->reg_tx_comp);
++				ctrl->reg_tx_comp = NULL;
++			}
++			spin_unlock(&ctrl->tx_buf_lock);
++		}
++
++		if (len)
++			qcom_slim_ngd_rx(ctrl, (u8 *)rx);
++
++		return IRQ_HANDLED;
++	}
++
+ 	if ((stat & NGD_INT_MSG_BUF_CONTE) ||
+ 		(stat & NGD_INT_MSG_TX_INVAL) || (stat & NGD_INT_DEV_ERR) ||
+ 		(stat & NGD_INT_TX_NACKED_2)) {
+@@ -792,6 +855,7 @@
+ 	unsigned long time_left;
+ 	u8 wbuf[SLIM_MSGQ_BUF_LEN];
+ 	u8 rbuf[SLIM_MSGQ_BUF_LEN];
++	u32 regbuf[SLIM_MSGQ_BUF_LEN / 4];
+ 	u32 *pbuf;
+ 	u8 *puc;
+ 	u8 la = txn->la;
+@@ -811,7 +875,10 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
++	if (ctrl->reg_mode)
++		pbuf = regbuf;
++	else
++		pbuf = qcom_slim_ngd_tx_msg_get(ctrl, txn->rl, &tx_sent);
+ 	if (!pbuf) {
+ 		dev_err(ctrl->dev, "Message buffer unavailable\n");
+ 		return -ENOMEM;
+@@ -885,7 +952,12 @@
+ 		memcpy(puc, txn->msg->wbuf, txn->msg->num_bytes);
+ 
+ 	mutex_lock(&ctrl->tx_lock);
+-	ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
++	if (ctrl->reg_mode) {
++		qcom_slim_ngd_tx_msg_write(ctrl, pbuf, txn->rl, &tx_sent);
++		ret = 0;
++	} else {
++		ret = qcom_slim_ngd_tx_msg_post(ctrl, pbuf, txn->rl);
++	}
+ 	if (ret) {
+ 		mutex_unlock(&ctrl->tx_lock);
+ 		return ret;
+@@ -893,11 +965,20 @@
+ 
+ 	time_left = wait_for_completion_timeout(&tx_sent, HZ);
+ 	if (!time_left) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&ctrl->tx_buf_lock, flags);
++		ctrl->reg_tx_comp = NULL;
++		spin_unlock_irqrestore(&ctrl->tx_buf_lock, flags);
+ 		dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x", txn->mc,
+ 					txn->mt);
+ 		mutex_unlock(&ctrl->tx_lock);
+ 		return -ETIMEDOUT;
+ 	}
++	if (ctrl->reg_mode && ctrl->reg_tx_err) {
++		mutex_unlock(&ctrl->tx_lock);
++		return ctrl->reg_tx_err;
++	}
+ 
+ 	if (usr_msg) {
+ 		time_left = wait_for_completion_timeout(&done, HZ);
+@@ -1150,13 +1231,15 @@
+ {
+ 	u32 cfg = readl_relaxed(ctrl->ngd->base);
+ 
+-	if (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
+-		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP)
++	if (!ctrl->reg_mode && (ctrl->state == QCOM_SLIM_NGD_CTRL_DOWN ||
++		ctrl->state == QCOM_SLIM_NGD_CTRL_ASLEEP))
+ 		qcom_slim_ngd_init_dma(ctrl);
+ 
+-	/* By default enable message queues */
+-	cfg |= NGD_CFG_RX_MSGQ_EN;
+-	cfg |= NGD_CFG_TX_MSGQ_EN;
++	/* By default enable message queues; register access mode has none */
++	if (!ctrl->reg_mode) {
++		cfg |= NGD_CFG_RX_MSGQ_EN;
++		cfg |= NGD_CFG_TX_MSGQ_EN;
++	}
+ 
+ 	/* Enable NGD if it's not already enabled*/
+ 	if (!(cfg & NGD_CFG_ENABLE))
+@@ -1203,6 +1286,17 @@
+ 			dev_info(ctrl->dev, "Subsys restart: ADSP active framer\n");
+ 			return 0;
+ 		}
++		/*
++		 * The NGD kept its logical address (it was driven before, by this driver or another
++		 * one): no capability exchange is due, but the interrupts and the receive timeout the
++		 * fresh path sets may be unset, and without them nothing is received (the Lumia 830's
++		 * MSM8926, 10 Dec 2026; in register mode no message gets out either).
++		 */
++		if (cur_state == QCOM_SLIM_NGD_CTRL_DOWN)
++			dev_info(ctrl->dev, "NGD has its logical address already: no capability exchange\n");
++		writel_relaxed(DEF_NGD_INT_MASK, ngd->base + NGD_INT_EN);
++		rx_msgq = readl_relaxed(ngd->base + NGD_RX_MSGQ_CFG);
++		writel_relaxed(rx_msgq | SLIM_RX_MSGQ_TIMEOUT_VAL, ngd->base + NGD_RX_MSGQ_CFG);
+ 		qcom_slim_ngd_setup(ctrl);
+ 		return 0;
+ 	}
+@@ -1241,6 +1335,9 @@
+ 
+ 		if (slim_get_logical_addr(sbdev))
+ 			dev_err(ctrl->dev, "Failed to get logical address\n");
++		else
++			dev_info(ctrl->dev, "%s: logical address 0x%x\n",
++				 dev_name(&sbdev->dev), sbdev->laddr);
+ 		put_device(&sbdev->dev);
+ 	}
+ }
+@@ -1328,7 +1425,12 @@
+ static int qcom_slim_ngd_enable(struct qcom_slim_ngd_ctrl *ctrl, bool enable)
+ {
+ 	if (enable) {
+-		int ret = qcom_slim_qmi_init(ctrl, false);
++		int ret;
++
++		/* the SSR notification and the service's appearance can both bring it up */
++		if (ctrl->registered)
++			return 0;
++		ret = qcom_slim_qmi_init(ctrl, false);
+ 
+ 		if (ret) {
+ 			dev_err(ctrl->dev, "qmi init fail, ret:%d, state:%d\n",
+@@ -1351,11 +1453,15 @@
+ 			dev_err(ctrl->dev, "error adding slim controller\n");
+ 			return ret;
+ 		}
++		ctrl->registered = true;
+ 
+-		dev_info(ctrl->dev, "SLIM controller Registered\n");
++		dev_info(ctrl->dev, "SLIM controller Registered%s\n",
++			 ctrl->reg_mode ? " (register access mode)" : "");
+ 	} else {
+ 		qcom_slim_qmi_exit(ctrl);
+-		slim_unregister_controller(&ctrl->ctrl);
++		if (ctrl->registered)
++			slim_unregister_controller(&ctrl->ctrl);
++		ctrl->registered = false;
+ 	}
+ 
+ 	return 0;
+@@ -1374,6 +1480,11 @@
+ 	qmi->svc_info.sq_port = service->port;
+ 
+ 	complete(&ctrl->qmi_up);
++	/*
++	 * An ADSP without the service registry (no PDR) that was started before this driver gives
++	 * no "up" notification: its SLIMbus service appearing is one, too.
++	 */
++	schedule_work(&ctrl->ngd_up_work);
+ 
+ 	return 0;
+ }
+@@ -1453,6 +1564,10 @@
+ 
+ 	ctrl = container_of(work, struct qcom_slim_ngd_ctrl, ngd_up_work);
+ 
++	/* the other of the two start reasons came first */
++	if (READ_ONCE(ctrl->registered))
++		return;
++
+ 	/* Make sure qmi service is up before continuing */
+ 	if (!wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
+ 						       msecs_to_jiffies(MSEC_PER_SEC))) {
+@@ -1545,17 +1660,19 @@
+ 			return ret;
+ 		}
+ 		ngd->pdev->dev.of_node = of_node_get(node);
++		/* before the add: the NGD's probe can find the service and bring the bus up at once */
++		ngd->base = ctrl->base + ngd->id * data->offset +
++					(ngd->id - 1) * data->size;
+ 		ctrl->ngd = ngd;
+ 
+ 		ret = platform_device_add(ngd->pdev);
+ 		if (ret) {
++			ctrl->ngd = NULL;
+ 			platform_device_put(ngd->pdev);
+ 			kfree(ngd);
+ 			of_node_put(node);
+ 			return ret;
+ 		}
+-		ngd->base = ctrl->base + ngd->id * data->offset +
+-					(ngd->id - 1) * data->size;
+ 
+ 		return 0;
+ 	}
+@@ -1623,6 +1740,9 @@
+ 		return dev_err_probe(&pdev->dev, ret, "request IRQ failed\n");
+ 
+ 	ctrl->dev = dev;
++	ctrl->reg_mode = !of_property_present(dev->of_node, "dmas");
++	if (ctrl->reg_mode)
++		dev_info(dev, "no BAM pipes: messages through the NGD's registers\n");
+ 	ctrl->framer.rootfreq = SLIM_ROOT_FREQ >> 3;
+ 	ctrl->framer.superfreq =
+ 		ctrl->framer.rootfreq / SLIM_CL_PER_SUPERFRAME_DIV8;

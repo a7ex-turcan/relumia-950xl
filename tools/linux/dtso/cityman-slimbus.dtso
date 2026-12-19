@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The SLIMbus to the WCD9330 (#14), as an overlay for the running shell (tools/phone/kmod/dtov),
+ * after cityman-adsp.dtbo.
+ *
+ * The controller at 0xfe12f000 (version 0x0104: mainline's v1.5.0 layout, its NGD at +0x1000) and
+ * its interrupt, SPI 163: what ACPI's SLM1 gives Windows. No "dmas": the bus's BAM is the ADSP's
+ * (TrustZone resets the phone on an apps access), so the NGD runs in register access mode (patch
+ * 0400). The codec's enumeration addresses are the vendor tree's, and slimprobe found both on the
+ * bus: 00:01:30:01:17:02 (the codec) and 00:00:30:01:17:02 (its interface device), so
+ * "slim217,130" at 1,0 and 0,0. The interface device comes first (the Lumia 830 found the codec's
+ * driver looks it up as soon as the bus registers the codec). Reset on TLMM gpio68, active low.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/gpio/gpio.h>
+
+&{/soc@0} {
+	slim@fe12f000 {
+		compatible = "qcom,slim-ngd-v1.5.0";
+		reg = <0xfe12f000 0x2c000>;
+		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ngd@1 {
+			reg = <1>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			codec-interface@0,0 {
+				compatible = "slim217,130";
+				reg = <0 0>;
+			};
+
+			codec@1,0 {
+				compatible = "slim217,130";
+				reg = <1 0>;
+				reset-gpios = <&tlmm 68 GPIO_ACTIVE_LOW>;
+			};
+		};
+	};
+};

@@ -9,5 +9,5 @@ export PYTHONIOENCODING=utf-8 MSYS_NO_PATHCONV=1
 PY=.venv/Scripts/python
 M=out/day1-efi/modules
 $PY tools/push.py $M/pm8916_wdt.ko $M/qcom_pmi8994_fg.ko $M/chg_icl.ko /tmp/t/mod | grep -c "md5 ok"
-$PY tools/push.py tools/phone/session-up.sh tools/phone/battery.sh tools/phone/chg-watch.sh /tmp/t | grep -c "md5 ok"
+$PY tools/push.py tools/phone/session-up.sh tools/phone/battery.sh tools/phone/chg-watch.sh tools/phone/reboot.sh /tmp/t | grep -c "md5 ok"
 $PY tools/shell.py "$* sh /tmp/t/session-up.sh"
