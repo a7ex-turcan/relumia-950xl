@@ -54,7 +54,7 @@ Read [README.md](README.md), [docs/findings.md](docs/findings.md), and [docs/day
     - Now pcie-qcom puts itself on the awake path while it keeps the link, and the GDSC (`GENPD_FLAG_ACTIVE_WAKEUP`) stays on through that suspend only.
     - Not `PWRSTS_RET_ON`: Android's kernel #11 tried it, and it left the GDSC on from the first deferred probe, so the QCA6174 never answered again (no wlan0).
     - Shell kernel #100 has 0102 too, but was only RAM-tested (EFIESP still boots #98, where s2idle with Wi-Fi up hangs).
-    - With Wi-Fi on, Android cannot suspend at all: ath10k's WoW suspend times out (#43).
+    - With Wi-Fi on, ath10k's WoW suspend (AOSP's `wowlan_triggers=magic_pkt`) gets no answer: 3 s, then cfg80211 falls back to a plain stop. The one try in 60 s was aborted by a wake event (#43).
     - `tools/android/root/screen-off-test.sh` tests a screen-off hands-free (RTC alarm, then `KEYCODE_WAKEUP`). USB still dies across a real suspend (#36), and `usb_fallback_min` did not fire.
   - **Root in Android** (build 36+): `bash tools/android/root.sh <script.sh>` runs a script as root (`debug.cityman.root` → `cityman-root.sh` in the userdebug `su` domain, USB stays up; never `adb root`); scripts in `tools/android/root/`.
   - **CPU profile** (build 35+): `bash tools/android/prof.sh <label> shade|settings|drawer [s]` records every CPU with simpleperf as root (`setprop debug.cityman.prof 1` → init runs `cityman-prof.sh` in the userdebug `su` domain) during one fps-bench scenario and reports per thread and by function; `tools/android/prof-sym.sh` gives it Mesa's symbol table.
