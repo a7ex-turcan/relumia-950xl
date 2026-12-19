@@ -1,6 +1,6 @@
 #!/bin/sh
 # The ADSP's audio services over APR (#14): ALSA/ASoC and mainline's qdsp6 (q6core, q6afe, q6asm,
-# q6adm + routing) as modules, on the apr node of cityman-adsp.dtbo. Run after slim-up.sh (or
+# q6adm + routing) as modules, on the apr node of the boot DT (cityman-audio.dtsi). Run after slim-up.sh (or
 # adsp-up.sh). PC side: push.py out/day1-efi/modules/{the list below}.ko /tmp/t/rp
 cd /tmp/t/rp || exit 1
 L="soundcore snd snd-timer snd-pcm snd-compress snd-soc-core snd-q6dsp-common qcom_pdr_msg pdr_interface apr q6core q6afe q6afe-clocks q6afe-dai q6asm q6asm-dai q6adm q6routing"

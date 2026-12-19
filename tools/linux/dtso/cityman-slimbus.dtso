@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * The SLIMbus to the WCD9330 (#14), as an overlay for the running shell (tools/phone/kmod/dtov),
- * after cityman-adsp.dtbo.
+ * on the ADSP node of the boot DT (cityman-audio.dtsi).
  *
  * The controller at 0xfe12f000 (version 0x0104: mainline's v1.5.0 layout, its NGD at +0x1000) and
  * its interrupt, SPI 163: what ACPI's SLM1 gives Windows. No "dmas": the bus's BAM is the ADSP's

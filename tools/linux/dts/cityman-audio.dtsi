@@ -1,14 +1,230 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
- * cityman (Lumia 950 XL): the audio streams' buffer pool (#14).
+ * cityman (Lumia 950 XL): the ADSP, its audio services and the loudspeaker (#14).
+ * Verified as the overlays cityman-adsp.dtso and cityman-sound.dtso first (19 Dec, RAM-only).
+ * All of it is inert until the modules load (qcom_q6v5_pas, the qdsp6 set, snd-soc-msm8994).
+ *
+ * The ADSP (LPASS Hexagon): mainline has no msm8994 entry in qcom_q6v5_pas, but msm8996's ADSP
+ * data matches downstream's msm8994 lpass node: PAS id 1, crash reason in SMEM item 423, SSCTL
+ * instance 0x14, the CX corner as a proxy vote. Interrupts and SMP2P as downstream: watchdog SPI
+ * 162, smp2p-lpass entries 0-3 (fatal, ready, handover, stop-ack), stop on master-kernel bit 0.
+ * SMD edge 1, SPI 156, APCS IPC bit 8. Firmware: Windows' qcadsp8994.mbn, unmodified, in
+ * octagon's adsp_mem (0x0ca00000, 24 MiB). Downstream votes TrustZone's crypto clock (RPM CE1)
+ * while TZ checks the image; here rpmcc's boot handoff keeps every RPM clock on under
+ * clk_ignore_unused (both our command lines), and the ADSP boots without a vote of its own
+ * (19 Dec). Without clk_ignore_unused, CE1 needs a vote again.
  *
  * TrustZone keeps the ADSP out of the OS's DDR: it may read SMEM and its own image, and a read
  * anywhere else resets the phone (19 Dec, live). Windows shares its audio memory with the LPASS
  * through TrustZone, which has two such regions, so every PCM buffer comes from one pool:
  * cnss_mem (0x0ef00000, 3 MiB; UEFI's CNSS_DEBUG, reserved and unused by Linux). q6asm-dai takes
- * it as its memory-region and shares it (patches 0404/0405; the node is in cityman-adsp.dtso).
+ * it as its memory-region and shares it (patches 0404/0405).
+ *
+ * The loudspeaker amplifier is a TI TAS2553 (octagon's tas2553@40 on I2C2, "ti,tas2552", enable
+ * on PM8994 GPIO12) on the quaternary MI2S: SCK gpio58, WS gpio59, the data to the amp on SD2
+ * (gpio62), its I/V sense back on SD0 (gpio60) (tools/phone/amp-probe.sh). Pin settings are
+ * ACPI's (PEP, AUDD components 8 and 9): MI2S function, pull-down, 4 mA out, 2 mA in. I2C2 has
+ * no pull-ups on the board: ACPI's PEP sets gpio6/7 to the SoC's internal pull-up in both of the
+ * bus's states; with msm8994.dtsi's bias-disable, SDA/SCL read low and the amp never answers.
+ *
+ * The card (patch 0401, snd-soc-msm8994): MultiMedia1 (PCM device 0) plays through the routing
+ * matrix to QUATERNARY_MI2S_RX and the amp; MultiMedia2 (device 1) can record the amp's I/V sense
+ * from QUATERNARY_MI2S_TX.
  */
+
+#include <dt-bindings/soc/qcom,apr.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 
 &cnss_mem {
 	compatible = "shared-dma-pool";
+};
+
+&soc {
+	remoteproc@fe200000 {
+		compatible = "qcom,msm8996-adsp-pil";
+		reg = <0xfe200000 0x100>;
+
+		interrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+				      <&adsp_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+
+		clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "xo";
+
+		memory-region = <&adsp_mem>;
+
+		qcom,smem-states = <&adsp_smp2p_out 0>;
+		qcom,smem-state-names = "stop";
+
+		power-domains = <&rpmpd MSM8994_VDDCX>;
+		power-domain-names = "cx";
+
+		firmware-name = "cityman/qcadsp8994.mbn";
+
+		smd-edge {
+			interrupts = <GIC_SPI 156 IRQ_TYPE_EDGE_RISING>;
+			label = "lpass";
+			mboxes = <&apcs 8>;
+			qcom,smd-edge = <1>;
+			qcom,remote-pid = <2>;
+
+			/*
+			 * The ADSP's packet router on its SMD channel apr_audio_svc: the core, the
+			 * ports (AFE), the streams (ASM: MultiMedia1 and 2) and the matrix (ADM), as
+			 * msm8996.dtsi and the Lumia 830 have them. No IOMMU: this ADSP reads memory
+			 * at its physical address, and only the shared pool.
+			 */
+			apr {
+				compatible = "qcom,apr-v2";
+				qcom,smd-channels = "apr_audio_svc";
+				qcom,domain = <APR_DOMAIN_ADSP>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				service@3 {
+					reg = <APR_SVC_ADSP_CORE>;
+					compatible = "qcom,q6core";
+				};
+
+				service@4 {
+					reg = <APR_SVC_AFE>;
+					compatible = "qcom,q6afe";
+
+					q6afedai: dais {
+						compatible = "qcom,q6afe-dais";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+
+						dai@22 {
+							reg = <QUATERNARY_MI2S_RX>;
+							qcom,sd-lines = <2>;
+						};
+
+						dai@23 {
+							reg = <QUATERNARY_MI2S_TX>;
+							qcom,sd-lines = <0>;
+						};
+					};
+				};
+
+				service@7 {
+					reg = <APR_SVC_ASM>;
+					compatible = "qcom,q6asm";
+
+					q6asmdai: dais {
+						compatible = "qcom,q6asm-dais";
+						memory-region = <&cnss_mem>;
+						qcom,tz-share-memory-region;
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+
+						dai@0 {
+							reg = <0>;
+						};
+
+						dai@1 {
+							reg = <1>;
+						};
+					};
+				};
+
+				service@8 {
+					reg = <APR_SVC_ADM>;
+					compatible = "qcom,q6adm";
+
+					q6routing: routing {
+						compatible = "qcom,q6adm-routing";
+						#sound-dai-cells = <0>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&i2c2_default {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
+&i2c2_sleep {
+	/delete-property/ bias-disable;
+	bias-pull-up;
+};
+
+&tas2553 {
+	#sound-dai-cells = <0>;
+};
+
+&tlmm {
+	quat_mi2s_default: quat-mi2s-default-state {
+		out-pins {
+			pins = "gpio58", "gpio59", "gpio62";
+			function = "qua_mi2s";
+			drive-strength = <4>;
+			bias-pull-down;
+		};
+
+		in-pins {
+			pins = "gpio60";
+			function = "qua_mi2s";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+	};
+};
+
+/ {
+	sound {
+		compatible = "qcom,msm8994-qdsp6-sndcard";
+		model = "Lumia 950 XL";
+		pinctrl-names = "default";
+		pinctrl-0 = <&quat_mi2s_default>;
+
+		mm1-dai-link {
+			link-name = "MultiMedia1";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+			};
+		};
+
+		mm2-dai-link {
+			link-name = "MultiMedia2";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+			};
+		};
+
+		speaker-dai-link {
+			link-name = "Speaker";
+			cpu {
+				sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&tas2553>;
+			};
+		};
+
+		speaker-sense-dai-link {
+			link-name = "Speaker Sense";
+			cpu {
+				sound-dai = <&q6afedai QUATERNARY_MI2S_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&tas2553>;
+			};
+		};
+	};
 };

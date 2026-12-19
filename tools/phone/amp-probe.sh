@@ -9,8 +9,8 @@
 # port's clocks through the ADSP (kmod/mi2s_clk), samples the SoC's SCK/WS pins, reads the amp's
 # status, stops the port and puts the pins back. Then the amp goes back to shutdown, its enable low.
 #
-# Needs: the ADSP (adsp-up.sh), cityman-sound.dtbo applied and i2c_qup rebound (I2C2's internal
-# pull-ups), apr-up.sh (q6afe), mi2s_clk.ko in /tmp/t/rp; no sound card loaded.
+# Needs: the ADSP (adsp-up.sh), I2C2's internal pull-ups (cityman-audio.dtsi), apr-up.sh (q6afe),
+# mi2s_clk.ko in /tmp/t/rp; no sound card loaded.
 # Pins (ACPI PEP, AUDD components, data pin first): PRI 67 / 65 66, QUAT 62 in 60 / 58 59,
 # SEC 82 in 81 / 79 80. The ports that do not lock are the controls.
 B=$(for c in /sys/class/gpio/gpiochip*; do readlink -f $c/device | grep -q 'pmic@0:gpio@c000' && cat $c/base; done)

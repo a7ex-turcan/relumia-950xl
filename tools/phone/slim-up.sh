@@ -22,7 +22,7 @@ done
 grep -q '^slimbus ' /proc/modules || die "slimbus did not load"
 P=/sys/module/dtov/parameters
 [ -d /proc/device-tree/__symbols__ ] || echo cityman/cityman-symbols.dtbo > $P/apply || die "symbols overlay"
-[ -d /proc/device-tree/soc@0/remoteproc@fe200000 ] || echo cityman/cityman-adsp.dtbo > $P/apply || die "ADSP overlay"
+[ -d /proc/device-tree/soc@0/remoteproc@fe200000 ] || die "no ADSP node in the boot DT"
 [ -d /proc/device-tree/soc@0/slim@fe12f000 ] || echo cityman/cityman-slimbus.dtbo > $P/apply || die "SLIMbus overlay"
 insmod slim_id.ko || die "slim_id"
 insmod slim-qcom-ngd-ctrl.ko || die "slim-qcom-ngd-ctrl"
