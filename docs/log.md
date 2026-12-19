@@ -2623,3 +2623,9 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
     - "SLIM controller Registered (register access mode)".
   - The first build also logged "QMI wait timeout" 1 s later: the "lpass" SSR notification's second start, waiting for a completion the first had used. Since #104 the up worker returns when the controller is registered; gone in the 16:47 run.
 - `tools/session-up.sh` also pushes `reboot.sh` (it was missing in every new shell session).
+- **APR works (#14), 16:57–17:00.** Shell kernel **#105** = #102 + patch 0400 + ALSA/ASoC and `SND_SOC_QDSP6`, all modules (Image `b0627f1c…`, DTB unchanged).
+  - Its `snd.ko` needs `xa_store_range`, which `CONFIG_SND` builds into the kernel (`XARRAY_MULTI`), so sound needs #105 itself, not #102: RAM-tested by `kexec-linux.sh go` from #102 at 16:57:41 (boot-shell-once), up at 16:58:13.
+  - `cityman-adsp.dtso` now has the `apr` node on the SMD edge (`apr_audio_svc`, ADSP domain) with q6core (3), q6afe (4, dais), q6asm (7, dais with dai@0 = MultiMedia1) and q6adm (8, routing), as msm8996 and the 830.
+  - `tools/phone/apr-up.sh` loads the stack after `slim-up.sh`. "Adding APR/GPR dev" for services 3, 4, 7 and 8 at 38.5 s; all four bound (`qcom-q6core`, `-q6afe`, `-q6asm`, `-q6adm`), no errors.
+  - **`tools/phone/kmod/q6_ping`: "ADSP ready (0 ms)"**: `q6core_is_adsp_ready()`, one AVCS request answered over APR in under 1 ms. A missing answer takes the 100 ms timeout.
+  - So mainline's remoteproc, SLIMbus (with 0400) and qdsp6 all work with Windows' ADSP firmware. Left for sound: the WCD9330 codec driver (none in mainline), the codec's MCLK (ACPI: PM8994 GPIO15 on RPM DIV_CLK1, 9.6 MHz), the sound card, and the TAS2552 loudspeaker amplifier (I2C2 0x40).

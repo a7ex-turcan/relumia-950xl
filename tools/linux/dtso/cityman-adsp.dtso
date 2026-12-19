@@ -19,6 +19,7 @@
 #include <dt-bindings/clock/qcom,rpmcc.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/power/qcom-rpmpd.h>
+#include <dt-bindings/soc/qcom,apr.h>
 
 &{/} {
 	cityman-ce1-vote {
@@ -57,6 +58,63 @@
 			mboxes = <&apcs 8>;
 			qcom,smd-edge = <1>;
 			qcom,remote-pid = <2>;
+
+			/*
+			 * The ADSP's packet router on its SMD channel apr_audio_svc, with the core, the
+			 * ports (AFE), the streams (ASM: MultiMedia1) and the matrix (ADM) with its
+			 * routing, as msm8996.dtsi and the Lumia 830 have them. No IOMMU: this ADSP
+			 * reads memory at its physical address. Inert until the qdsp6 modules load.
+			 */
+			apr {
+				compatible = "qcom,apr-v2";
+				qcom,smd-channels = "apr_audio_svc";
+				qcom,domain = <APR_DOMAIN_ADSP>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				service@3 {
+					reg = <APR_SVC_ADSP_CORE>;
+					compatible = "qcom,q6core";
+				};
+
+				service@4 {
+					reg = <APR_SVC_AFE>;
+					compatible = "qcom,q6afe";
+
+					dais {
+						compatible = "qcom,q6afe-dais";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+					};
+				};
+
+				service@7 {
+					reg = <APR_SVC_ASM>;
+					compatible = "qcom,q6asm";
+
+					dais {
+						compatible = "qcom,q6asm-dais";
+						#address-cells = <1>;
+						#size-cells = <0>;
+						#sound-dai-cells = <1>;
+
+						dai@0 {
+							reg = <0>;
+						};
+					};
+				};
+
+				service@8 {
+					reg = <APR_SVC_ADM>;
+					compatible = "qcom,q6adm";
+
+					routing {
+						compatible = "qcom,q6adm-routing";
+						#sound-dai-cells = <0>;
+					};
+				};
+			};
 		};
 	};
 };
