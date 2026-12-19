@@ -1,0 +1,135 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0103] wifi: ath10k: handle the firmware's suspend NACK and retry WoW enable
+
+ath10k knows the HTC control messages up to SEND_SUSPEND_COMPLETE (6), but
+the firmware can also answer WMI_WOW_ENABLE with NACK_SUSPEND (7, Qualcomm's
+htc.h; ath11k handles it), refusing the suspend, e.g. while it has frames
+pending for the host. ath10k dropped that as "ignoring unsolicited htc ep0
+event", waited out its 3 s timeout, and gave up WoW, so cfg80211 fell back
+to disconnecting and stopping the device.
+
+Live 19 Dec 2026 on cityman (QCA6174 hw3.0, WLAN.RM.4.4.1-00309, Android,
+associated, AOSP's wpa_supplicant setting wowlan_triggers=magic_pkt): the
+one suspend attempt logged "ignoring unsolicited htc ep0 event", then "timed
+out while waiting for suspend completion" and "failed to start wow: -110",
+then deauthenticated. The same firmware in the Linux shell, with the same
+trigger and no network, acknowledged WOW_ENABLE 0.5 ms after it.
+
+Handle NACK_SUSPEND as ath11k does: flag it, complete the wait, and send
+WOW_ENABLE again after 200 ms, up to 3 times; if it is still refused, fail
+with -EBUSY at once (the caller then falls back as before, without the 3 s
+wait). The warning for any other unsolicited message now prints its ID.
+
+diff -ur a/drivers/net/wireless/ath/ath10k/core.h b/drivers/net/wireless/ath/ath10k/core.h
+--- a/drivers/net/wireless/ath/ath10k/core.h
++++ b/drivers/net/wireless/ath/ath10k/core.h
+@@ -869,6 +869,9 @@
+ 
+ 	/* protected by conf_mutex */
+ 	ATH10K_FLAG_NAPI_ENABLED,
++
++	/* The firmware refused the last WoW suspend (HTC NACK_SUSPEND) */
++	ATH10K_FLAG_SUSPEND_NACKED,
+ };
+ 
+ enum ath10k_cal_mode {
+diff -ur a/drivers/net/wireless/ath/ath10k/htc.c b/drivers/net/wireless/ath/ath10k/htc.c
+--- a/drivers/net/wireless/ath/ath10k/htc.c
++++ b/drivers/net/wireless/ath/ath10k/htc.c
+@@ -558,10 +558,17 @@
+ 		complete(&htc->ctl_resp);
+ 		break;
+ 	case ATH10K_HTC_MSG_SEND_SUSPEND_COMPLETE:
++		clear_bit(ATH10K_FLAG_SUSPEND_NACKED, &ar->dev_flags);
++		htc->htc_ops.target_send_suspend_complete(ar);
++		break;
++	case ATH10K_HTC_MSG_NACK_SUSPEND:
++		ath10k_dbg(ar, ATH10K_DBG_BOOT, "htc suspend nack\n");
++		set_bit(ATH10K_FLAG_SUSPEND_NACKED, &ar->dev_flags);
+ 		htc->htc_ops.target_send_suspend_complete(ar);
+ 		break;
+ 	default:
+-		ath10k_warn(ar, "ignoring unsolicited htc ep0 event\n");
++		ath10k_warn(ar, "ignoring unsolicited htc ep0 event %u\n",
++			    __le16_to_cpu(msg->hdr.message_id));
+ 		break;
+ 	}
+ 
+diff -ur a/drivers/net/wireless/ath/ath10k/htc.h b/drivers/net/wireless/ath/ath10k/htc.h
+--- a/drivers/net/wireless/ath/ath10k/htc.h
++++ b/drivers/net/wireless/ath/ath10k/htc.h
+@@ -99,7 +99,8 @@
+ 	ATH10K_HTC_MSG_CONNECT_SERVICE_RESP_ID = 3,
+ 	ATH10K_HTC_MSG_SETUP_COMPLETE_ID       = 4,
+ 	ATH10K_HTC_MSG_SETUP_COMPLETE_EX_ID    = 5,
+-	ATH10K_HTC_MSG_SEND_SUSPEND_COMPLETE   = 6
++	ATH10K_HTC_MSG_SEND_SUSPEND_COMPLETE   = 6,
++	ATH10K_HTC_MSG_NACK_SUSPEND            = 7
+ };
+ 
+ enum ath10k_htc_version {
+diff -ur a/drivers/net/wireless/ath/ath10k/wow.c b/drivers/net/wireless/ath/ath10k/wow.c
+--- a/drivers/net/wireless/ath/ath10k/wow.c
++++ b/drivers/net/wireless/ath/ath10k/wow.c
+@@ -448,27 +448,48 @@
+ 	return 0;
+ }
+ 
++#define ATH10K_WOW_RETRY_NUM		3
++#define ATH10K_WOW_RETRY_WAIT_MS	200
++
++/*
++ * The firmware can refuse the suspend with an HTC NACK_SUSPEND, e.g. while it
++ * has frames pending for the host. Ask again a few times, as ath11k and
++ * Qualcomm's own driver do; this driver used to drop the NACK and wait out
++ * the 3 s timeout.
++ */
+ static int ath10k_wow_enable(struct ath10k *ar)
+ {
+-	int ret;
++	int i, ret;
+ 
+ 	lockdep_assert_held(&ar->conf_mutex);
+ 
+-	reinit_completion(&ar->target_suspend);
+-
+-	ret = ath10k_wmi_wow_enable(ar);
+-	if (ret) {
+-		ath10k_warn(ar, "failed to issue wow enable: %d\n", ret);
+-		return ret;
++	for (i = 0; i < ATH10K_WOW_RETRY_NUM; i++) {
++		reinit_completion(&ar->target_suspend);
++		clear_bit(ATH10K_FLAG_SUSPEND_NACKED, &ar->dev_flags);
++
++		ret = ath10k_wmi_wow_enable(ar);
++		if (ret) {
++			ath10k_warn(ar, "failed to issue wow enable: %d\n", ret);
++			return ret;
++		}
++
++		ret = wait_for_completion_timeout(&ar->target_suspend, 3 * HZ);
++		if (ret == 0) {
++			ath10k_warn(ar, "timed out while waiting for suspend completion\n");
++			return -ETIMEDOUT;
++		}
++
++		if (!test_bit(ATH10K_FLAG_SUSPEND_NACKED, &ar->dev_flags))
++			return 0;
++
++		ath10k_warn(ar, "firmware refused the suspend, retrying (try %d)\n",
++			    i + 1);
++		msleep(ATH10K_WOW_RETRY_WAIT_MS);
+ 	}
+ 
+-	ret = wait_for_completion_timeout(&ar->target_suspend, 3 * HZ);
+-	if (ret == 0) {
+-		ath10k_warn(ar, "timed out while waiting for suspend completion\n");
+-		return -ETIMEDOUT;
+-	}
++	ath10k_warn(ar, "firmware refused the suspend %d times\n", i);
+ 
+-	return 0;
++	return -EBUSY;
+ }
+ 
+ static int ath10k_wow_wakeup(struct ath10k *ar)
