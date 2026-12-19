@@ -54,6 +54,16 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     android.hardware.power-service.cityman
 
+# NFC (#15): NXP's pn8x HAL for the PN547 behind an AIDL service (nfc/Nfc.h), on /dev/pn54x
+# (the pn54x_i2c module); reader mode, host card emulation and MIFARE Classic
+PRODUCT_PACKAGES += \
+    android.hardware.nfc-service.cityman \
+    android.hardware.nfc.prebuilt.xml \
+    android.hardware.nfc.hce.prebuilt.xml \
+    com.nxp.mifare.prebuilt.xml \
+    libnfc-nci.conf.cityman \
+    libnfc-nxp.conf.cityman
+
 # Sensors on IIO (Live, #13): accelerometer and gyroscope (ICM-20x4x), magnetometer,
 # barometer, light and proximity
 PRODUCT_PACKAGES += \

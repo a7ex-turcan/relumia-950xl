@@ -9,4 +9,4 @@ inv_icm20x4x
 ak8975
 zpa2326_i2c
 tsl2772
-nxp-nci_i2c
+pn54x_i2c

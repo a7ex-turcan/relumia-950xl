@@ -1,0 +1,51 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Android's NFC HAL for the Lumia 950 XL's PN547 (#15): the AIDL service over NXP's pn8x HAL
+// (Nfc.h), its configuration, and the kernel's /dev/pn54x (the pn54x_i2c module).
+
+cc_binary {
+    name: "android.hardware.nfc-service.cityman",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.nfc-service.cityman.rc"],
+    vintf_fragments: ["android.hardware.nfc-service.cityman.xml"],
+    vendor: true,
+    srcs: [
+        "Nfc.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.nfc-V1-ndk",
+        "android.hardware.nfc@1.0",
+        "android.hardware.nfc@1.1",
+        "android.hardware.nfc@1.2",
+        "libbase",
+        "libbinder_ndk",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+        "nfc_nci_nxp",
+    ],
+    header_libs: ["libhardware_headers"],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}
+
+// NXP's HAL: the PN547C2 example, set to what this controller already holds (docs/log.md, 19 Dec)
+prebuilt_etc {
+    name: "libnfc-nxp.conf.cityman",
+    src: "libnfc-nxp.conf",
+    filename: "libnfc-nxp.conf",
+    vendor: true,
+}
+
+// Android's NFC stack (libnfc-nci)
+prebuilt_etc {
+    name: "libnfc-nci.conf.cityman",
+    src: "libnfc-nci.conf",
+    filename: "libnfc-nci.conf",
+    vendor: true,
+}

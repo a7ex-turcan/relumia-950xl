@@ -1,0 +1,61 @@
+From: relumia-950xl bring-up
+Subject: [PATCH] pn8x: the PN547C2 by NXP_NFC_CHIP, and its clock encoding
+
+The Lumia 950 XL's PN547C2 (#15) was taken for a PN80T: its CORE_INIT_RSP lists
+six RF interfaces, so offsetInitHwVersion (24) lands on the firmware's major
+number, and no case maps to the PN547C2 anyway. A chip named in libnfc-nxp.conf
+(NXP_NFC_CHIP, a tNFC_chipType) now wins over the detection.
+
+phNxpNciHal_set_clock() declared param_clock_src a second time inside the
+"not a PN553/PN557" branch, so the source (PLL << 3) was dropped: for any chip
+it wrote A003 = 0x01, and check_config_parameter(), which keeps the shift,
+then disagreed with it at every start. On this PN547 the HAL overwrote the
+clock setting Windows left (PLL at 19.2 MHz, 0x11) with 0x01 (Live, 19 Dec,
+docs/log.md).
+
+diff --git a/pn8x/halimpl/hal/phNxpNciHal.cc b/pn8x/halimpl/hal/phNxpNciHal.cc
+index db0e084..2c00abe 100644
+--- a/pn8x/halimpl/hal/phNxpNciHal.cc
++++ b/pn8x/halimpl/hal/phNxpNciHal.cc
+@@ -2794,8 +2794,11 @@ retrySetclock:
+     static uint8_t set_clock_cmd[] = {0x20, 0x02, 0x09, 0x02, 0xA0, 0x03,
+                                       0x01, 0x11, 0xA0, 0x04, 0x01, 0x01};
+     uint8_t param_clock_src = 0x00;
++    /* the source in bits 3-7 except on the PN553/PN557 (as check_config_parameter()
++       expects): a second declaration here used to drop it, and a PN547's PLL at
++       19.2 MHz (0x11) was written as 0x01 */
+     if ((nfcFL.chipType != pn553) && (nfcFL.chipType != pn557)) {
+-      uint8_t param_clock_src = CLK_SRC_PLL;
++      param_clock_src = CLK_SRC_PLL;
+       param_clock_src = param_clock_src << 3;
+     }
+ 
+diff --git a/pn8x/halimpl/utils/NxpNfcCapability.cpp b/pn8x/halimpl/utils/NxpNfcCapability.cpp
+index 720ed08..cffdc4a 100644
+--- a/pn8x/halimpl/utils/NxpNfcCapability.cpp
++++ b/pn8x/halimpl/utils/NxpNfcCapability.cpp
+@@ -17,6 +17,7 @@
+  ******************************************************************************/
+ #define LOG_TAG "NxpHal"
+ #include "NxpNfcCapability.h"
++#include <phNxpConfig.h>
+ #include <phNxpLog.h>
+ 
+ capability* capability::instance = NULL;
+@@ -33,6 +34,16 @@ capability* capability::getInstance() {
+ }
+ 
+ tNFC_chipType capability::getChipType(uint8_t* msg, uint16_t msg_len) {
++  /* A chip named in libnfc-nxp.conf (NXP_NFC_CHIP, a tNFC_chipType) wins: the
++     PN547C2 has no case below, and its CORE_INIT_RSP (fewer RF interfaces) is
++     shorter than offsetInitHwVersion assumes, which made it a PN80T. */
++  unsigned long num = 0;
++  if (GetNxpNumValue("NXP_NFC_CHIP", &num, sizeof(num)) && num > unknown &&
++      num <= pn81T) {
++    chipType = (tNFC_chipType)num;
++    ALOGD("%s Product : %s (NXP_NFC_CHIP)", __func__, product[chipType]);
++    return chipType;
++  }
+   if ((msg != NULL) && (msg_len != 0)) {
+     uint16_t offsetHwVersion = 0;
+     uint16_t offsetFwVersion = 0;

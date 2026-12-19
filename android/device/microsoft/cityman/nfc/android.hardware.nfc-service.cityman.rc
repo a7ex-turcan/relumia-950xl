@@ -1,0 +1,5 @@
+# Android's NFC HAL for the PN547 (#15): Nfc.h
+service vendor.nfc_hal_service /vendor/bin/hw/android.hardware.nfc-service.cityman
+    class hal
+    user nfc
+    group nfc

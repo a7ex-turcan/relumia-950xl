@@ -59,6 +59,11 @@ on post-fs
     start cityman_btaddr
     trigger start_all_remoteproc
 
+on post-fs-data
+    # NFC (#15): NXP's HAL keeps its config state here (nfc/Nfc.h)
+    mkdir /data/vendor/nfc 0770 nfc nfc
+    mkdir /data/vendor/nfc/param 0770 nfc nfc
+
 on boot
     # Cpusets for the 4+4 big.LITTLE (#9): CPUs 0-3 are the A53s, 4-7 the A57s. init.rc gives
     # every set all eight; background work (dex2oat, sync, jobs) then competes with the app on

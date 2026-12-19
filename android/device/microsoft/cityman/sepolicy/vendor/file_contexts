@@ -4,3 +4,8 @@
 # The power HAL (power/Power.h): the AOSP domain for it. SELinux is permissive here (#8), so its
 # writes to cpufreq and the cpu cgroup are not given rules yet
 /vendor/bin/hw/android\.hardware\.power-service\.cityman    u:object_r:hal_power_default_exec:s0
+
+# NFC (#15): the PN547's device (the pn54x_i2c module) and its HAL (nfc/Nfc.h), in AOSP's domain;
+# /data/vendor/nfc keeps the default vendor_data_file
+/dev/pn54x                                                  u:object_r:nfc_device:s0
+/vendor/bin/hw/android\.hardware\.nfc-service\.cityman      u:object_r:hal_nfc_default_exec:s0
