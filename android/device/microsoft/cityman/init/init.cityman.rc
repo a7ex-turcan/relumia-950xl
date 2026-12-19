@@ -57,6 +57,8 @@ on post-fs
     start cityman_wlan
     # Bluetooth (#12): hci0 needs a public address before the HAL can open it (cityman-btaddr.c)
     start cityman_btaddr
+    # The loudspeaker (#14): the ADSP, its audio services and the card, before the audio HAL starts
+    start cityman_audio
     trigger start_all_remoteproc
 
 on post-fs-data
@@ -217,6 +219,14 @@ service cityman_btaddr /vendor/bin/cityman-btaddr
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
 
+# Boots the ADSP and brings the sound card up (#14): started at post-fs, above. Its guard state is
+# /metadata/cityman/audio-state (see the script)
+service cityman_audio /vendor/bin/cityman-audio.sh
+    user root
+    group root audio
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
 # Powers the Wi-Fi chip at 30 s of uptime (#12): started at post-fs, above
 service cityman_wlan /vendor/bin/cityman-wlan.sh
     user root

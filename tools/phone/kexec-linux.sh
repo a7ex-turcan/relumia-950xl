@@ -6,6 +6,8 @@
 #   sh kexec-linux.sh go [args]     load, then hand over as kexec-android.sh go does: the charger back
 #                                   to the firmware's 500 mA, the PMIC watchdog re-armed at 127 s, kexec -e
 # e.g. sh kexec-linux.sh go cityman.boot=android   (its initramfs then boots LineageOS from XBOOTLDR)
+# INITRD=/linux/<cpio> (a path inside /tmp/alt) passes an initramfs, for an Image without one built in,
+# e.g. LineageOS's kernel (out/android-kernel/Image) with the shell's initramfs-shell.cpio.
 # The new kernel gets this one's DT (/sys/firmware/fdt), and a new DT cannot be RAM-tested this way:
 # kexec-tools uses kexec_file_load, which on arm64 always hands on the running DT and ignores --dtb,
 # and the kexec_load syscall (-c, which takes --dtb) did not boot here: the phone reset (POFF 0x02),
@@ -22,7 +24,9 @@ for m in msm ath10k_pci; do grep -q "^$m " /proc/modules && die "$m is loaded: r
 CMD="$(cat /proc/cmdline) $*"
 echo "kernel  $(sha256sum $K | cut -c1-16) $(wc -c < $K) B"
 echo "cmdline $CMD"
-sh /tmp/t/alt.sh kexec -l /linux/Image --command-line="$CMD" || die "kexec -l failed"
+[ -z "$INITRD" ] || [ -s "/tmp/alt$INITRD" ] || die "/tmp/alt$INITRD missing"
+echo "initrd  ${INITRD:-built in}"
+sh /tmp/t/alt.sh kexec -l /linux/Image ${INITRD:+--initrd=$INITRD} --command-line="$CMD" || die "kexec -l failed"
 [ "$(cat /sys/kernel/kexec_loaded)" = 1 ] || die "not loaded"
 echo "loaded"
 [ "$MODE" = go ] || exit 0

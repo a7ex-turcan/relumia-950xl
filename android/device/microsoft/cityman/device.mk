@@ -35,6 +35,7 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 
 # Init, fstab
 PRODUCT_PACKAGES += \
+    cityman-audio.sh \
     cityman-prof.sh \
     cityman-root.sh \
     cityman-usb-heal.sh \
@@ -63,6 +64,17 @@ PRODUCT_PACKAGES += \
     com.nxp.mifare.prebuilt.xml \
     libnfc-nci.conf.cityman \
     libnfc-nxp.conf.cityman
+
+# The loudspeaker (#14): cityman-audio.sh boots the ADSP and the card and routes PCM device 0
+# (MultiMedia1, the mainline audio HAL's hw:0,0) to the amp with tinymix. The HAL must not touch
+# the mixer: with no UCM profile for the card, its mixer init turns every switch on and every
+# volume to 100 %, which set the amp to +24 dB (no speaker protection runs yet) and routed
+# MultiMedia1 to ports this ADSP lacks, so no stream could start (19 Dec)
+PRODUCT_PACKAGES += \
+    tinymix.vendor
+
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.audio.mainline.mixer.init=false
 
 # Sensors on IIO (Live, #13): accelerometer and gyroscope (ICM-20x4x), magnetometer,
 # barometer, light and proximity

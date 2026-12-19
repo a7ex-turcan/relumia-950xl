@@ -4,6 +4,11 @@
 # KARGS=cma=...), keep the next boot in the shell (boot-shell-once on XBOOTLDR), wait for the new
 # kernel, run session-up.sh on it and restart the kernel log stream's phone side (port 5555, for
 # tools/kmsg_stream.py). Run from the repository root in Git Bash.
+# INITRD=<cpio on the PC> passes an initramfs to an Image without one built in, e.g.
+#   INITRD=out/android-kernel/initramfs-shell.cpio bash tools/phone/kexec-up.sh out/android-kernel/Image
+# (LineageOS's kernel with the shell's userspace; session-up.sh's modules then do not load into it:
+# its pm8916_wdt is built in, so start the feeder by hand, `setsid watchdog -T 60 -t 5 /dev/watchdog1 &`,
+# and take the other modules from out/android-kernel/modules).
 # A reset afterwards brings the boot menu's default (LineageOS) back; nothing on the eMMC changes
 # but the boot-shell-once flag.
 set -euo pipefail
@@ -18,10 +23,12 @@ if ! SH 'ls /tmp/alt/sbin/kexec /tmp/alt/usr/sbin/kexec 2>/dev/null' | grep -q k
 	SH 'mkdir -p /tmp/alt/linux && cd /tmp/alt && tar xzf /tmp/alpine-tools-arm64.tar.gz && rm /tmp/alpine-tools-arm64.tar.gz && echo unpacked' | tail -1
 fi
 P "$IMG" /tmp/alt/linux
+KI=""
+if [ -n "${INITRD:-}" ]; then P "$INITRD" /tmp/alt/linux; KI="INITRD=/linux/$(basename "$INITRD")"; fi
 P tools/phone/kexec-linux.sh tools/phone/alt.sh /tmp/t
 SH 'P=$(grep -lx PARTNAME=xbootldr /sys/class/block/mmcblk1p*/uevent | head -1); P=/dev/$(basename $(dirname $P)); mkdir -p /mnt/xbl; mount -t vfat -o rw,noatime $P /mnt/xbl && touch /mnt/xbl/cityman/boot-shell-once && sync && umount /mnt/xbl && echo boot-shell-once set' | tail -1
-SH "sh /tmp/t/kexec-linux.sh load ${KARGS:-} 2>&1 | tail -1" | tail -1
-SH "setsid sh /tmp/t/kexec-linux.sh go ${KARGS:-} > /dev/null 2>&1 < /dev/null & echo going" | tail -1
+SH "$KI sh /tmp/t/kexec-linux.sh load ${KARGS:-} 2>&1 | tail -1" | tail -1
+SH "$KI setsid sh /tmp/t/kexec-linux.sh go ${KARGS:-} > /dev/null 2>&1 < /dev/null & echo going" | tail -1
 for i in $(seq 1 60); do
 	ping -n 3 -w 1000 127.0.0.1 >/dev/null
 	if T=8 SH 'uname -v' 2>/dev/null | grep -q "^$want "; then echo "kexec-up: on $want at $(date +%T)"; break; fi

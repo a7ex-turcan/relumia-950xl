@@ -46,3 +46,9 @@ sh_binary {
     src: "cityman-wlan.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-audio.sh",
+    src: "cityman-audio.sh",
+    vendor: true,
+}
