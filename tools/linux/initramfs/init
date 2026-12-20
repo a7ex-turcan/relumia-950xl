@@ -94,10 +94,24 @@ boot_android() {
         [ -s $A/$f ] || { umount $X; ANDROID_MSG="no $f in /cityman/android"; return 1; }
     done
     CMD="$(cat $A/cmdline.txt) oops=panic"
+    # The PMIC watchdog across the jump (20 Dec: a boot hung somewhere after this point, with no
+    # USB and a dark screen, for 1.5 h): pm8916_wdt (in this initramfs, built with this kernel) and
+    # a feeder at its 127 s maximum. kexec leaves the PMIC counting (the driver has no shutdown
+    # hook); Android's kernel (pm8916_wdt built in) finds it running and feeds it until its
+    # cityman-wdfeed opens it, at most watchdog.open_timeout s. So a hang from here on ends in a
+    # PMIC bite (POFF1 0x04), and the next boot stays in the shell.
+    WDP=""
+    if insmod /lib/modules/pm8916_wdt.ko 2>/dev/null && [ -c /dev/watchdog1 ]; then
+        watchdog -F -T 127 -t 5 /dev/watchdog1 & WDP=$!
+    fi
     echo "LineageOS: kexec from $XD (poff ${R:-?})"
-    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
+    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, PMIC watchdog $([ -n "$WDP" ] && echo armed || echo "not armed"), up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
     cityman-kexec $A/Image $A/ramdisk.img "$CMD"
     umount $X
+    # still here, so no jump: disarm it (SIGTERM is the feeder's magic close) and unload it, so the
+    # shell's session-up arms its own
+    [ -n "$WDP" ] && kill $WDP && sleep 1
+    rmmod pm8916_wdt 2>/dev/null
     ANDROID_MSG="cityman-kexec failed"; return 1
 }
 # Every boot appends the PM8994's reset registers to XBOOTLDR's /cityman/resets.log (#9, 17 Dec:

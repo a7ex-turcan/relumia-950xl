@@ -1,0 +1,108 @@
+watchdog: pm8916: bring-up: bite if a restart hangs
+
+A restart on the Lumia 950 XL goes through the PSCI SYSTEM_RESET call, which can hang in TZ
+(the reason for the bite on panic). Nothing in Android keeps this watchdog running, so a hung
+reset would leave the phone dark and off USB until someone held the power key.
+
+Register a restart handler ahead of PSCI's that arms the PMIC watchdog to bite in 5 s,
+running or not: a working reset wins, a hung one gets a PMIC hard reset (POFF_REASON1 0x04).
+bite_on_restart=0 turns it off; restart_test_hang=1 hangs in the handler after arming, to
+check the bite.
+
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -6,6 +6,7 @@
+ #include <linux/of.h>
+ #include <linux/panic_notifier.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/watchdog.h>
+@@ -42,6 +43,7 @@
+ 	struct watchdog_device wdev;
+ 	u32 baseaddr;
+ 	struct notifier_block panic_nb;
++	struct notifier_block restart_nb;
+ };
+ 
+ static int pm8916_wdt_start(struct watchdog_device *wdev)
+@@ -170,6 +172,58 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++/*
++ * Bring-up aid (cityman, not for upstream): the same hazard as at a panic, for a plain restart.
++ * The PSCI SYSTEM_RESET call can hang in TZ, and Android does not keep this watchdog running,
++ * so a hung reset would leave the phone dark and off USB until someone held the power key.
++ * Just before PSCI's restart handler (priority 129), arm the watchdog to bite in
++ * PM8916_WDT_RESTART_TIMEOUT seconds, running or not: a working reset wins that race, a hung
++ * one gets a PMIC hard reset (PON POFF_REASON1 0x04, after which the Linux shell's initramfs
++ * boots the shell once). restart_test_hang=1 spins here after arming instead of going on to
++ * PSCI, to see the bite.
++ */
++#define PM8916_WDT_RESTART_TIMEOUT	5
++
++static bool bite_on_restart = true;
++module_param(bite_on_restart, bool, 0644);
++MODULE_PARM_DESC(bite_on_restart, "On restart, arm the watchdog to bite in 5 s in case the reset hangs (bring-up aid)");
++static bool restart_test_hang;
++module_param(restart_test_hang, bool, 0644);
++MODULE_PARM_DESC(restart_test_hang, "Test: after arming the bite, hang in the restart handler");
++
++static int pm8916_wdt_restart(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct pm8916_wdt *wdt = container_of(nb, struct pm8916_wdt, restart_nb);
++
++	if (!bite_on_restart)
++		return NOTIFY_DONE;
++
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_TIMER, 0);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S1_TIMER,
++		     PM8916_WDT_RESTART_TIMEOUT);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_CTL, RESET_TYPE_HARD);
++	regmap_update_bits(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_S2_CTL2,
++			   S2_RESET_EN_BIT, S2_RESET_EN_BIT);
++	regmap_write(wdt->regmap, wdt->baseaddr + PON_PMIC_WD_RESET_PET, WATCHDOG_PET_BIT);
++	pr_emerg("pm8916_wdt: restart, PMIC watchdog bites in %d s unless the reset comes first\n",
++		 PM8916_WDT_RESTART_TIMEOUT);
++
++	if (restart_test_hang) {
++		pr_emerg("pm8916_wdt: restart_test_hang: not going on to the reset\n");
++		for (;;)
++			cpu_relax();
++	}
++
++	return NOTIFY_DONE;
++}
++
++static void pm8916_wdt_restart_unregister(void *data)
++{
++	struct pm8916_wdt *wdt = data;
++
++	unregister_restart_handler(&wdt->restart_nb);
++}
++
+ static void pm8916_wdt_panic_unregister(void *data)
+ {
+ 	struct pm8916_wdt *wdt = data;
+@@ -278,8 +332,18 @@
+ 	wdt->panic_nb.notifier_call = pm8916_wdt_panic;
+ 	wdt->panic_nb.priority = INT_MAX;
+ 	atomic_notifier_chain_register(&panic_notifier_list, &wdt->panic_nb);
++	err = devm_add_action_or_reset(dev, pm8916_wdt_panic_unregister, wdt);
++	if (err)
++		return err;
++
++	/* Ahead of PSCI's restart handler (129) */
++	wdt->restart_nb.notifier_call = pm8916_wdt_restart;
++	wdt->restart_nb.priority = 200;
++	err = register_restart_handler(&wdt->restart_nb);
++	if (err)
++		return err;
+ 
+-	return devm_add_action_or_reset(dev, pm8916_wdt_panic_unregister, wdt);
++	return devm_add_action_or_reset(dev, pm8916_wdt_restart_unregister, wdt);
+ }
+ 
+ /*
