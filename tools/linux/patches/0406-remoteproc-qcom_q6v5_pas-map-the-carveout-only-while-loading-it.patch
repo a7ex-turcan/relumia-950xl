@@ -1,0 +1,64 @@
+remoteproc: qcom_q6v5_pas: map the carveout only while loading it (#44)
+
+The PAS driver maps the whole carveout write-combine (Normal NC) at probe and keeps
+the mapping for good. TrustZone locks the carveout away from the OS when it
+authenticates the image, and on MSM8994 (the Lumia 950 XL's Windows-era TrustZone)
+an OS access to a locked region is an MPU violation that resets the SoC (PON POFF
+0x02). A mapping of Normal memory may be read speculatively at any time, so a
+lingering mapping of a locked carveout is a reset waiting to happen; Qualcomm's
+downstream PIL mapped each segment only while copying it. Booting the ADSP reset this
+phone at random: within ~50 ms of auth_and_reset, more often under memory load.
+
+Upstream review has the same change for newer SoCs (Mukesh Ojha, "remoteproc: qcom:
+pas: Map/unmap subsystem region before auth_and_reset", v1 March 2026 to v5 July
+2026): where no hypervisor stage-2 table hides the region, the OS must unmap it.
+
+Map the carveout in start(), copy the segments, make the writes complete (mb()),
+and unmap it (vunmap flushes the TLB) before auth_and_reset; da_to_va() returns
+NULL while it is unmapped.
+
+--- a/drivers/remoteproc/qcom_q6v5_pas.c
++++ b/drivers/remoteproc/qcom_q6v5_pas.c
+@@ -309,9 +309,19 @@
+ 	if (ret)
+ 		goto disable_px_supply;
+ 
++	pas->mem_region = ioremap_wc(pas->mem_phys, pas->mem_size);
++	if (!pas->mem_region) {
++		ret = -EBUSY;
++		goto release_pas_metadata;
++	}
+ 	ret = qcom_mdt_load_no_init(pas->dev, pas->firmware, rproc->firmware, pas->pas_id,
+ 				    pas->mem_region, pas->mem_phys, pas->mem_size,
+ 				    &pas->mem_reloc);
++	/* the writes land before TrustZone locks the region, and no mapping of it is left */
++	mb();
++	iounmap(pas->mem_region);
++	pas->mem_region = NULL;
++	mb();
+ 	if (ret)
+ 		goto release_pas_metadata;
+ 
+@@ -423,7 +433,7 @@
+ 	if (is_iomem)
+ 		*is_iomem = true;
+ 
+-	return pas->mem_region + offset;
++	return pas->mem_region ? pas->mem_region + offset : NULL;
+ }
+ 
+ static unsigned long qcom_pas_panic(struct rproc *rproc)
+@@ -564,13 +574,6 @@
+ 
+ 	pas->mem_phys = pas->mem_reloc = rmem->base;
+ 	pas->mem_size = rmem->size;
+-	pas->mem_region = devm_ioremap_wc(pas->dev, pas->mem_phys, pas->mem_size);
+-	if (!pas->mem_region) {
+-		dev_err(pas->dev, "unable to map memory region: %pa+%zx\n",
+-			&rmem->base, pas->mem_size);
+-		return -EBUSY;
+-	}
+-
+ 	if (!pas->dtb_pas_id)
+ 		return 0;
+ 
