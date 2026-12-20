@@ -52,8 +52,10 @@ sleep 2
 #  - XBOOTLDR holds /cityman/boot-shell-once (removed here);
 #  - the last reset was a PMIC watchdog bite (PON POFF_REASON1 0x04: a panic or a hang), so a
 #    crashing Android cannot loop;
+#  - the battery is below ANDROID_MIN_PCT (#45: at low charge Android's own boot resets in a loop);
 #  - anything is missing or fails.
 ANDROID_MSG=""
+ANDROID_MIN_PCT=25
 part_dev() {
     for U in /sys/class/block/mmcblk*p*/uevent; do
         grep -qx "PARTNAME=$1" "$U" 2>/dev/null || continue
@@ -90,6 +92,21 @@ boot_android() {
     mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
     R=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x80c)) count=1 2>/dev/null | cut -d' ' -f2)
     if [ "$R" = 04 ]; then umount $X; ANDROID_MSG="last reset was a PMIC watchdog bite"; return 1; fi
+    # Too little charge for Android's boot (#45, 20 Dec: at 15 % and 20 % on the PC's port, Android
+    # reset within ~10 s of its start, over and over, until the battery was flat): stay in the
+    # shell, which boots lighter and keeps USB. The fuel gauge's MONOTONIC_SOC, read only, through
+    # this kernel's qcom_pmi8994_fg.ko, unloaded again so that session-up loads its own.
+    if [ -f /lib/modules/qcom_pmi8994_fg.ko ] && insmod /lib/modules/qcom_pmi8994_fg.ko 2>/dev/null; then
+        C=""
+        for i in 1 2 3 4 5; do
+            C=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null) && [ -n "$C" ] && break
+            sleep 1
+        done
+        rmmod qcom_pmi8994_fg 2>/dev/null
+        if [ -n "$C" ] && [ "$C" -lt $ANDROID_MIN_PCT ] 2>/dev/null; then
+            umount $X; ANDROID_MSG="battery at $C % (LineageOS needs $ANDROID_MIN_PCT %)"; return 1
+        fi
+    fi
     for f in Image ramdisk.img cmdline.txt; do
         [ -s $A/$f ] || { umount $X; ANDROID_MSG="no $f in /cityman/android"; return 1; }
     done

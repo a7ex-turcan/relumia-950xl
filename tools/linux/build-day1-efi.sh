@@ -155,6 +155,17 @@ if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
 		cp "$KM"/*.ko "$OUT/modules/"; rm -rf "$KM"
 	done
 	ls -l "$OUT/modules"
+	# Modules the shell's initramfs loads itself (init): the fuel gauge, for the battery check before
+	# LineageOS (#45). The cpio again with this build's modules, and the kernel linked again around it
+	INITRAMFS_MODULES="qcom_pmi8994_fg.ko"
+	if [ "${ANDROID:-0}" != 1 ]; then
+		echo "=== 3b2. $INITRAMFS_MODULES into the initramfs, kernel linked again ==="
+		mkdir -p "$INITRAMFS_DIR/lib/modules"
+		for m in $INITRAMFS_MODULES; do cp "$OUT/modules/$m" "$INITRAMFS_DIR/lib/modules/"; done
+		(cd "$INITRAMFS_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null) > "$BUILD/initramfs.cpio"
+		ls -lh "$BUILD/initramfs.cpio"
+		make -C "$SRC" O="$BUILD/kbuild" -j"$JOBS" vmlinuz.efi
+	fi
 fi
 
 echo "=== 3c. DT overlays for RAM-only tests (tools/linux/dtso/*.dtso -> $OUT/dtbo) ==="

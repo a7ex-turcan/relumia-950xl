@@ -71,11 +71,32 @@ done
 say() { echo "<5>cityman-usb: $*" > /dev/kmsg; }
 uptime_s() { read up _ < /proc/uptime; up=${up%.*}; }
 kids() { for c in $(pgrep -P $1); do echo $c; kids $c; done; }
-# A USB host on VBUS: the charger sees one (SDP/CDP), not a wall charger (DCP)
+# A USB host on VBUS: the charger sees one (SDP/CDP), not a wall charger (DCP). This phone's D+/D-
+# are dead, so the charger's detection can end in "other", which the battery driver reports as DCP
+# (#38, 20 Dec 10:40: on the PC's port, adb for a few seconds, then no USB, no wakelock and no
+# fall-back). So in a VBUS session where the gadget was configured and the dwc3 core took 8 or more
+# interrupts (a host enumerating it; a wall charger never does, and a stale "configured" brings no
+# interrupts) the port counts as a host until VBUS goes away, whatever the detection said.
+hostseen=0
+vbase=0
 host_now() {
 	host=0
 	if [ "$(cat $U/online 2>/dev/null)" = 1 ]; then
-		case "$(cat $U/usb_type 2>/dev/null)" in *"[DCP]"*) ;; *) host=1 ;; esac
+		case "$(cat $U/usb_type 2>/dev/null)" in
+		*"[DCP]"*)
+			hirq=$(dwc3_irqs)
+			if [ $hostseen = 0 ] && [ "$(cat $STATE 2>/dev/null)" = configured ] &&
+				[ $((${hirq:-0} - vbase)) -ge 8 ]; then
+				hostseen=1
+				say "a host on a port the charger calls DCP (configured, $((${hirq:-0} - vbase)) dwc3 interrupts)"
+			fi
+			host=$hostseen ;;
+		*) host=1 ;;
+		esac
+	else
+		hostseen=0
+		hirq=$(dwc3_irqs)
+		vbase=${hirq:-0}
 	fi
 }
 
