@@ -2,7 +2,7 @@
 
 Goal: an always-on display in LineageOS that uses the panel's own low-power mode, the way Windows 10 Mobile's Glance screen did, not just a dim full-power screen.
 
-Status (21 Dec): Windows' Glance sequence is decoded (below). Nothing has been tried on the phone yet.
+Status (21 Dec): Windows' Glance sequence is decoded, and its pieces were tried by hand in the Linux shell (see [Live results](#live-results-21-dec)). The panel has two 8-colour modes and partial mode. Its low-power mode does not save power without Windows' display-supply switch, which has not been tried.
 
 ## What Android needs (from the Lumia 830)
 
@@ -54,7 +54,7 @@ Arguments: the first and last row of the band to light (here `0x300`–`0x4ff`, 
 | `53 26`, or `53 27` below half brightness | write control display: `0x20` BCTRL + `0x04` BL + `0x02`, and `0x01` when dim |
 | `29` | display on |
 
-Bits `0x02` and `0x01` of `53` are reserved in MIPI DCS. On this panel they must be Samsung's low-power (AOD) switch, since nothing else in the sequence changes the mode; `0x01` probably selects its lower-power level. That is a hypothesis for the live probe to test.
+Bits `0x02` and `0x01` of `53` are reserved in MIPI DCS. On this panel they are Samsung's low-power mode: 8 colours at a fixed, dim luminance (*Live*, below).
 
 Windows does **not** use the 8-colour idle mode (`39`) on Sergej. The builder sends `39` only when a panel property (offset `0x84`) is 1. Sergej's is 3; Duke's sequence has the `39`.
 
@@ -89,9 +89,44 @@ A PMIC record carries a `PmSetPmicConfig` bit mask for the PMI8994's LAB/IBB, th
 
 During Glance, Windows stops the IBB (ELVSS) from following the panel's SWIRE pulses, which probably keeps the voltage fixed while the panel is in its low-power mode. These are PMIC writes: they need the owner's OK, and the first live probe goes without them.
 
+## Live results (21 Dec)
+
+Tried by hand in the Linux shell (`docs/log.md`, 21 Dec 13:35). `tools/phone/kmod/dcs_send` sends DCS commands through the panel driver's own DSI devices and reads registers back:
+
+```sh
+insmod /tmp/t/dcs.ko cmds=30,02,00,05,ff/12/53,27 reads=0x0a,0x54   # partial rows 0x200-0x5ff, low-power bits
+insmod /tmp/t/dcs.ko cmds=13/38/53,20                                # back to normal
+```
+
+Test image: colour bars and gray/R/G/B ramps.
+
+| Mode | What the panel shows | `0A` |
+|---|---|---|
+| normal | the image | `9C` |
+| partial (`12`, `30` + rows) | only the rows asked for; the rest black | `B4` |
+| `53 26` | **8 colours** (each channel on/off at 50 %), at a fixed, dim luminance | `B4` (with partial) |
+| `53 27` | the same, slightly dimmer | |
+| `39` (idle) | **8 colours** at the normal brightness | `F4` (with partial) |
+
+So the "lower-bit mode" exists on this panel twice: DCS idle mode and Samsung's low-power bits. Windows uses the second.
+
+Screen power, as a change in the battery's charge current at a fixed 1200 mA input. The draw is the difference from normal; higher charge current means a lower draw:
+
+| Black frame | Charge current | Draw vs normal |
+|---|---|---|
+| normal | +717 … +742 mA (5 runs) | – |
+| `39` idle | +726 mA | the same |
+| display off (`28`) | +737 mA | the same |
+| `53 27` | +686 mA | ~40 mA more |
+| `53 26` | +660, +688, +689 mA | **~30–60 mA more** |
+
+- On this AMOLED, a black screen in normal mode costs no more than display off. An always-on display can use normal mode: it pays only for the lit pixels, plus whatever keeps the SoC awake.
+- In command mode, msm sends a frame only when the content changes. Between minute updates the panel refreshes itself from its own memory.
+- The low-power bits cost *more* with the display supply in its normal state. Windows switched that supply on Glance entry (IBB SWIRE control off, short-circuit protection on). Trying that needs PMI8994 LAB/IBB register writes, so the owner's OK.
+
 ## Plan
 
 1. ~~Decode Windows' Glance sequence.~~ Done 21 Dec.
-2. Live probe in the Linux shell: send the entry and exit sequences by hand (a small module through the panel driver's DSI devices), check the panel with the camera, and measure the battery current against the normal screen at the same brightness.
+2. ~~Live probe in the Linux shell.~~ Done 21 Dec: both 8-colour modes and partial mode work; the low-power bits cost power without the supply switch.
 3. Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %. Doze can suspend the phone, so test only with the owner present (CLAUDE.md, #36).
-4. Hook the panel's low-power mode into Android's DOZE state: a panel driver path, plus drm_hwcomposer or a vendor service to switch it.
+4. Hook the panel's low-power mode into Android's DOZE state: a panel driver path, plus drm_hwcomposer or a vendor service to switch it. For DOZE_SUSPEND (the SoC asleep, the panel showing), the display must stay on through a system suspend; today msm's suspend disables the CRTC and the panel driver sends display off and sleep in.
