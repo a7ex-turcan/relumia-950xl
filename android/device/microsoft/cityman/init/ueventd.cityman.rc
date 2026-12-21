@@ -2,6 +2,8 @@
 
 # backlight (msm DRM's DSI backlight)
 /sys/class/backlight/*  brightness  0664  system  system
+# the panel's low-power mode switch (#49, kernel patch 0045), for drm_hwcomposer (user system)
+/sys/devices/platform/soc@0/*.display-subsystem/*.dsi/*.dsi.0  lpm  0664  system  graphics
 
 # NFC (#15): the PN547 for NXP's HAL (the pn54x_i2c module)
 /dev/pn54x               0660  nfc     nfc

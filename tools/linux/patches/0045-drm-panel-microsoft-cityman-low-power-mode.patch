@@ -9,7 +9,9 @@ Glance state (the IBB off, and the LAB with it: the panel powers itself),
 brightness, WRITE_CONTROL_DISPLAY 0x26 or 0x27 (Samsung's low-power bits,
 8 colours at one of two fixed dim levels), display on. 0 sends Windows'
 exit and puts the supplies back first. Brightness changes in the mode pick
-0x26 from half brightness up, as Windows does.
+0x26 from half brightness up, as Windows does. While the panel is off a
+write only records the request, and prepare applies it: a suspend in doze
+(msm turns the panel off and on) comes back in the low-power mode.
 
 The PMIC comes from "microsoft,lab-ibb" (a phandle to PMI8994 SID 3). The
 mode is offered only when its LAB and IBB read as Windows has them (types
@@ -67,7 +69,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  
  #include <video/mipi_display.h>
  
-@@ -31,10 +42,31 @@
+@@ -31,10 +42,32 @@
  #define CITYMAN_ID3_SERGEJ	0xdc
  #define CITYMAN_ID3_DUKE	0xdd
  
@@ -95,11 +97,12 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
 +	struct regmap *pmic;	/* the LAB/IBB's PMIC; NULL: no low-power mode */
 +	struct mutex lock;	/* on, lpm and the commands that change the panel's mode */
 +	bool on;		/* between prepare and unprepare: the links take commands */
-+	bool lpm;		/* in the low-power mode */
++	bool lpm;		/* the low-power mode asked for (sysfs), kept while the panel is off */
++	bool lpm_on;		/* the panel in the low-power mode, its supplies off */
  	u8 id[3];
  	bool id_read;
  };
-@@ -124,24 +156,152 @@
+@@ -124,24 +157,155 @@
  	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
  }
  
@@ -151,7 +154,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
 +	int ret;
 +
 +	ret = cityman_dcs_write(ctx, bl, sizeof(bl));
-+	if (ret || !ctx->lpm)
++	if (ret || !ctx->lpm_on)
 +		return ret;
 +
 +	return cityman_dcs_write(ctx, ctrl, sizeof(ctrl));
@@ -187,7 +190,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
 +		cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
 +		return ret;
 +	}
-+	ctx->lpm = true;
++	ctx->lpm_on = true;
 +	cityman_send_brightness(ctx);
 +
 +	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
@@ -201,7 +204,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
 +	ret = cityman_labibb_glance(ctx, false);
 +	if (ret)
 +		return ret;
-+	ctx->lpm = false;
++	ctx->lpm_on = false;
 +
 +	cityman_write_seq(ctx, MIPI_DCS_NOP);
 +	msleep(1);
@@ -225,11 +228,14 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  	if (!ctx->id_read)
  		cityman_read_id(ctx);
 +	/* an unprepare that could not give the supplies back */
-+	if (ctx->lpm && !cityman_labibb_glance(ctx, false))
-+		ctx->lpm = false;
++	if (ctx->lpm_on && !cityman_labibb_glance(ctx, false))
++		ctx->lpm_on = false;
 +
 +	ret = cityman_on(ctx);
 +	ctx->on = !ret;
++	/* the low-power mode asked for, also across a suspend in it (msm turns the panel off) */
++	if (ctx->on && ctx->lpm && cityman_lpm_enter(ctx))
++		dev_warn(&ctx->dsi[0]->dev, "entering the low-power mode failed\n");
 +	mutex_unlock(&ctx->lock);
  
 -	return cityman_on(ctx);
@@ -242,9 +248,9 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  
 +	mutex_lock(&ctx->lock);
 +	ctx->on = false;
-+	/* the next prepare's init clears the low-power bits; the supplies go back first */
-+	if (ctx->lpm && !cityman_labibb_glance(ctx, false))
-+		ctx->lpm = false;
++	/* the supplies go back first; the next prepare's init clears the low-power bits */
++	if (ctx->lpm_on && !cityman_labibb_glance(ctx, false))
++		ctx->lpm_on = false;
  	cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_OFF);
  	msleep(33);
  	cityman_write_seq(ctx, MIPI_DCS_ENTER_SLEEP_MODE);
@@ -253,7 +259,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  
  	return 0;
  }
-@@ -195,12 +355,14 @@
+@@ -195,12 +359,14 @@
  static int cityman_bl_update_status(struct backlight_device *bl)
  {
  	struct cityman_panel *ctx = bl_get_data(bl);
@@ -272,11 +278,14 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  }
  
  static const struct backlight_ops cityman_bl_ops = {
-@@ -208,6 +370,97 @@
+@@ -208,6 +374,107 @@
  	.options = BL_CORE_SUSPENDRESUME,
  };
  
-+/* lpm: 1 puts the lit panel in the low-power mode, 0 takes it back to normal mode */
++/*
++ * lpm: 1 asks for the low-power mode, 0 for normal mode. While the panel is off only the request
++ * changes, and the next prepare applies it.
++ */
 +static ssize_t lpm_show(struct device *dev, struct device_attribute *attr, char *buf)
 +{
 +	struct cityman_panel *ctx = dev_get_drvdata(dev);
@@ -296,10 +305,17 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
 +		return ret;
 +
 +	mutex_lock(&ctx->lock);
-+	if (!ctx->on)
-+		ret = -EBUSY;
-+	else if (lpm != ctx->lpm)
-+		ret = lpm ? cityman_lpm_enter(ctx) : cityman_lpm_exit(ctx);
++	if (lpm && !ctx->pmic) {
++		ret = -ENODEV;
++	} else if (lpm && ctx->id_read && ctx->id[2] == CITYMAN_ID3_DUKE) {
++		ret = -EOPNOTSUPP;
++	} else {
++		ctx->lpm = lpm;
++		if (ctx->on && lpm != ctx->lpm_on)
++			ret = lpm ? cityman_lpm_enter(ctx) : cityman_lpm_exit(ctx);
++		if (ret)
++			ctx->lpm = ctx->lpm_on;
++	}
 +	mutex_unlock(&ctx->lock);
 +
 +	return ret ? ret : count;
@@ -370,7 +386,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  static int cityman_probe(struct mipi_dsi_device *dsi)
  {
  	const struct mipi_dsi_device_info info = {
-@@ -229,6 +482,12 @@
+@@ -229,6 +496,12 @@
  	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
  	if (!ctx)
  		return -ENOMEM;
@@ -383,18 +399,18 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  
  	/* the right half: the DSI1 host behind the panel's port@1 */
  	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
-@@ -275,6 +534,10 @@
+@@ -275,6 +548,10 @@
  {
  	struct cityman_panel *ctx = mipi_dsi_get_drvdata(dsi);
  
 +	mutex_lock(&ctx->lock);
-+	if (ctx->lpm)
++	if (ctx->lpm_on)
 +		cityman_labibb_glance(ctx, false);
 +	mutex_unlock(&ctx->lock);
  	drm_panel_remove(&ctx->panel);
  }
  
-@@ -290,6 +553,7 @@
+@@ -290,6 +567,7 @@
  	.driver = {
  		.name = "panel-microsoft-cityman",
  		.of_match_table = cityman_of_match,

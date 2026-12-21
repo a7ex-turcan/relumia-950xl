@@ -1,0 +1,134 @@
+drm_hwcomposer: a panel's own low-power mode in doze
+
+Controlled by vendor.hwc.drm.panel_lpm_path, a sysfs switch of the panel
+driver (the Lumia 950 XL's: /sys/bus/mipi-dsi/devices/fd998000.dsi.0/lpm,
+kernel patch 0045, #49). Set, the primary display reports doze and
+doze-suspend support, and every power mode change ends with a write to
+the switch: "1" in DOZE and DOZE_SUSPEND, "0" in ON, OFF and SUSPEND.
+
+The DRM side does not change: in both doze modes the display stays active,
+as in ON (SurfaceFlinger composes nothing in DOZE_SUSPEND, and a command-
+mode panel keeps its picture). The panel driver applies a request made while
+the panel is off when it is lit again, so a write after OFF's teardown or a
+system suspend in doze (which turns the panel off and on) needs nothing more.
+
+diff -ruN a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -21,13 +21,16 @@
+ #include <cutils/trace.h>
+ #include <drm/drm_mode.h>
+ #include <linux/time.h>
++#include <fcntl.h>
+ #include <sys/stat.h>
++#include <unistd.h>
+ #include <ui/GraphicTypes.h>
+ #include <utils/Trace.h>
+ #include <xf86drmMode.h>
+ 
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <cinttypes>
+ #include <cmath>
+ #include <cstddef>
+@@ -698,14 +701,15 @@
+   if (IsInHeadlessMode()) {
+     return false;
+   }
+-  return GetPipe().device->GetBackend().SupportsDoze();
++  return HasPanelLowPower() || GetPipe().device->GetBackend().SupportsDoze();
+ }
+ 
+ bool HwcDisplay::IsDozeSuspendSupported() const {
+   if (IsInHeadlessMode()) {
+     return false;
+   }
+-  return GetPipe().device->GetBackend().SupportsDozeSuspend();
++  return HasPanelLowPower() ||
++         GetPipe().device->GetBackend().SupportsDozeSuspend();
+ }
+ 
+ bool HwcDisplay::IsSuspendSupported() const {
+@@ -715,7 +719,40 @@
+   return GetPipe().device->GetBackend().SupportsSuspend();
+ }
+ 
++// A panel's own low-power mode for doze (vendor.hwc.drm.panel_lpm_path), on
++// the primary display: the Lumia 950 XL's AMOLED, as Windows' Glance screen.
++// The display stays active in both doze modes; only the panel's mode changes.
++bool HwcDisplay::HasPanelLowPower() const {
++  static const bool kHasPath = !Properties::GetPanelLowPowerPath().empty();
++  return kHasPath && handle_ == kPrimaryDisplay;
++}
++
++static void SetPanelLowPower(bool on) {
++  static const std::string kPath = Properties::GetPanelLowPowerPath();
++  const int fd = open(kPath.c_str(), O_WRONLY | O_CLOEXEC);
++  if (fd < 0) {
++    ALOGW("Panel low-power mode: open %s: %s", kPath.c_str(), strerror(errno));
++    return;
++  }
++  if (write(fd, on ? "1" : "0", 1) != 1) {
++    ALOGW("Panel low-power mode %d: %s", on ? 1 : 0, strerror(errno));
++  }
++  close(fd);
++}
++
+ HwcDisplay::Error HwcDisplay::SetPowerMode(PowerMode mode) {
++  const auto err = SetDrmPowerMode(mode);
++  // After the display's own change. The panel also takes the request while it
++  // is off, and applies it when it is lit again (after a suspend in doze too).
++  if (err == HwcDisplay::Error::kNone && !IsInHeadlessMode() &&
++      HasPanelLowPower()) {
++    SetPanelLowPower(mode == PowerMode::kDoze ||
++                     mode == PowerMode::kDozeSuspend);
++  }
++  return err;
++}
++
++HwcDisplay::Error HwcDisplay::SetDrmPowerMode(PowerMode mode) {
+   // Check support before headless because VTS expects headless mode to not
+   // support these.
+   if (mode == PowerMode::kDoze && !IsDozeSupported()) {
+diff -ruN a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -335,6 +335,8 @@
+   bool IsDozeSupported() const;
+   bool IsDozeSuspendSupported() const;
+   bool IsSuspendSupported() const;
++  bool HasPanelLowPower() const;
++  HwcDisplay::Error SetDrmPowerMode(PowerMode mode);
+ 
+   void InitUseColorPipeline();
+   void InitWcgSupported();
+diff -ruN a/utils/properties.cpp b/utils/properties.cpp
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -354,4 +354,10 @@
+   return {val};
+ }
+ 
++auto Properties::GetPanelLowPowerPath() -> std::string {
++  char val[PROPERTY_VALUE_MAX];
++  property_get("vendor.hwc.drm.panel_lpm_path", val, "");
++  return {val};
++}
++
+ }  // namespace android::drm_hwcomposer
+diff -ruN a/utils/properties.h b/utils/properties.h
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -75,6 +75,11 @@
+   static auto GetPortOverride(std::string conn) -> long;
+   static auto GetPrimaryDisplay() -> std::string;
+   static auto GetScaledModes() -> std::string;
++  /**
++   * A panel's low-power mode switch in sysfs, written "1" in doze and "0" in
++   * every other power mode. Set, the primary display reports doze support.
++   */
++  static auto GetPanelLowPowerPath() -> std::string;
+ };
+ 
+ }  // namespace android::drm_hwcomposer

@@ -55,6 +55,8 @@ for ko in "$K"/modules/*.ko; do
 	dtov|lpass_share|dma_carve|mi2s_clk|q6_ping|slim_id) continue ;;
 	# the ADSP reset hunt (#44): kprobes, IMEM reads, a held CX vote
 	pas_meta|imem_dump|tz_irqmon|cx_hold) continue ;;
+	# the always-on display probes (#49): DCS commands by hand, LAB/IBB writes
+	dcs_send|labibb) continue ;;
 	# the IMU is an ICM-20x4x (inv_icm20x4x), not the MPU6500 the DT's compatible names
 	inv-mpu6050|inv-mpu6050-i2c) continue ;;
 	esac

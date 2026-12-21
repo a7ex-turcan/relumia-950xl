@@ -159,9 +159,10 @@ echo 0 > /sys/bus/mipi-dsi/devices/fd998000.dsi.0/lpm   # normal mode
 - **1:** Windows' Sergej entry without the partial area (the whole screen stays lit): `00`, `35 00`, `28`, the vendor writes, 20 ms, LAB/IBB to the Glance state, `51` brightness, `53 26` or `53 27`, `29`.
 - **0:** Windows' exit, supplies first, then `53 20`, `51` brightness, `29`.
 - **Brightness** writes in the mode send `51` and pick `53 26` from 128 up, `53 27` below, as Windows does.
-- **Refused** when the panel is off (`EBUSY`), on Duke (never tried), and without the PMIC (`ENODEV`). Without the supply switch, the mode costs more than normal mode.
+- **While the panel is off**, a write only records the request, and the next prepare applies it. A suspend in doze turns the panel off and on (msm), and it comes back in the low-power mode. `lpm` shows the request.
+- **Refused** on Duke (never tried) and without the PMIC (`ENODEV`). Without the supply switch, the mode costs more than normal mode.
 - **The PMIC:** the DT property `microsoft,lab-ibb` is a phandle to PMI8994 SID 3 (`cityman-display.dtsi` labels `pmic@3` as `pmi8994_lsid1`). At probe the driver checks the LAB/IBB types (`0x24`/`0x20`) and Windows' normal state. If either check fails, it offers no mode.
-- **Display off in the mode:** unprepare puts the supplies back before sleep in, and the next prepare's init clears the low-power bits.
+- **Display off in the mode:** unprepare puts the supplies back before sleep in.
 
 The EFIESP DTB does not have the property yet. Until it does, `lpm` answers `ENODEV`.
 
@@ -171,7 +172,7 @@ Live, 21 Dec evening (shell #120, the driver as a module, the property from an o
 - **A frame written in the mode reaches the panel**, both halves.
 - Brightness 200 and 128 give `53 26`; 127 and 25 give `53 27`.
 - `lpm` 0 restores `0A` = `9C`, `54` = `20` and the boot LAB/IBB state.
-- Display off (fb blank) in the mode: the supplies back to the panel's control, `lpm` 0. Display on: normal.
+- Display off (fb blank) in the mode: the supplies back to the panel's control. Display on: normal. (This was the first version, which dropped the request at display off. The request semantics came after it.)
 
 Charge current at 1200 mA input, brightness 25, 30 s samples, alternated:
 

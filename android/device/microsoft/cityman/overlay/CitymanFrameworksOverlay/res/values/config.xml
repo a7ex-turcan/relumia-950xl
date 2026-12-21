@@ -4,12 +4,20 @@
     SPDX-License-Identifier: Apache-2.0
 -->
 <resources>
-    <!-- The UI is drawn at 1080x1920 (density 420, so everything keeps its size), and the display
-         engine's planes scale it to the 1440x2560 panel; SurfaceFlinger still composes nothing on
-         the GPU (drm_hwcomposer puts every layer on a plane). On 18 Dec this took the GPU's part of
-         a frame from 5.7 to 3.6 ms in Settings and from 7.9 to 4.9 ms in the app drawer, and halved
-         the drawer's late frames (#9, docs/log.md). WindowManager applies this cap on top of any
-         `wm size` too (wm size 1440x2560 still gives 1080x1920, Live 19 Dec), so the full
-         resolution needs a build without this overlay; it is static, read once at boot. -->
-    <integer name="config_maxUiWidth">1080</integer>
+    <!-- Always-on display (#49, docs/aod.md), as the Lumia 830's: SystemUI's doze shows the time
+         on the dark screen (Settings, Display, Lock screen, "Always show time and info").
+         drm_hwcomposer (patch 0003) puts the AMOLED in its own low-power mode for it, Windows'
+         Glance screen: 8 colours at a fixed dim level, its supplies off, ~40 mA less than normal
+         mode (Live, 21 Dec). The doze brightness is Windows' LIGHT_GlanceBrightness_Pct, 10 %:
+         below half, the panel takes the dimmer of its two low-power levels. -->
+    <string name="config_dozeComponent" translatable="false">com.android.systemui/com.android.systemui.doze.DozeService</string>
+    <bool name="config_dozeAlwaysOnDisplayAvailable">true</bool>
+    <item name="config_screenBrightnessDozeFloat" format="float" type="dimen">0.1</item>
+    <!-- As on Pixels and the 830: in doze the power HAL hears "not interactive", and the system
+         suspends when no suspend blocker is held. On the PC's USB it holds one (the heal script's
+         wakelock). Elsewhere a suspend turns the display off until the next wake, because msm
+         turns the panel off in suspend (the panel driver puts it back in the low-power mode at
+         resume); keeping it lit through suspend is still to do (docs/aod.md, plan step 6). -->
+    <bool name="config_powerDecoupleInteractiveModeFromDisplay">true</bool>
+    <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
 </resources>

@@ -2907,3 +2907,11 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - **The mode draws ~40 mA less than normal mode, on black and on the clock image, at both inputs.** This afternoon's by-hand run (14:40) found no difference; not reproduced.
 - Display off in the mode (`echo 1 > /sys/class/graphics/fb0/blank`): `lpm` 0, IBB `46` = `40`, both `SPARE_CTL` `00` (both supplies off with the panel asleep). Unblank: `0A` = `9C`, `54` = `20`, IBB `08` = `80`, LAB `08` = `A0`.
 - End: normal mode, 56 %, 37 °C. 19:48:05 `reboot.sh` → Android #23 at 19:49:37 (53 %, 43.7 °C, limits 2000/4350). Lock released. Photos deleted.
+
+## 21 Dec 2026, 19:55–20:35: always-on display in Android, built (#49)
+
+- Patch 0045 changed: `lpm` now records the request while the panel is off, and prepare applies it (a suspend in doze turns the panel off and on). The shell module of this version (`568555d0…`) is not tried on the phone yet.
+- **Android kernel #24** (`ANDROID=1 tools/linux/docker-build.sh`, the `kbuild-android` volume's counter set to 23 first so the number follows the perf agent's #23 from its own volume): #23 (0044, THP) + 0045. `Image` `dd4839d41461db7e50915508aab460b5bb3f2d1997eaa1f3a6a84033d04010d3`, `vmlinuz.efi` `b84ea137…`, DTB `5ed4cd93…` (against EFIESP's `08c798d8…`: the panel's `microsoft,lab-ibb` and phandle numbers only).
+- drm_hwcomposer patch 0003 (`android/patches/external/drm_hwcomposer-upstream/`): with `vendor.hwc.drm.panel_lpm_path` set, the primary display reports doze and doze-suspend support, and every power mode change ends with `1` (doze) or `0` written to the panel's switch.
+- Device: `CitymanFrameworksOverlay` back in `device.mk` with the AOD configs (the 830's, doze brightness float 0.1; its old `config_maxUiWidth` gone, the scaled mode replaced it), a new `CitymanSystemUIOverlay` (`doze_display_state_supported`, `doze_suspend_display_state_supported`), `vendor.hwc.drm.panel_lpm_path` in `vendor.prop`, a ueventd rule giving `lpm` to system:graphics 0664. `setup-tree.sh` leaves `dcs_send` and `labibb` out of Android.
+- LineageOS build 18:18–18:34 UTC (16 min, incremental): `super.img` `4fc31cb59fe124060cc60431da6c9192f811faaf1a90ded0c9a2ee9858f13a2f`; XBOOTLDR files: the kernel and DTB above, ramdisk and cmdline unchanged.

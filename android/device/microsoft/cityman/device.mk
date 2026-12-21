@@ -31,6 +31,13 @@ TARGET_SCREEN_HEIGHT := 2560
 TARGET_SCREEN_WIDTH := 1440
 $(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
 
+# Always-on display (#49, docs/aod.md): SystemUI's doze (the two overlays), and the AMOLED's own
+# low-power mode in doze, Windows' Glance screen: drm_hwcomposer patch 0003 writes the panel
+# driver's switch (kernel patch 0045) named by vendor.hwc.drm.panel_lpm_path (vendor.prop)
+PRODUCT_PACKAGES += \
+    CitymanFrameworksOverlay \
+    CitymanSystemUIOverlay
+
 # Pre-forked Zygote app pool for faster cold app launches (overrides runtime_libart.mk ?=false)
 PRODUCT_SYSTEM_PROPERTIES += \
     dalvik.vm.usap_pool_enabled=true
