@@ -206,10 +206,10 @@ service cityman_klog /vendor/bin/sh -c "cat /dev/kmsg | head -c 8388608 > /metad
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
 
-# Android's log (main, system, crash) of the boot's first 15 minutes, with uptime stamps to match
-# the kernel log, at most 6 MiB (two files of 3 MiB). It stays on the phone: it can hold network
+# Android's log (main, system, crash) of the boot's first 15 minutes, in wall-clock time (this logcat
+# has no -v uptime, and -v monotonic goes negative once the clock is set during the boot), at most 6 MiB (two files of 3 MiB). It stays on the phone: it can hold network
 # names and addresses
-service cityman_logcat /vendor/bin/sh -c "timeout 900 /system/bin/logcat -b main,system,crash -v threadtime -v uptime -f /metadata/cityman/logcat.txt -r 3072 -n 1"
+service cityman_logcat /vendor/bin/sh -c "timeout 900 /system/bin/logcat -b main,system,crash -v threadtime -f /metadata/cityman/logcat.txt -r 3072 -n 1"
     user root
     group root log readproc
     disabled
