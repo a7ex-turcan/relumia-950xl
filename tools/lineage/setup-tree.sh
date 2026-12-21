@@ -22,13 +22,36 @@ echo "== device/mainline/qcom-common/soc/msm8994 (not upstream)"
 $SYNC "$REPO/android/qcom-common/soc/msm8994/" device/mainline/qcom-common/soc/msm8994/
 
 echo "== source patches (android/patches/<project>/*.patch, applied once, in name order)"
-# Each directory under android/patches mirrors a project path in the tree. A patch whose reverse
-# applies is already in; one that applies neither way stops the setup (the project moved on).
+# Each directory under android/patches mirrors a project path in the tree, and its patches are a
+# stack. The applied part is the longest first k whose reverses, last to first, apply to a scratch
+# copy of the files they touch (a patch alone may not reverse once a later one touches its lines);
+# the rest is applied in order. A patch that applies neither way stops the setup (the project
+# moved on).
 PATCHES="$REPO/android/patches"
 if [ -d "$PATCHES" ]; then
 	find "$PATCHES" -name '*.patch' | sed "s|^$PATCHES/||; s|/[^/]*\$||" | sort -u | while read -r proj; do
-		for pf in "$PATCHES/$proj"/*.patch; do
-			if git -C "$proj" apply --reverse --check "$pf" 2>/dev/null; then
+		set -- "$PATCHES/$proj"/*.patch
+		n=$#
+		files=$(cat "$@" | sed -n 's|^+++ b/||p' | sed 's/[[:space:]].*//' | sort -u)
+		k=$n
+		while [ $k -gt 0 ]; do
+			T=$(mktemp -d)
+			for f in $files; do
+				[ -e "$proj/$f" ] && { mkdir -p "$T/$(dirname "$f")"; cp "$proj/$f" "$T/$f"; }
+			done
+			ok=1; i=$k
+			while [ $i -ge 1 ]; do
+				eval pf=\${$i}
+				(cd "$T" && git apply --reverse "$pf" 2>/dev/null) || { ok=0; break; }
+				i=$((i - 1))
+			done
+			rm -rf "$T"
+			[ $ok = 1 ] && break
+			k=$((k - 1))
+		done
+		i=1
+		for pf in "$@"; do
+			if [ $i -le $k ]; then
 				echo "   $proj: $(basename "$pf") (already applied)"
 			elif git -C "$proj" apply --check "$pf"; then
 				git -C "$proj" apply "$pf"
@@ -37,8 +60,9 @@ if [ -d "$PATCHES" ]; then
 				echo "!! $proj: $(basename "$pf") does not apply" >&2
 				exit 1
 			fi
+			i=$((i + 1))
 		done
-	done
+	done || exit 1
 fi
 
 echo "== device/microsoft/cityman-kernel (out/android-kernel)"
