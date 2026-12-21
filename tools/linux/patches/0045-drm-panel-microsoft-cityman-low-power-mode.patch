@@ -1,0 +1,404 @@
+From: relumia-950xl
+Subject: [PATCH 0045] drm/panel: microsoft-cityman: the low-power mode of Windows' Glance screen
+
+An "lpm" sysfs switch on the panel's DSI0 device, for an always-on display
+(#49, docs/aod.md). 1 sends Windows' Glance entry for this Samsung panel
+("Sergej", from oempanel.sys's ScreenSaverEntryStart) without the partial
+area: display off, the vendor registers, the PMI8994's LAB/IBB to Windows'
+Glance state (the IBB off, and the LAB with it: the panel powers itself),
+brightness, WRITE_CONTROL_DISPLAY 0x26 or 0x27 (Samsung's low-power bits,
+8 colours at one of two fixed dim levels), display on. 0 sends Windows'
+exit and puts the supplies back first. Brightness changes in the mode pick
+0x26 from half brightness up, as Windows does.
+
+The PMIC comes from "microsoft,lab-ibb" (a phandle to PMI8994 SID 3). The
+mode is offered only when its LAB and IBB read as Windows has them (types
+0x24/0x20, normal state): without the supply switch the mode costs more
+than normal mode. Unprepare (and remove) put the supplies back.
+
+Live 21 Dec (shell #120, as a module): both supplies report off, the
+whole screen shows in 8 colours, frames sent in the mode reach the panel,
+brightness picks 0x26/0x27, and 0 restores 0A=9c, 54=20 and the LAB/IBB.
+A display off in the mode gives the supplies back. The phone draws ~40 mA
+less than in normal mode, on black and on a clock-like image.
+---
+diff -ruN a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -405,10 +405,12 @@
+ 	depends on OF
+ 	depends on DRM_MIPI_DSI
+ 	depends on BACKLIGHT_CLASS_DEVICE
++	depends on SPMI
+ 	help
+ 	  Say Y here to support the 1440x2560 command-mode AMOLED panel of the
+ 	  Microsoft Lumia 950 XL, driven by two DSI links. Brightness is the
+-	  panel's DCS display brightness.
++	  panel's DCS display brightness. Its low-power mode switches the
++	  panel's supplies in the PMI8994 over SPMI.
+ 
+ config DRM_PANEL_MANTIX_MLAF057WE51
+ 	tristate "Mantix MLAF057WE51-X MIPI-DSI LCD panel"
+diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+--- a/drivers/gpu/drm/panel/panel-microsoft-cityman.c
++++ b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+@@ -13,13 +13,24 @@
+  * The panel's power and reset stay as the firmware leaves them: this driver only sends DCS
+  * commands (it sends the init sequence again at every prepare, sleep and display off at
+  * unprepare).
++ *
++ * The low-power mode ("lpm" in sysfs, for an always-on display) is Windows' Glance screen, from
++ * its panel driver oempanel.sys (docs/aod.md): Samsung's low-power bits in
++ * WRITE_CONTROL_DISPLAY (0x02, and 0x01 for the dimmer of two levels) show 8 colours at a
++ * fixed, dim luminance. Windows switches the panel's supplies, the PMI8994's IBB (ELVSS) and
++ * with it the LAB (ELVDD), off for it, and the panel powers itself; without that switch the
++ * mode costs more than normal mode. So the mode is only offered with the "microsoft,lab-ibb"
++ * PMIC.
+  */
+ 
+ #include <linux/backlight.h>
+ #include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/mutex.h>
+ #include <linux/of_graph.h>
++#include <linux/regmap.h>
++#include <linux/spmi.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -31,10 +42,31 @@
+ #define CITYMAN_ID3_SERGEJ	0xdc
+ #define CITYMAN_ID3_DUKE	0xdd
+ 
++/*
++ * The PMI8994's IBB and LAB (in SPMI SID 3), as Windows' qcpmic8994.sys switches them for
++ * Glance. SPARE_CTL is a secured register: 0xa5 to SEC_ACCESS unlocks the next write.
++ */
++#define PMI8994_IBB_BASE	0xdc00
++#define PMI8994_LAB_BASE	0xde00
++#define LABIBB_TYPE		0x04
++#define LABIBB_ENABLE_CTL	0x46
++#define LABIBB_SPARE_CTL	0x60
++#define LABIBB_SEC_ACCESS	0xd0
++#define LABIBB_SEC_UNLOCK	0xa5
++#define PMI8994_IBB_TYPE	0x20
++#define PMI8994_LAB_TYPE	0x24
++/* IBB ENABLE_CTL bits 7:6: 01 = SWIRE ready (the panel's SWIRE line switches the IBB), 00 = off */
++#define IBB_SWIRE_MASK		0xc0
++#define IBB_SWIRE_RDY		0x40
++
+ struct cityman_panel {
+ 	struct drm_panel panel;
+ 	struct mipi_dsi_device *dsi[2];
+ 	struct backlight_device *backlight;
++	struct regmap *pmic;	/* the LAB/IBB's PMIC; NULL: no low-power mode */
++	struct mutex lock;	/* on, lpm and the commands that change the panel's mode */
++	bool on;		/* between prepare and unprepare: the links take commands */
++	bool lpm;		/* in the low-power mode */
+ 	u8 id[3];
+ 	bool id_read;
+ };
+@@ -124,24 +156,152 @@
+ 	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
+ }
+ 
++static int cityman_labibb_write(struct cityman_panel *ctx, unsigned int reg, u8 mask, u8 val)
++{
++	unsigned int old;
++	int ret;
++
++	ret = regmap_read(ctx->pmic, reg, &old);
++	if (ret)
++		return ret;
++	if ((reg & 0xff) == LABIBB_SPARE_CTL) {
++		ret = regmap_write(ctx->pmic, (reg & ~0xff) | LABIBB_SEC_ACCESS, LABIBB_SEC_UNLOCK);
++		if (ret)
++			return ret;
++	}
++
++	return regmap_write(ctx->pmic, reg, (old & ~mask) | (val & mask));
++}
++
++/*
++ * Windows' PmSetPmicConfig 0x54 (Glance: IBB and LAB short-circuit protection spare bits set,
++ * IBB SWIRE control off, so the IBB is off and the LAB follows it) or 0x2a (normal: the boot
++ * state), in Windows' order.
++ */
++static int cityman_labibb_glance(struct cityman_panel *ctx, bool glance)
++{
++	int ret;
++
++	ret = cityman_labibb_write(ctx, PMI8994_IBB_BASE + LABIBB_SPARE_CTL, 0x3f, glance);
++	if (!ret)
++		ret = cityman_labibb_write(ctx, PMI8994_LAB_BASE + LABIBB_SPARE_CTL, 0x0f, glance);
++	if (!ret)
++		ret = cityman_labibb_write(ctx, PMI8994_IBB_BASE + LABIBB_ENABLE_CTL, IBB_SWIRE_MASK,
++					   glance ? 0 : IBB_SWIRE_RDY);
++	if (ret)
++		dev_err(&ctx->dsi[0]->dev, "LAB/IBB to the %s state failed: %d\n",
++			glance ? "Glance" : "normal", ret);
++
++	return ret;
++}
++
++/* In the low-power mode Windows takes the brighter level (0x26) from half brightness up. */
++static int cityman_send_brightness(struct cityman_panel *ctx)
++{
++	u8 level = backlight_get_brightness(ctx->backlight);
++	u8 bl[2] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, level };
++	u8 ctrl[2] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, level >= 0x80 ? 0x26 : 0x27 };
++	int ret;
++
++	ret = cityman_dcs_write(ctx, bl, sizeof(bl));
++	if (ret || !ctx->lpm)
++		return ret;
++
++	return cityman_dcs_write(ctx, ctrl, sizeof(ctrl));
++}
++
++/*
++ * Windows' ScreenSaverEntryStart for Sergej, without the partial area (the whole screen stays
++ * lit) and the frame it sends (the panel keeps the last one in its memory).
++ */
++static int cityman_lpm_enter(struct cityman_panel *ctx)
++{
++	int ret;
++
++	if (!ctx->pmic)
++		return -ENODEV;
++	if (ctx->id_read && ctx->id[2] == CITYMAN_ID3_DUKE)
++		return -EOPNOTSUPP;	/* Duke's entry differs (docs/aod.md), never tried */
++
++	cityman_write_seq(ctx, MIPI_DCS_NOP);
++	cityman_write_seq(ctx, MIPI_DCS_SET_TEAR_ON, 0x00);
++	ret = cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_OFF);
++	if (ret)
++		return ret;
++	cityman_write_seq(ctx, 0xf0, 0x5a, 0x5a);
++	cityman_write_seq(ctx, 0xf2, 0x63, 0x41, 0xc3);
++	cityman_write_seq(ctx, 0xbd, 0x11, 0x01, 0x02, 0x16, 0x02, 0x16);
++	cityman_write_seq(ctx, 0xf0, 0xa5, 0xa5);
++	msleep(20);
++
++	ret = cityman_labibb_glance(ctx, true);
++	if (ret) {
++		cityman_labibb_glance(ctx, false);
++		cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
++		return ret;
++	}
++	ctx->lpm = true;
++	cityman_send_brightness(ctx);
++
++	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
++}
++
++/* Windows' ScreenSaverExitStart, then its display-on path's brightness. */
++static int cityman_lpm_exit(struct cityman_panel *ctx)
++{
++	int ret;
++
++	ret = cityman_labibb_glance(ctx, false);
++	if (ret)
++		return ret;
++	ctx->lpm = false;
++
++	cityman_write_seq(ctx, MIPI_DCS_NOP);
++	msleep(1);
++	cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS, 0x00);
++	cityman_write_seq(ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x04);
++	msleep(5);
++	cityman_write_seq(ctx, MIPI_DCS_ENTER_NORMAL_MODE);
++	cityman_write_seq(ctx, MIPI_DCS_EXIT_IDLE_MODE);
++	cityman_write_seq(ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
++	cityman_send_brightness(ctx);
++
++	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
++}
++
+ static int cityman_prepare(struct drm_panel *panel)
+ {
+ 	struct cityman_panel *ctx = to_cityman_panel(panel);
++	int ret;
+ 
++	mutex_lock(&ctx->lock);
+ 	if (!ctx->id_read)
+ 		cityman_read_id(ctx);
++	/* an unprepare that could not give the supplies back */
++	if (ctx->lpm && !cityman_labibb_glance(ctx, false))
++		ctx->lpm = false;
++
++	ret = cityman_on(ctx);
++	ctx->on = !ret;
++	mutex_unlock(&ctx->lock);
+ 
+-	return cityman_on(ctx);
++	return ret;
+ }
+ 
+ static int cityman_unprepare(struct drm_panel *panel)
+ {
+ 	struct cityman_panel *ctx = to_cityman_panel(panel);
+ 
++	mutex_lock(&ctx->lock);
++	ctx->on = false;
++	/* the next prepare's init clears the low-power bits; the supplies go back first */
++	if (ctx->lpm && !cityman_labibb_glance(ctx, false))
++		ctx->lpm = false;
+ 	cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_OFF);
+ 	msleep(33);
+ 	cityman_write_seq(ctx, MIPI_DCS_ENTER_SLEEP_MODE);
+ 	msleep(120);
++	mutex_unlock(&ctx->lock);
+ 
+ 	return 0;
+ }
+@@ -195,12 +355,14 @@
+ static int cityman_bl_update_status(struct backlight_device *bl)
+ {
+ 	struct cityman_panel *ctx = bl_get_data(bl);
+-	u8 cmd[2] = { MIPI_DCS_SET_DISPLAY_BRIGHTNESS, backlight_get_brightness(bl) };
++	int ret = 0;
+ 
+-	if (!ctx->panel.prepared)
+-		return 0;
++	mutex_lock(&ctx->lock);
++	if (ctx->on)
++		ret = cityman_send_brightness(ctx);
++	mutex_unlock(&ctx->lock);
+ 
+-	return cityman_dcs_write(ctx, cmd, sizeof(cmd));
++	return ret;
+ }
+ 
+ static const struct backlight_ops cityman_bl_ops = {
+@@ -208,6 +370,97 @@
+ 	.options = BL_CORE_SUSPENDRESUME,
+ };
+ 
++/* lpm: 1 puts the lit panel in the low-power mode, 0 takes it back to normal mode */
++static ssize_t lpm_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct cityman_panel *ctx = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", ctx->lpm);
++}
++
++static ssize_t lpm_store(struct device *dev, struct device_attribute *attr, const char *buf,
++			 size_t count)
++{
++	struct cityman_panel *ctx = dev_get_drvdata(dev);
++	bool lpm;
++	int ret;
++
++	ret = kstrtobool(buf, &lpm);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->lock);
++	if (!ctx->on)
++		ret = -EBUSY;
++	else if (lpm != ctx->lpm)
++		ret = lpm ? cityman_lpm_enter(ctx) : cityman_lpm_exit(ctx);
++	mutex_unlock(&ctx->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(lpm);
++
++static struct attribute *cityman_attrs[] = {
++	&dev_attr_lpm.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(cityman);
++
++static void cityman_put_device(void *dev)
++{
++	put_device(dev);
++}
++
++/*
++ * The PMIC behind "microsoft,lab-ibb", for the low-power mode. Not used unless its LAB and IBB
++ * are where Windows has them and in Windows' normal state.
++ */
++static int cityman_get_pmic(struct cityman_panel *ctx, struct device *dev)
++{
++	unsigned int ibb_type, lab_type, ibb_en, ibb_spare, lab_spare;
++	struct spmi_device *sdev;
++	struct device_node *np;
++	struct regmap *map;
++	int ret;
++
++	np = of_parse_phandle(dev->of_node, "microsoft,lab-ibb", 0);
++	if (!np)
++		return 0;
++	sdev = spmi_find_device_by_of_node(np);
++	of_node_put(np);
++	if (!sdev)
++		return -EPROBE_DEFER;
++	ret = devm_add_action_or_reset(dev, cityman_put_device, &sdev->dev);
++	if (ret)
++		return ret;
++	map = dev_get_regmap(&sdev->dev, NULL);
++	if (!map)
++		return -EPROBE_DEFER;
++
++	ret = regmap_read(map, PMI8994_IBB_BASE + LABIBB_TYPE, &ibb_type);
++	if (!ret)
++		ret = regmap_read(map, PMI8994_LAB_BASE + LABIBB_TYPE, &lab_type);
++	if (!ret)
++		ret = regmap_read(map, PMI8994_IBB_BASE + LABIBB_ENABLE_CTL, &ibb_en);
++	if (!ret)
++		ret = regmap_read(map, PMI8994_IBB_BASE + LABIBB_SPARE_CTL, &ibb_spare);
++	if (!ret)
++		ret = regmap_read(map, PMI8994_LAB_BASE + LABIBB_SPARE_CTL, &lab_spare);
++	if (ret) {
++		dev_warn(dev, "reading the LAB/IBB failed: %d, no low-power mode\n", ret);
++		return 0;
++	}
++	if (ibb_type != PMI8994_IBB_TYPE || lab_type != PMI8994_LAB_TYPE ||
++	    (ibb_en & IBB_SWIRE_MASK) != IBB_SWIRE_RDY || (ibb_spare & 0x3f) || (lab_spare & 0x0f)) {
++		dev_warn(dev, "LAB/IBB not as Windows has them (%02x %02x %02x %02x %02x), no low-power mode\n",
++			 ibb_type, lab_type, ibb_en, ibb_spare, lab_spare);
++		return 0;
++	}
++	ctx->pmic = map;
++
++	return 0;
++}
++
+ static int cityman_probe(struct mipi_dsi_device *dsi)
+ {
+ 	const struct mipi_dsi_device_info info = {
+@@ -229,6 +482,12 @@
+ 	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
+ 	if (!ctx)
+ 		return -ENOMEM;
++	ret = devm_mutex_init(dev, &ctx->lock);
++	if (ret)
++		return ret;
++	ret = cityman_get_pmic(ctx, dev);
++	if (ret)
++		return ret;
+ 
+ 	/* the right half: the DSI1 host behind the panel's port@1 */
+ 	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
+@@ -275,6 +534,10 @@
+ {
+ 	struct cityman_panel *ctx = mipi_dsi_get_drvdata(dsi);
+ 
++	mutex_lock(&ctx->lock);
++	if (ctx->lpm)
++		cityman_labibb_glance(ctx, false);
++	mutex_unlock(&ctx->lock);
+ 	drm_panel_remove(&ctx->panel);
+ }
+ 
+@@ -290,6 +553,7 @@
+ 	.driver = {
+ 		.name = "panel-microsoft-cityman",
+ 		.of_match_table = cityman_of_match,
++		.dev_groups = cityman_groups,
+ 	},
+ };
+ module_mipi_dsi_driver(cityman_driver);

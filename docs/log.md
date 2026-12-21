@@ -2892,3 +2892,18 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - **64 KiB anonymous mTHP A/B (`hugepages-64kB/enabled=always`, ARM64 `CONT-PTE`):** Allocated `454` 64 KiB folios with `0` fallbacks and ~0 RAM overhead, but split 1–1 on shade across 2 alternating rounds (`50.0, 51.0` vs `50.6, 49.1` fps); left `never`.
   - **Forced `compile -m speed` on 4 `verify` stock apps:** Cut `calculator2` cold launch `1151 → 947 ms` (−18 %), neutral/slower on larger apps (`deskclock` `1111 → 1096`, `dialer` `933 → 1073`, `documentsui` `1130 → 1218` at 48.5 °C); left to normal `speed-profile` `bg-dexopt`.
   - Note: during a USB connector check at 16:12 the owner briefly booted Windows 10 Mobile (rewriting EFIESP's BCD log) and paired W10M Device Portal (`127.0.0.1:10443`) for hands-free USB restarts back to LineageOS. Phone left idle on Home at native `1440×2560 @ 560 dpi`, 48 %, lock released.
+
+## 21 Dec 2026, 19:25–19:50: the panel driver's low-power switch (patch 0045), shell RAM-only (#49)
+
+- Patch 0045 (`panel-microsoft-cityman`): sysfs `lpm` on `fd998000.dsi.0`, Windows' Glance entry without the partial area and its exit, with the LAB/IBB writes through the PMIC named by the new DT property `microsoft,lab-ibb` (PMI8994 SID 3). Built as a module against the #120 tree (`panel-microsoft-cityman.ko` `05d0b43c…`, W=1 clean). The DT change (`cityman-display.dtsi`) compiles; against the current DTB it adds only the property and a phandle on `pmic@3`.
+- 19:25 lock taken (the perf agent had left Android #23, 48 %, 37.7 °C). 19:27:34 `adb reboot bootloader` → shell #120 at 19:28:44. `session-up` (its shell connection dropped at the end; the feeders and the governor at 1200 mA were running).
+- `dtov`: `cityman-symbols.dtbo`, then two test overlays (`out/aod/panel/`): one adds the symbol `pmi8994_lsid1` = `/soc@0/spmi@fc4cf000/pmic@3`, the other `microsoft,lab-ibb` on the panel (pmic@3 gets phandle 172). `display-up` with the new module: no LAB/IBB warning, so the probe check passed; `lpm` = 0. The panel ID read failed once at probe (`ID2 (db) failed: -22`, Sergej by default), and worked at the next prepare (`fe 87 dc`).
+- Clock image, brightness 25, `echo 1 > lpm`: `54` = `27`, IBB and LAB `08` = `00`, IBB `46` = `00`, both `SPARE_CTL` `01`. Photo: the whole screen dim and in 8 colours (the blue bar cyan). The colour bars written to `/dev/fb0` in the mode showed up in 8 colours, both halves. Brightness 200 → `53 26`, 127 → `27`, 128 → `26`, 25 → `27`.
+- Charge current, 30 s samples after 3 s, alternated (`out/aod/panel/pm*.sh`). Input 1200 mA:
+  - Clock image at 25: normal +780/+773/+768/+769/+772, low-power +808/+807/+811/+807, low-power with `12` + `30 02 00 05 ff` +810.
+  - Clock image normal at 128: +763.
+  - Black: normal +773/+772, low-power +809.
+  - The governor then stopped (input 500 mA), clock image at 25: normal +57/+62, low-power +97/+100.
+  - **The mode draws ~40 mA less than normal mode, on black and on the clock image, at both inputs.** This afternoon's by-hand run (14:40) found no difference; not reproduced.
+- Display off in the mode (`echo 1 > /sys/class/graphics/fb0/blank`): `lpm` 0, IBB `46` = `40`, both `SPARE_CTL` `00` (both supplies off with the panel asleep). Unblank: `0A` = `9C`, `54` = `20`, IBB `08` = `80`, LAB `08` = `A0`.
+- End: normal mode, 56 %, 37 °C. 19:48:05 `reboot.sh` → Android #23 at 19:49:37 (53 %, 43.7 °C, limits 2000/4350). Lock released. Photos deleted.

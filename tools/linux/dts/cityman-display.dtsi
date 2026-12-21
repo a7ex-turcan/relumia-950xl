@@ -14,6 +14,10 @@
  * The panel's power and reset are left as the firmware sets them (ACPI names reset TLMM 78
  * and TE TLMM 10). Supplies: the PHYs' vddio/vcca and the controllers' vdd* as the
  * downstream 8994 DT (L12 1.8 V, L28 1.0 V, L14 1.8 V, L2 1.25 V).
+ *
+ * The panel's own supplies, ELVDD and ELVSS, are the PMI8994's LAB and IBB (SID 3), which the
+ * panel switches over its SWIRE line. The panel driver turns them off for its low-power mode as
+ * Windows does for Glance (#49, docs/aod.md): microsoft,lab-ibb.
  */
 
 #include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
@@ -161,6 +165,7 @@
 			panel: panel@0 {
 				compatible = "microsoft,cityman-panel";
 				reg = <0>;
+				microsoft,lab-ibb = <&pmi8994_lsid1>;
 
 				ports {
 					#address-cells = <1>;
@@ -294,5 +299,11 @@
 			vddio-supply = <&vreg_l12a_1p8>;
 			vcca-supply = <&vreg_l28a_1p0>;
 		};
+	};
+};
+
+&spmi_bus {
+	/* the PMI8994's second SID, with the LAB/IBB at 0xde00/0xdc00 */
+	pmi8994_lsid1: pmic@3 {
 	};
 };

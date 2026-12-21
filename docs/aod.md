@@ -2,7 +2,7 @@
 
 Goal: an always-on display in LineageOS that uses the panel's own low-power mode, the way Windows 10 Mobile's Glance screen did, not just a dim full-power screen.
 
-Status (21 Dec): Windows' Glance sequence is decoded, with its display-supply side, and all of it works by hand in the Linux shell (see [Live results](#live-results-21-dec)). The panel has two 8-colour modes and partial mode, and its low-power mode runs with the LAB/IBB supplies off. At Windows' Glance brightness it draws no measurably less than normal mode.
+Status (21 Dec): Windows' Glance sequence is decoded, with its display-supply side. The panel driver has it as a switch, `lpm` (patch 0045), tested in the Linux shell (see [The panel driver's switch](#the-panel-drivers-switch-patch-0045)). In it the panel shows 8 colours at a dim level, with the LAB/IBB supplies off, and **draws about 40 mA (0.15 W) less than normal mode**, whatever the picture. Android does not use it yet.
 
 ## What Android needs (from the Lumia 830)
 
@@ -128,7 +128,7 @@ Screen power, as a change in the battery's charge current at a fixed 1200 mA inp
 | `53 27` | +686 mA | ~40 mA more |
 | `53 26` | +660, +688, +689 mA | **~30–60 mA more** |
 
-- On this AMOLED, a black screen in normal mode costs no more than display off. An always-on display can use normal mode: it pays only for the lit pixels, plus whatever keeps the SoC awake.
+- On this AMOLED, a black screen in normal mode costs no more than display off. (The low-power mode with Windows' supply switch draws less than both: [below](#the-panel-drivers-switch-patch-0045).)
 - In command mode, msm sends a frame only when the content changes. Between minute updates the panel refreshes itself from its own memory.
 - The low-power bits cost *more* with the display supply in its normal state.
 
@@ -145,16 +145,55 @@ With Windows' supply state as well (`docs/log.md`, 21 Dec 14:40). The input limi
 | Glance `53 27` (low-power + partial + supplies off) | +43, +43 mA |
 | Glance `53 26` | +47 mA |
 
-**At Windows' Glance brightness the low-power mode draws no measurably less than normal mode (within ~3 mA, about 10 mW).** The whole phone draws about 0.4–0.5 A in the shell with the display on. So the panel's mode is not what decides an always-on display's battery life. What decides it is whether the SoC can sleep while the panel keeps showing the picture from its own memory, which command mode makes possible.
+In this run the low-power mode drew no measurably less than normal mode at Windows' Glance brightness. **The evening's runs with the panel driver did not reproduce that** (below): they found ~40 mA less, on black and on the clock image, at 500 mA and at 1200 mA input. The cause of the difference is not known. This run had the phone hot (46 °C after a warm reboot, the firmware's derated charger limits), the separate modules instead of the driver, and each module ran twice (#50).
+
+## The panel driver's switch (patch 0045)
+
+Patch 0045 adds a sysfs switch to the panel driver, on its DSI0 device:
+
+```sh
+echo 1 > /sys/bus/mipi-dsi/devices/fd998000.dsi.0/lpm   # low-power mode
+echo 0 > /sys/bus/mipi-dsi/devices/fd998000.dsi.0/lpm   # normal mode
+```
+
+- **1:** Windows' Sergej entry without the partial area (the whole screen stays lit): `00`, `35 00`, `28`, the vendor writes, 20 ms, LAB/IBB to the Glance state, `51` brightness, `53 26` or `53 27`, `29`.
+- **0:** Windows' exit, supplies first, then `53 20`, `51` brightness, `29`.
+- **Brightness** writes in the mode send `51` and pick `53 26` from 128 up, `53 27` below, as Windows does.
+- **Refused** when the panel is off (`EBUSY`), on Duke (never tried), and without the PMIC (`ENODEV`). Without the supply switch, the mode costs more than normal mode.
+- **The PMIC:** the DT property `microsoft,lab-ibb` is a phandle to PMI8994 SID 3 (`cityman-display.dtsi` labels `pmic@3` as `pmi8994_lsid1`). At probe the driver checks the LAB/IBB types (`0x24`/`0x20`) and Windows' normal state. If either check fails, it offers no mode.
+- **Display off in the mode:** unprepare puts the supplies back before sleep in, and the next prepare's init clears the low-power bits.
+
+The EFIESP DTB does not have the property yet. Until it does, `lpm` answers `ENODEV`.
+
+Live, 21 Dec evening (shell #120, the driver as a module, the property from an overlay; `docs/log.md`):
+
+- The whole screen in 8 colours at the dim level; both supplies report off (`08` = `00`).
+- **A frame written in the mode reaches the panel**, both halves.
+- Brightness 200 and 128 give `53 26`; 127 and 25 give `53 27`.
+- `lpm` 0 restores `0A` = `9C`, `54` = `20` and the boot LAB/IBB state.
+- Display off (fb blank) in the mode: the supplies back to the panel's control, `lpm` 0. Display on: normal.
+
+Charge current at 1200 mA input, brightness 25, 30 s samples, alternated:
+
+| | Normal | Low-power (supplies off) |
+|---|---|---|
+| Clock image | +768 … +780 mA (5 runs) | +807 … +811 mA (4 runs) |
+| Clock image, Windows' partial band added | | +810 mA |
+| Black frame | +772, +773 mA | +809 mA |
+| Clock image at 500 mA input | +57, +62 mA | +97, +100 mA |
+
+On the clock image, brightness 128 against 25 costs only 9 mA, and the image costs nothing over black. So the saving is not in the lit pixels: it is the panel's own baseline with its supplies running. **The mode takes about 40 mA (0.15 W) off whatever the screen shows.** In the morning probe, display off (`28`) drew the same as a black screen, so the mode also draws less than display off. Partial mode adds nothing.
+
+With the SoC awake (the shell draws 0.4–0.5 A), 40 mA is under a tenth of the total. With the SoC asleep it would be most of what is left. So both pieces matter: the low-power mode, and keeping the panel on while the phone sleeps.
 
 ## Plan
 
 1. ~~Decode Windows' Glance sequence.~~ Done 21 Dec.
 2. ~~Live probe in the Linux shell.~~ Done 21 Dec: both 8-colour modes and partial mode work; the low-power bits cost power without the supply switch.
-3. ~~Windows' supply state.~~ Done 21 Dec: the low-power mode runs with LAB/IBB off and then costs the same as normal mode at 10 %.
+3. ~~Windows' supply state.~~ Done 21 Dec: the low-power mode runs with LAB/IBB off.
 4. Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %. Doze can suspend the phone, so test only with the owner present (CLAUDE.md, #36).
 5. The panel's low-power mode in Android's DOZE: Windows' Glance look (8 colours, dim, supplies off).
    - **drm_hwcomposer:** its DRM backend reports no doze support (`SupportsDoze()` false), and even with it, doze only means "display active": nothing reaches the kernel (`external/drm_hwcomposer`, checked 21 Dec). It needs to report doze for msm and tell the kernel on DOZE / DOZE_SUSPEND.
-   - **The panel driver:** a low-power switch (a sysfs knob or a DRM property) that sends Windows' entry and exit sequences and sets LAB/IBB through SID 3's regmap.
-   - Partial mode only if Android's AOD content allows it: the clock moves around against burn-in.
-6. **DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.** This is the battery win, not step 5. In command mode the panel refreshes from its own memory, and in its low-power mode it powers itself. Today msm's suspend disables the CRTC and the panel driver sends display off and sleep in. The panel must stay on through a system suspend while MDSS powers down, and come back without a re-init.
+   - ~~**The panel driver:** a low-power switch.~~ Done 21 Dec: patch 0045's `lpm`, tested in the shell. In service once the kernel is rebuilt and EFIESP's DTB has `microsoft,lab-ibb`.
+   - Partial mode: not needed, it saves nothing.
+6. **DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.** The bigger win: with the SoC asleep, the panel in its low-power mode would be most of the draw. In command mode the panel refreshes from its own memory, and in its low-power mode it powers itself. Today msm's suspend disables the CRTC and the panel driver sends display off and sleep in. The panel must stay on through a system suspend while MDSS powers down, and come back without a re-init.
