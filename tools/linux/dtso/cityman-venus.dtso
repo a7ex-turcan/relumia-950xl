@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Qualcomm Venus hardware video codec (MSM8994, #42) as a DT overlay for RAM-only
+ * bring-up in the Linux shell via tools/phone/kmod/dtov.
+ *
+ * Hardware details verified from ACPI DSDT (MMU4, GPU0), qcsmmu8994.sys (func 002d3c),
+ * and downstream msm8994.dtsi / msm8994-v2.dtsi:
+ * - Venus MMIO: 0xfdc00000 len 0xff000 (VBIF at +0x80000, CPU at +0xc0000, wrapper at +0xe0000;
+ *   never touches MMU4 global space 0xfdc84000..0xfdc8bfff). IRQ: GSI 76 = GIC_SPI 44.
+ * - Venus SMMU (ACPI MMU4): 0xfdc84000 len 0xd000; context bank 0 (venus_ns) at 0xfdc8c000
+ *   (non-secure in CTXI, GSI 74 = GIC_SPI 42 edge); banks 1-4 are TrustZone-secure and omitted.
+ *   qcsmmu8994.sys maps MMU4 GUID c461b828-b8ad-4113-939a-8934272f9102 to sec_id 0 (TZ_DEVICE_VIDEO).
+ * - Firmware: W10M qcvss8994.mbn (VIDEO.VE.1.10-00038, 5 MiB ELF, PAS ID 9) loaded into
+ *   octagon's already-reserved venus_mem (0x0e200000, 5 MiB, no-map).
+ * - Clocks & GDSCs: MMCC VENUS0_{VCODEC0,AHB,AXI,OCMEMNOC,CORE0_VCODEC,CORE1_VCODEC,CORE2_VCODEC}_CLK
+ *   and VENUS_GDSC + VENUS_CORE{0,1,2}_GDSC, plus VDDCX OPP corner scaling.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/qcom-rpmpd.h>
+
+&soc {
+	/* no reg: global space (0xfdc84000-0xfdc8bfff) is TrustZone's, a read resets */
+	venus_iommu: iommu@fdc8c000 {
+		compatible = "qcom,msm8994-iommu", "qcom,msm-iommu-v1";
+		ranges = <0 0xfdc8c000 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		#iommu-cells = <1>;
+
+		clocks = <&mmcc VENUS0_AHB_CLK>,
+			 <&mmcc VENUS0_AXI_CLK>,
+			 <&mmcc VENUS0_VCODEC0_CLK>;
+		clock-names = "iface", "bus", "tbu";
+		assigned-clocks = <&mmcc VENUS0_VCODEC0_CLK>;
+		assigned-clock-rates = <100000000>;
+		power-domains = <&mmcc VENUS_GDSC>;
+		qcom,iommu-secure-id = <0>;
+
+		/* venus_ns (ACPI MMU4 bank 0, GSI 74) */
+		iommu-ctx@0 {
+			compatible = "qcom,msm-iommu-v1-ns";
+			reg = <0x0 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <GIC_SPI 42 IRQ_TYPE_EDGE_RISING>;
+		};
+	};
+
+	venus: video-codec@fdc00000 {
+		compatible = "qcom,msm8994-venus";
+		reg = <0xfdc00000 0xff000>;
+		interrupts = <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>;
+
+		power-domains = <&mmcc VENUS_GDSC>,
+				<&mmcc VENUS_CORE0_GDSC>,
+				<&mmcc VENUS_CORE1_GDSC>,
+				<&mmcc VENUS_CORE2_GDSC>,
+				<&rpmpd MSM8994_VDDCX>;
+		power-domain-names = "venus", "core0", "core1", "core2", "cx";
+
+		clocks = <&mmcc VENUS0_VCODEC0_CLK>,
+			 <&mmcc VENUS0_AHB_CLK>,
+			 <&mmcc VENUS0_AXI_CLK>,
+			 <&mmcc VENUS0_OCMEMNOC_CLK>,
+			 <&mmcc VENUS0_CORE0_VCODEC_CLK>,
+			 <&mmcc VENUS0_CORE1_VCODEC_CLK>,
+			 <&mmcc VENUS0_CORE2_VCODEC_CLK>;
+		clock-names = "core", "iface", "bus", "mbus",
+			      "core0", "core1", "core2";
+		assigned-clocks = <&mmcc VENUS0_VCODEC0_CLK>;
+		assigned-clock-rates = <100000000>;
+
+		iommus = <&venus_iommu 0>;
+		memory-region = <&venus_mem>;
+		operating-points-v2 = <&venus_opp_table>;
+
+		venus_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-100000000 {
+				opp-hz = /bits/ 64 <100000000>;
+				required-opps = <&rpmpd_opp_svs_soc>;
+			};
+
+			opp-150000000 {
+				opp-hz = /bits/ 64 <150000000>;
+				required-opps = <&rpmpd_opp_svs_soc>;
+			};
+
+			opp-240000000 {
+				opp-hz = /bits/ 64 <240000000>;
+				required-opps = <&rpmpd_opp_nom>;
+			};
+
+			opp-320000000 {
+				opp-hz = /bits/ 64 <320000000>;
+				required-opps = <&rpmpd_opp_nom>;
+			};
+
+			opp-510000000 {
+				opp-hz = /bits/ 64 <510000000>;
+				required-opps = <&rpmpd_opp_turbo>;
+			};
+		};
+
+		video-decoder {
+			compatible = "venus-decoder";
+		};
+
+		video-encoder {
+			compatible = "venus-encoder";
+		};
+	};
+};

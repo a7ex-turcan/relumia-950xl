@@ -15,6 +15,10 @@ TARGET_QCOM_SOC_FAMILY := msm8994
 # does nothing. Set before the inherit, whose options.mk only fills in what is unset
 TARGET_POWER_HAL := cityman
 
+# Hardware video decode/encode via Qualcomm Venus V4L2 M2M (#42)
+TARGET_MEDIA_C2_HAL := v4l2_codec2
+TARGET_V4L2_CODEC2_USE_EXAMPLE_CONFIGURATION := false
+
 $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 
 # Display: 1440x2560, 5.7" (515 ppi)

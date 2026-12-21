@@ -10,3 +10,6 @@ ak8975
 zpa2326_i2c
 tsl2772
 pn54x_i2c
+venus-core
+venus-dec
+venus-enc

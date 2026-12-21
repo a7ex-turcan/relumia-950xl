@@ -1,0 +1,190 @@
+diff --git a/v4l2/V4L2Decoder.cpp b/v4l2/V4L2Decoder.cpp
+index 9ceceb8..0b3219f 100644
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -11,6 +11,7 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <vector>
+ 
+ #include <base/bind.h>
+@@ -31,6 +32,38 @@ namespace {
+ // Extra buffers for transmitting in the whole video pipeline.
+ constexpr size_t kNumExtraOutputBuffers = 4;
+ 
++bool isAnnexBConfigOnly(const uint8_t* data, size_t size, VideoCodec codec) {
++    if (!data || size < 4) return false;
++    size_t numNals = 0;
++    size_t i = 0;
++    while (i + 3 < size) {
++        size_t scLen = 0;
++        if (data[i] == 0 && data[i + 1] == 0) {
++            if (data[i + 2] == 1) {
++                scLen = 3;
++            } else if (data[i + 2] == 0 && i + 3 < size && data[i + 3] == 1) {
++                scLen = 4;
++            }
++        }
++        if (scLen == 0) {
++            i++;
++            continue;
++        }
++        const size_t hdr = i + scLen;
++        if (hdr >= size) break;
++        numNals++;
++        if (codec == VideoCodec::H264) {
++            const uint8_t nt = data[hdr] & 0x1f;
++            if (nt >= 1 && nt <= 5) return false;
++        } else if (codec == VideoCodec::HEVC) {
++            const uint8_t nt = (data[hdr] >> 1) & 0x3f;
++            if (nt <= 31) return false;
++        }
++        i = hdr + 1;
++    }
++    return numNals > 0;
++}
++
+ bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
+     C2ReadView view = input.map().get();
+     const uint8_t* pos = view.data();
+@@ -209,7 +242,9 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
+     }
+     ALOG_ASSERT(format->fmt.pix_mp.pixelformat == inputPixelFormat);
+ 
+-    if (mInputQueue->allocateBuffers(kNumInputBuffers, V4L2_MEMORY_DMABUF) == 0) {
++    const enum v4l2_memory inputMemory = mIsSecure ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
++    const size_t numInputBuffers = mIsSecure ? kNumInputBuffers : 8;
++    if (mInputQueue->allocateBuffers(numInputBuffers, inputMemory) == 0) {
+         ALOGE("Failed to allocate input buffer.");
+         return false;
+     }
+@@ -467,6 +502,87 @@ void V4L2Decoder::pumpDecodeRequest() {
+             return;
+         }
+ 
++        if (!mIsSecure) {
++            C2ReadView view = mDecodeRequests.front().buffer->dmabuf.map().get();
++            if (view.error() != C2_OK) {
++                ALOGE("Failed to map input bitstream buffer: %d", view.error());
++                onError();
++                return;
++            }
++            const uint8_t* srcData = view.data();
++            const size_t srcSize = view.capacity();
++
++            if ((mCodec == VideoCodec::H264 || mCodec == VideoCodec::HEVC) &&
++                isAnnexBConfigOnly(srcData, srcSize, mCodec)) {
++                if (mCSDFromSave) {
++                    mPendingCSD.clear();
++                    mCSDFromSave = false;
++                }
++                if (mPendingCSD.size() + srcSize <= 65536) {
++                    mPendingCSD.insert(mPendingCSD.end(), srcData, srcData + srcSize);
++                }
++                auto request = std::move(mDecodeRequests.front());
++                mDecodeRequests.pop();
++                ALOGV("Buffered %zu bytes of CSD (total=%zu), bitstreamId=%d",
++                      srcSize, mPendingCSD.size(), request.buffer->id);
++                std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kOk);
++                continue;
++            }
++
++            std::optional<V4L2WritableBufferRef> inputBuffer = mInputQueue->getFreeBuffer();
++            if (!inputBuffer) {
++                ALOGV("There is no free input buffer.");
++                return;
++            }
++
++            const size_t csdSize = mPendingCSD.size();
++            const size_t totalSize = csdSize + srcSize;
++            const size_t planeSize = inputBuffer->getPlaneSize(0);
++            if (totalSize > planeSize) {
++                ALOGE("The input size (%zu) is not enough, we need %zu (csd=%zu, frame=%zu)",
++                      planeSize, totalSize, csdSize, srcSize);
++                onError();
++                return;
++            }
++
++            uint8_t* dst = static_cast<uint8_t*>(inputBuffer->getPlaneMapping(0));
++            if (!dst) {
++                ALOGE("Failed to map V4L2 MMAP input buffer.");
++                onError();
++                return;
++            }
++            if (csdSize > 0) {
++                memcpy(dst, mPendingCSD.data(), csdSize);
++                if (!mCSDFromSave) {
++                    mSavedCSD = mPendingCSD;
++                }
++                mPendingCSD.clear();
++                mCSDFromSave = false;
++            }
++            if (srcSize > 0) {
++                memcpy(dst + csdSize, srcData, srcSize);
++            }
++
++            auto request = std::move(mDecodeRequests.front());
++            mDecodeRequests.pop();
++
++            const int32_t bitstreamId = request.buffer->id;
++            ALOGV("QBUF MMAP to input queue, bitstreamId=%d, bytes=%zu (csd=%zu)",
++                  bitstreamId, totalSize, csdSize);
++            inputBuffer->setTimeStamp({.tv_sec = bitstreamId});
++            inputBuffer->setPlaneDataOffset(0, 0);
++            inputBuffer->setPlaneBytesUsed(0, totalSize);
++            if (!std::move(*inputBuffer).queueMMap()) {
++                ALOGE("%s(): Failed to QBUF MMAP to input queue, bitstreamId=%d",
++                      __func__, bitstreamId);
++                onError();
++                return;
++            }
++
++            mPendingDecodeCbs.insert(std::make_pair(bitstreamId, std::move(request.decodeCb)));
++            continue;
++        }
++
+         auto dma_buf_id = getDmabufId(mDecodeRequests.front().buffer->dmabuf.handle()->data[0]);
+         if (!dma_buf_id) {
+             ALOGE("Failed to get dmabuf id");
+@@ -602,6 +718,14 @@ void V4L2Decoder::flush() {
+         return;
+     }
+ 
++    mPendingCSD.clear();
++    if (!mSavedCSD.empty() && (mCodec == VideoCodec::H264 || mCodec == VideoCodec::HEVC)) {
++        mPendingCSD = mSavedCSD;
++        mCSDFromSave = true;
++    } else {
++        mCSDFromSave = false;
++    }
++
+     setState(State::Idle);
+ }
+ 
+diff --git a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+index c825f74..6f939a5 100644
+--- a/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
++++ b/v4l2/include/v4l2_codec2/v4l2/V4L2Decoder.h
+@@ -11,6 +11,7 @@
+ #include <memory>
+ #include <optional>
+ #include <utility>
++#include <vector>
+ 
+ #include <base/callback.h>
+ #include <base/memory/weak_ptr.h>
+@@ -123,6 +124,12 @@ private:
+     bool mIsSecure;
+     VideoCodec mCodec;
+ 
++    // Buffered Annex-B codec-specific data (SPS/PPS/VPS) to prepend onto the next VCL frame.
++    // Qualcomm Venus HFI 1.x does not trigger SOURCE_CHANGE on standalone SPS/PPS QBUFs.
++    std::vector<uint8_t> mPendingCSD;
++    std::vector<uint8_t> mSavedCSD;
++    bool mCSDFromSave = false;
++
+     // Tracks the last DMA buffer ID which was used for a given V4L2 input
+     // buffer ID. Used to try to avoid re-importing buffers.
+     unique_id_t mLastDmaBufferId[kNumInputBuffers];

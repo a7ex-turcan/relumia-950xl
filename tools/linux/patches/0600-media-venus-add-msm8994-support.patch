@@ -1,0 +1,183 @@
+From: relumia-950xl
+Subject: [PATCH 0600] media: venus: add MSM8994 (Venus 2.x / HFI 1.x) support
+
+Add qcom,msm8994-venus support for the Lumia 950 XL (Snapdragon 810,
+Venus 2.5HT/2.6HT, W10M firmware VIDEO.VE.1.10-00038 / qcvss8994.mbn).
+---
+--- a/drivers/media/platform/qcom/venus/core.h
++++ b/drivers/media/platform/qcom/venus/core.h
+@@ -23,7 +23,7 @@
+ #define VDBGH	"VenusHigh: "
+ #define VDBGFW	"VenusFW  : "
+ 
+-#define VIDC_CLKS_NUM_MAX		4
++#define VIDC_CLKS_NUM_MAX		7
+ #define VIDC_VCODEC_CLKS_NUM_MAX	2
+ #define VIDC_RESETS_NUM_MAX		2
+ 
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -179,6 +179,8 @@
+ 	switch (codec) {
+ 	case HFI_VIDEO_CODEC_H264:
+ 		return V4L2_PIX_FMT_H264;
++	case HFI_VIDEO_CODEC_HEVC:
++		return V4L2_PIX_FMT_HEVC;
+ 	case HFI_VIDEO_CODEC_H263:
+ 		return V4L2_PIX_FMT_H263;
+ 	case HFI_VIDEO_CODEC_MPEG1:
+@@ -297,7 +299,22 @@
+ 
+ 	core->dev = dev;
+ 
+-	core->base = devm_platform_ioremap_resource(pdev, 0);
++	if (of_device_is_compatible(dev->of_node, "qcom,msm8994-venus")) {
++		/*
++		 * On MSM8994 the Venus SMMU (MMU4, 0xfdc84000-0xfdc90fff) sits inside
++		 * Venus's 0xfdc00000-0xfdcfefff address span and its context bank 0
++		 * (0xfdc8c000) is already requested by qcom_iommu; map without an
++		 * exclusive request_mem_region().
++		 */
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++
++		core->base = res ? devm_ioremap(dev, res->start, resource_size(res))
++				 : ERR_PTR(-EINVAL);
++		if (!core->base)
++			core->base = ERR_PTR(-ENOMEM);
++	} else {
++		core->base = devm_platform_ioremap_resource(pdev, 0);
++	}
+ 	if (IS_ERR(core->base))
+ 		return PTR_ERR(core->base);
+ 
+@@ -559,6 +576,40 @@
+ 	.fwname = "qcom/venus-1.8/venus.mbn",
+ };
+ 
++static const struct freq_tbl msm8994_freq_table[] = {
++	{ 979200, 510000000 }, /* 4K UHD @ 30 */
++	{ 783360, 510000000 },
++	{ 489600, 320000000 }, /* 1080p @ 60 */
++	{ 244800, 150000000 }, /* 1080p @ 30 */
++	{ 108000, 100000000 }, /* 720p @ 30 */
++};
++
++static const struct reg_val msm8994_reg_preset[] = {
++	{ 0x800d8, 0x00000707 },
++	{ 0xe0020, 0x55555556 },
++	{ 0xe0024, 0x55555556 },
++	{ 0x80124, 0x00000003 },
++};
++
++static const struct venus_resources msm8994_res = {
++	.freq_tbl = msm8994_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(msm8994_freq_table),
++	.reg_tbl = msm8994_reg_preset,
++	.reg_tbl_size = ARRAY_SIZE(msm8994_reg_preset),
++	.clks = { "core", "iface", "bus", "mbus", "core0", "core1", "core2" },
++	.clks_num = 7,
++	.vcodec_pmdomains = (const char *[]) { "venus", "core0", "core1", "core2" },
++	.vcodec_pmdomains_num = 4,
++	.opp_pmdomain = (const char *[]) { "cx", NULL },
++	.max_load = 1281600, /* 4K@30 + 1080p@30 */
++	.hfi_version = HFI_VERSION_1XX,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xddc00000 - 1,
++	.fwname = "cityman/qcvss8994.mbn",
++};
++
+ static const struct freq_tbl msm8996_freq_table[] = {
+ 	{ 1944000, 520000000 },	/* 4k UHD @ 60 (decode only) */
+ 	{  972000, 520000000 },	/* 4k UHD @ 30 */
+@@ -935,6 +986,7 @@
+ 
+ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
++	{ .compatible = "qcom,msm8994-venus", .data = &msm8994_res, },
+ 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
+ 	{ .compatible = "qcom,msm8998-venus", .data = &msm8998_res, },
+ 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -293,21 +293,62 @@
+ 
+ static int core_get_v1(struct venus_core *core)
+ {
++	struct device *dev = core->dev;
++	const struct venus_resources *res = core->res;
++	struct device **opp_virt_dev;
+ 	int ret;
+ 
+ 	ret = core_clks_get(core);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = devm_pm_opp_set_clkname(core->dev, "core");
++	ret = devm_pm_opp_set_clkname(dev, "core");
+ 	if (ret)
+ 		return ret;
+ 
++	if (res->vcodec_pmdomains_num) {
++		struct dev_pm_domain_attach_data vcodec_data = {
++			.pd_names = res->vcodec_pmdomains,
++			.num_pd_names = res->vcodec_pmdomains_num,
++			.pd_flags = 0,
++		};
++
++		ret = devm_pm_domain_attach_list(dev, &vcodec_data, &core->pmdomains);
++		if (ret < 0)
++			return ret;
++	}
++
++	if (res->opp_pmdomain) {
++		ret = devm_pm_opp_attach_genpd(dev, res->opp_pmdomain, &opp_virt_dev);
++		if (ret)
++			return ret;
++
++		core->opp_pmdomain = *opp_virt_dev;
++		core->opp_dl_venus = device_link_add(dev, core->opp_pmdomain,
++						     DL_FLAG_RPM_ACTIVE |
++						     DL_FLAG_PM_RUNTIME |
++						     DL_FLAG_STATELESS);
++		if (!core->opp_dl_venus)
++			return -ENODEV;
++
++		ret = devm_pm_opp_of_add_table(dev);
++		if (!ret) {
++			core->has_opp_table = true;
++		} else if (ret != -ENODEV) {
++			dev_err(dev, "invalid OPP table in device tree\n");
++			return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+ static void core_put_v1(struct venus_core *core)
+ {
++	if (core->opp_dl_venus) {
++		device_link_del(core->opp_dl_venus);
++		core->opp_dl_venus = NULL;
++	}
+ }
+ 
+ static int core_power_v1(struct venus_core *core, int on)
+--- a/drivers/media/platform/qcom/venus/hfi_parser.c
++++ b/drivers/media/platform/qcom/venus/hfi_parser.c
+@@ -205,8 +205,12 @@
+ 	core->dec_codecs = codecs->dec_codecs;
+ 	core->enc_codecs = codecs->enc_codecs;
+ 
++	dev_info(core->dev, "HFI supported codecs: dec=%#x enc=%#x\n",
++		 core->dec_codecs, core->enc_codecs);
++
+ 	if (IS_V1(core)) {
+-		core->dec_codecs &= ~HFI_VIDEO_CODEC_HEVC;
++		if (!of_device_is_compatible(core->dev->of_node, "qcom,msm8994-venus"))
++			core->dec_codecs &= ~HFI_VIDEO_CODEC_HEVC;
+ 		core->dec_codecs &= ~HFI_VIDEO_CODEC_SPARK;
+ 		core->enc_codecs &= ~HFI_VIDEO_CODEC_HEVC;
+ 	}

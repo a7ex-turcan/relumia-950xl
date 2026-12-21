@@ -1,0 +1,65 @@
+From: relumia-950xl
+Subject: [PATCH 0601] iommu/qcom: msm8994: DMA domain, privileged map, and pool-order defer for Venus
+
+On msm8994 (with CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y), Venus (MMU4,
+sec_id 0) uses the DMA API directly and issues privileged AXI accesses
+(FSYNR0.PNU=1). Force IOMMU_DOMAIN_DMA, OR IOMMU_PRIV into mappings,
+and defer attach (-EPROBE_DEFER) until msm/GPU has initialized
+TrustZone's secure SMMU page-table pool (patch 0035).
+---
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -442,6 +442,12 @@
+ 
+ 	/* msm8994: TrustZone's pool first, see qcom_iommu_device_probe() */
+ 	if (qcom_iommu->ctx_restore) {
++		/*
++		 * Never let Venus (sec_id 0) give TrustZone its page-table pool
++		 * before msm has powered up MDSS and bound the GPU (patch 0035).
++		 */
++		if (qcom_iommu->sec_id == 0 && !qcom_iommu_sec_ptbl_done)
++			return -EPROBE_DEFER;
+ 		ret = qcom_iommu_sec_ptbl_init(qcom_iommu->dev);
+ 		if (ret)
+ 			return ret;
+@@ -536,6 +542,14 @@
+ 		return -ENODEV;
+ 
+ 	spin_lock_irqsave(&qcom_domain->pgtbl_lock, flags);
++	/*
++	 * msm8994 Venus (MMU4, sec_id 0): Venus issues privileged AXI
++	 * transactions (FSYNR0.PNU=1), and msm8994's SMMU refuses privileged
++	 * accesses to pages with AP[1] set (unprivileged). Map privileged.
++	 */
++	if (qcom_domain->iommu->ctx_restore && qcom_domain->iommu->sec_id == 0)
++		prot |= IOMMU_PRIV;
++
+ 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, GFP_ATOMIC, mapped);
+ 	spin_unlock_irqrestore(&qcom_domain->pgtbl_lock, flags);
+ 	return ret;
+@@ -725,8 +739,25 @@
+ 	return iommu_fwspec_add_ids(dev, &asid, 1);
+ }
+ 
++static int qcom_iommu_def_domain_type(struct device *dev)
++{
++	struct qcom_iommu_dev *qcom_iommu = dev_iommu_priv_get(dev);
++
++	/*
++	 * msm8994 Venus (sec_id 0) uses the DMA API directly rather than an
++	 * explicit iommu_domain, so with IOMMU_DEFAULT_PASSTHROUGH=y it would
++	 * stay on the identity domain and never trigger restore_sec_cfg(0) or
++	 * context bank programming. Force a translating DMA domain for it.
++	 */
++	if (qcom_iommu && qcom_iommu->ctx_restore && qcom_iommu->sec_id == 0)
++		return IOMMU_DOMAIN_DMA;
++
++	return 0;
++}
++
+ static const struct iommu_ops qcom_iommu_ops = {
+ 	.identity_domain = &qcom_iommu_identity_domain,
++	.def_domain_type = qcom_iommu_def_domain_type,
+ 	.capable	= qcom_iommu_capable,
+ 	.domain_alloc_paging = qcom_iommu_domain_alloc_paging,
+ 	.probe_device	= qcom_iommu_probe_device,

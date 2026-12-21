@@ -1,0 +1,54 @@
+From: relumia-950xl
+Subject: [PATCH 0602] clk: qcom: mmcc-msm8994: fix Venus vcodec0_clk_src and HW_CTRL subcore clocks
+
+1. Register vcodec0_clk_src in mmcc_msm8994_clocks[] (without it, all four
+   Venus vcodec branch clocks are orphaned at 0 Hz).
+2. Mark venus0_core{0,1,2}_vcodec_clk BRANCH_HALT_SKIP (as mmcc-sdm660 does
+   for the same 0x1048/0x104c/0x1054 CBCRs): their GDSCs are HW_CTRL, so
+   Venus hardware keeps the subcores power-gated while idle and the branch
+   halt bit remains set until firmware activates a subcore.
+---
+--- a/include/dt-bindings/clock/qcom,mmcc-msm8994.h
++++ b/include/dt-bindings/clock/qcom,mmcc-msm8994.h
+@@ -134,6 +134,7 @@
+ #define VENUS0_CORE2_VCODEC_CLK			124
+ #define AHB_CLK_SRC						125
+ #define FD_AHB_CLK						126
++#define VCODEC0_CLK_SRC					127
+ 
+ /* GDSCs */
+ #define VENUS_GDSC						0
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -2212,6 +2212,7 @@
+ 
+ static struct clk_branch venus0_core0_vcodec_clk = {
+ 	.halt_reg = 0x1048,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x1048,
+ 		.enable_mask = BIT(0),
+@@ -2227,6 +2228,7 @@
+ 
+ static struct clk_branch venus0_core1_vcodec_clk = {
+ 	.halt_reg = 0x104c,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x104c,
+ 		.enable_mask = BIT(0),
+@@ -2242,6 +2244,7 @@
+ 
+ static struct clk_branch venus0_core2_vcodec_clk = {
+ 	.halt_reg = 0x1054,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x1054,
+ 		.enable_mask = BIT(0),
+@@ -2510,6 +2513,7 @@
+ 	[VENUS0_CORE0_VCODEC_CLK] = &venus0_core0_vcodec_clk.clkr,
+ 	[VENUS0_CORE1_VCODEC_CLK] = &venus0_core1_vcodec_clk.clkr,
+ 	[VENUS0_CORE2_VCODEC_CLK] = &venus0_core2_vcodec_clk.clkr,
++	[VCODEC0_CLK_SRC] = &vcodec0_clk_src.clkr,
+ };
+ 
+ static struct gdsc *mmcc_msm8994_gdscs[] = {

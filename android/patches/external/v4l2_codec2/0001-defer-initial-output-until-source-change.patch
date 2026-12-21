@@ -1,0 +1,26 @@
+From: relumia-950xl
+Subject: [PATCH 0001] v4l2_codec2: defer initial output queue setup when G_FMT fails before source change
+
+Stateful V4L2 M2M decoders such as Qualcomm Venus (qcom-venus) return -EINVAL
+for VIDIOC_G_FMT on CAPTURE_MPLANE while in VENUS_DEC_STATE_INIT (after
+subscribing to V4L2_EVENT_SOURCE_CHANGE and starting OUTPUT_MPLANE, before
+the bitstream header is parsed).
+
+If getFormatInfo() is not yet available during setupInitialOutput(), defer
+output queue allocation/streamon until V4L2_EVENT_SOURCE_CHANGE triggers
+changeResolution(), which V4L2Decoder already supports cleanly.
+---
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -230,6 +230,11 @@ bool V4L2Decoder::setupInitialOutput() {
+         return false;
+     }
+ 
++    if (!getFormatInfo()) {
++        ALOGI("Capture format not ready before source change; deferring output queue setup");
++        return true;
++    }
++
+     if (!startOutputQueue(1, V4L2_MEMORY_DMABUF)) {
+         ALOGE("Failed to start initialy output queue");
+         return false;
