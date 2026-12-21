@@ -36,8 +36,9 @@ debug.cityman.boost_uclamp=50
 # while a finger is down (A/B, 3 rounds, 18 Dec)
 debug.cityman.boost_fg_uclamp=50
 # And the GPU's lowest speed: each gesture used to start at 27 MHz, 100-200 ms below what it needs.
-# Shade p90 69-77 -> 61 ms, drawer 57.6 -> 59.1 fps, no current measured (A/B, 18 Dec)
-debug.cityman.boost_gpu_hz=303000000
+# At native 1440p, 388 MHz (vs 303 MHz) cut drawer GPU median from 8.0 to 6.7 ms, halved GPU-late
+# frames, and pushed drawer to 58.6-59.0 fps at no extra drawer current (A/B 21 Dec).
+debug.cityman.boost_gpu_hz=388000000
 
 # SurfaceFlinger's wake-ups as work durations, and a 20.5 ms window for the app's frame (its default
 # is one vsync, 16.66 ms; SF keeps its own default, 15.66 ms). Frames whose UI and RenderThread work
@@ -53,3 +54,8 @@ debug.sf.late.app.duration=20500000
 # aborts on the mismatch at every enable (Live 19 Dec, docs/log.md). Without them the stack skips
 # those commands: Bluetooth turned on and discovered devices.
 bluetooth.core.le.vendor_capabilities.enabled=false
+
+# Scaled display mode for Settings -> Display -> Screen resolution (#9):
+# Native 1440x2560 is the default; 1080x1920 is exposed as a second HWC mode scaled up by MDP5
+# display planes in hardware (android/patches/external/drm_hwcomposer-upstream/0002).
+vendor.hwc.drm.scaled_modes=1080x1920

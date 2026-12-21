@@ -88,6 +88,18 @@ on boot
     # page it swaps in, and they cost CPU and memory (the 830 measured it, its #65). The swap
     # itself is zram.rc's swapon_all, which runs once persist.sys.zram_enabled is 1 (vendor.prop)
     write /proc/sys/vm/page-cluster 0
+    # Back >=2 MiB shmem/drm_gem buffers (8.3 MiB at 1080p, 14.7 MiB at 1440p) with 2 MiB folios
+    # so drm_gem_get_pages and qcom_iommu allocate/map 7-14 sections instead of 2040-3600 4 KiB pages.
+    write /sys/kernel/mm/transparent_hugepage/shmem_enabled within_size
+    # Keep GPU awake across pauses between flings (66 ms default collapsed the GPU + SMMU GDSC
+    # mid-interaction, forcing TrustZone restore_sec_cfg + context bank reprogram on the next frame).
+    write /sys/class/devfreq/fdb00000.gpu/device/power/autosuspend_delay_ms 250
+
+on property:debug.cityman.thp_shmem=*
+    write /sys/kernel/mm/transparent_hugepage/shmem_enabled ${debug.cityman.thp_shmem}
+
+on property:debug.cityman.gpu_autosuspend_ms=*
+    write /sys/class/devfreq/fdb00000.gpu/device/power/autosuspend_delay_ms ${debug.cityman.gpu_autosuspend_ms}
 
 # Clock caps, for measurements over adb and for a weak battery (#9, 17 Dec: a hot battery at 37 %
 # sagged to 3.38 V at 0.8 A, and LineageOS reset itself three times under load). debug.* can be set

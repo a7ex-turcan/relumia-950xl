@@ -75,6 +75,10 @@ TARGET_RECOVERY_FSTAB := $(DEVICE_PATH)/fstab/fstab.cityman
 TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888
 TARGET_RECOVERY_DENSITY := xxxhdpi
 
+# Triple-buffered client target for SurfaceFlinger (avoids double-buffer stalls when client
+# composition is used)
+NUM_FRAMEBUFFER_SURFACE_BUFFERS := 3
+
 TARGET_VENDOR_PROP += $(DEVICE_PATH)/properties/vendor.prop
 
 BOARD_VENDOR_SEPOLICY_DIRS += \

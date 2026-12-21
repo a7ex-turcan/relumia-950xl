@@ -9,7 +9,8 @@
 # build but synced after it kept an older mtime than its output and was skipped (17 Dec).
 SYNC="rsync -rlp --checksum --delete"
 set -euo pipefail
-REPO=/mnt/d/Projects/relumia-950xl
+REPO="${REPO:-/mnt/d/Projects/relumia-950xl}"
+ASSETS="${ASSETS:-/mnt/d/Projects/relumia-950xl}"
 SRC="${SRC:-$HOME/cityman-24.0}"
 cd "$SRC"
 
@@ -65,8 +66,8 @@ echo "== vendor/microsoft/cityman (firmware; local only, never committed)"
 V=vendor/microsoft/cityman
 rm -rf "$V"
 mkdir -p "$V/firmware/ath10k/QCA6174/hw3.0" "$V/firmware/qca" "$V/firmware/cityman"
-W="$REPO/dumps/w10m/firmware"
-cp "$REPO/out/fw/ath10k/QCA6174/hw3.0/firmware-6.bin" "$REPO/out/fw/ath10k/QCA6174/hw3.0/board-2.bin" \
+W="$ASSETS/dumps/w10m/firmware"
+cp "$ASSETS/out/fw/ath10k/QCA6174/hw3.0/firmware-6.bin" "$ASSETS/out/fw/ath10k/QCA6174/hw3.0/board-2.bin" \
 	"$V/firmware/ath10k/QCA6174/hw3.0/"
 cp "$W/bdwlan30.bin" "$V/firmware/ath10k/QCA6174/hw3.0/board.bin"     # W10M board data (#12)
 cp "$W/rampatch_tlv_3.2.tlv" "$V/firmware/qca/rampatch_00440302.bin"   # BT (#12)

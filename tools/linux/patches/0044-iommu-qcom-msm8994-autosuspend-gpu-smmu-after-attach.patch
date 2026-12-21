@@ -1,0 +1,107 @@
+From: relumia-950xl
+Subject: [PATCH 0044] iommu/qcom: msm8994: autosuspend GPU SMMU after attach
+
+On msm8994 (Lumia 950 XL) the GPU SMMU (sec_id 18) sits in OXILI_GX_GDSC and
+loses its secure configuration and context banks on every power collapse
+(patch 0035). Without autosuspend, qcom_iommu_unmap() called pm_runtime_get_sync()
+and pm_runtime_put_sync() on every unmap chunk: when freeing a 14.7 MiB 1440p
+buffer while the GPU was idle, each chunk powered OXILI_GX_GDSC on, called
+TrustZone restore_sec_cfg(18) (SMC), reprogrammed context banks, flushed TLBs,
+and immediately collapsed the GDSC again (~13.5% of RenderThread CPU in a shade
+profile: 7.1% __delay_cycles + 6.4% __arm_smccc_smc).
+
+Enable 250 ms runtime PM autosuspend ONLY for the GPU SMMU (ctx_restore &&
+sec_id == 18) and ONLY after qcom_iommu_attach_dev() -> init_domain() succeeds,
+leaving probe() and the display SMMU (sec_id 1) completely unchanged.
+---
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -59,6 +59,7 @@
+ 	 * power domain collapses, so reprogram them at every resume.
+ 	 */
+ 	bool			 ctx_restore;
++	bool			 use_autosuspend;
+ 	struct qcom_iommu_ctx	*ctxs[];   /* indexed by asid */
+ };
+ 
+@@ -455,7 +456,18 @@
+ 	if (ret < 0)
+ 		return ret;
+ 	ret = qcom_iommu_init_domain(domain, qcom_iommu, dev);
+-	pm_runtime_put_sync(qcom_iommu->dev);
++	if (ret == 0 && qcom_iommu->ctx_restore && qcom_iommu->sec_id == 18 &&
++	    !qcom_iommu->use_autosuspend) {
++		qcom_iommu->use_autosuspend = true;
++		pm_runtime_set_autosuspend_delay(qcom_iommu->dev, 250);
++		pm_runtime_use_autosuspend(qcom_iommu->dev);
++	}
++	if (qcom_iommu->use_autosuspend) {
++		pm_runtime_mark_last_busy(qcom_iommu->dev);
++		pm_runtime_put_autosuspend(qcom_iommu->dev);
++	} else {
++		pm_runtime_put_sync(qcom_iommu->dev);
++	}
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -546,11 +558,21 @@
+ 	 * cannot rely on the device_link.  Make sure the IOMMU is on to
+ 	 * avoid unclocked accesses in the TLB inv path:
+ 	 */
+-	pm_runtime_get_sync(qcom_domain->iommu->dev);
++	if (qcom_domain->iommu->use_autosuspend) {
++		if (pm_runtime_resume_and_get(qcom_domain->iommu->dev) < 0)
++			return 0;
++	} else {
++		pm_runtime_get_sync(qcom_domain->iommu->dev);
++	}
+ 	spin_lock_irqsave(&qcom_domain->pgtbl_lock, flags);
+ 	ret = ops->unmap_pages(ops, iova, pgsize, pgcount, gather);
+ 	spin_unlock_irqrestore(&qcom_domain->pgtbl_lock, flags);
+-	pm_runtime_put_sync(qcom_domain->iommu->dev);
++	if (qcom_domain->iommu->use_autosuspend) {
++		pm_runtime_mark_last_busy(qcom_domain->iommu->dev);
++		pm_runtime_put_autosuspend(qcom_domain->iommu->dev);
++	} else {
++		pm_runtime_put_sync(qcom_domain->iommu->dev);
++	}
+ 
+ 	return ret;
+ }
+@@ -566,7 +588,12 @@
+ 	if (pm_runtime_resume_and_get(qcom_domain->iommu->dev) < 0)
+ 		return;
+ 	qcom_iommu_tlb_sync(pgtable->cookie);
+-	pm_runtime_put_sync(qcom_domain->iommu->dev);
++	if (qcom_domain->iommu->use_autosuspend) {
++		pm_runtime_mark_last_busy(qcom_domain->iommu->dev);
++		pm_runtime_put_autosuspend(qcom_domain->iommu->dev);
++	} else {
++		pm_runtime_put_sync(qcom_domain->iommu->dev);
++	}
+ }
+ 
+ static void qcom_iommu_iotlb_sync(struct iommu_domain *domain,
+@@ -588,7 +615,12 @@
+ 	if (pm_runtime_get_if_active(qcom_domain->iommu->dev) <= 0)
+ 		return 0;
+ 	qcom_iommu_tlb_inv_context(qcom_domain);
+-	pm_runtime_put(qcom_domain->iommu->dev);
++	if (qcom_domain->iommu->use_autosuspend) {
++		pm_runtime_mark_last_busy(qcom_domain->iommu->dev);
++		pm_runtime_put_autosuspend(qcom_domain->iommu->dev);
++	} else {
++		pm_runtime_put(qcom_domain->iommu->dev);
++	}
+ 
+ 	return 0;
+ }
+@@ -1012,6 +1044,8 @@
+ {
+ 	struct qcom_iommu_dev *qcom_iommu = platform_get_drvdata(pdev);
+ 
++	if (qcom_iommu->use_autosuspend)
++		pm_runtime_dont_use_autosuspend(&pdev->dev);
+ 	pm_runtime_force_suspend(&pdev->dev);
+ 	platform_set_drvdata(pdev, NULL);
+ 	iommu_device_sysfs_remove(&qcom_iommu->iommu);

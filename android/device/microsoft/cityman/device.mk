@@ -18,14 +18,22 @@ TARGET_POWER_HAL := cityman
 $(call inherit-product, device/mainline/qcom-common/mainline_qcom-common.mk)
 
 # Display: 1440x2560, 5.7" (515 ppi)
-# The UI at 1080x1920, scaled up by the display engine (overlay/CitymanFrameworksOverlay, #9)
-PRODUCT_PACKAGES += \
-    CitymanFrameworksOverlay
+# Native 1440x2560 by default; drm_hwcomposer exposes 1080x1920 as a scaled display mode
+# (vendor.hwc.drm.scaled_modes=1080x1920), unlocking Settings -> Display -> Screen resolution
+# to switch live between 1440x2560 and 1080x1920 with hardware plane scaling and no reboot.
+# displayconfig/default.xml maps 1080x1920 -> 420 dpi and 1440x2560 -> 560 dpi so UI elements
+# keep the exact same physical size when switching resolutions.
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/displayconfig/default.xml:$(TARGET_COPY_OUT_VENDOR)/etc/displayconfig/default.xml
 PRODUCT_AAPT_CONFIG := normal
 PRODUCT_AAPT_PREF_CONFIG := xxxhdpi
 TARGET_SCREEN_HEIGHT := 2560
 TARGET_SCREEN_WIDTH := 1440
 $(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
+
+# Pre-forked Zygote app pool for faster cold app launches (overrides runtime_libart.mk ?=false)
+PRODUCT_SYSTEM_PROPERTIES += \
+    dalvik.vm.usap_pool_enabled=true
 
 # s2idle works on this kernel (Live, 16 Dec)
 TARGET_SUPPORTS_SUSPEND := true

@@ -1,0 +1,277 @@
+drm_hwcomposer: expose scaled logical display modes for internal panels
+
+Controlled by vendor.hwc.drm.scaled_modes (comma-separated WxH, e.g. 1080x1920).
+On a 1440x2560 internal panel, drm_hwcomposer keeps native 1440x2560 as the
+preferred default config and adds a second logical config (1080x1920) in its
+own config group backed by the same physical 1440x2560 KMS mode. When a scaled
+config is active, layer display_frames are scaled from the logical resolution
+to the physical CRTC resolution so MDP5 display planes scale in hardware with
+zero GPU composition.
+
+This unlocks stock Android Settings -> Display -> Screen resolution to switch
+live between Max resolution (1440x2560) and High resolution (1080x1920) with no
+reboot and automatic density scaling.
+
+diff --git a/hwc/HwcDisplay.cpp b/hwc/HwcDisplay.cpp
+index 75bc373..db7ebec 100644
+--- a/hwc/HwcDisplay.cpp
++++ b/hwc/HwcDisplay.cpp
+@@ -103,14 +103,43 @@ bool TransformHasOffsetValue(const float *matrix) {
+   return false;
+ }
+ 
++void ScaleLayerDisplayFrame(LayerData &layer,
++                            const HwcDisplayConfig *config) {
++  if (config == nullptr || !config->IsScaled())
++    return;
++  const auto &lm = config->mode.GetRawMode();
++  const auto &pm = config->GetPhysicalMode().GetRawMode();
++  if (!layer.pi.display_frame.i_rect || lm.hdisplay == 0 || lm.vdisplay == 0)
++    return;
++  auto &r = *layer.pi.display_frame.i_rect;
++  auto scale = [](int32_t v, uint32_t num, uint32_t den) -> int32_t {
++    const int64_t scaled = static_cast<int64_t>(v) * num;
++    const int32_t res = static_cast<int32_t>(
++        scaled >= 0 ? (scaled + den / 2) / den : (scaled - den / 2) / den);
++    if (res < 0)
++      return 0;
++    if (res > static_cast<int32_t>(num))
++      return static_cast<int32_t>(num);
++    return res;
++  };
++  r.left = scale(r.left, pm.hdisplay, lm.hdisplay);
++  r.top = scale(r.top, pm.vdisplay, lm.vdisplay);
++  r.right = scale(r.right, pm.hdisplay, lm.hdisplay);
++  r.bottom = scale(r.bottom, pm.vdisplay, lm.vdisplay);
++}
++
+ // Client target buffer may be updated since the composition was validated,
+ // so get the latest LayerData.
+ void UpdateClientTargetIfNeeded(const HwcLayer &client_layer,
+-                                LayerToPlaneJoiningPlan *composition_plan) {
++                                LayerToPlaneJoiningPlan *composition_plan,
++                                const HwcDisplayConfig *config) {
+   if (!composition_plan)
+     return;
+-  if (const auto client_z = composition_plan->client_z_order)
+-    composition_plan->plan[*client_z].layer = client_layer.GetLayerData();
++  if (const auto client_z = composition_plan->client_z_order) {
++    LayerData data = client_layer.GetLayerData();
++    ScaleLayerDisplayFrame(data, config);
++    composition_plan->plan[*client_z].layer = std::move(data);
++  }
+ }
+ 
+ }  // namespace
+@@ -998,6 +1027,7 @@ bool HwcDisplay::Init() {
+         .min_refresh_rate = Properties::MinRefreshRate(),
+         .max_refresh_rate = Properties::MaxRefreshRate(),
+         .force_disable_mrr = Properties::ForceDisableMrr(),
++        .scaled_modes = Properties::GetScaledModes(),
+     };
+     auto configs = configs_generator_.GenerateDisplayConfigs(*connector,
+                                                              params);
+@@ -1235,7 +1265,7 @@ AtomicCommitArgs HwcDisplay::CreateModesetCommit(
+     ALOGW("Attempting to create a modeset commit without a layer.");
+   }
+ 
+-  args.display_mode = config->mode;
++  args.display_mode = config->GetPhysicalMode();
+   args.power_mode = PowerMode::kOn;
+   args.composition = LayerToPlaneJoiningPlan::
+       CreateLayerToPlaneJoiningPlan(GetPipe(), std::move(composition_layers));
+@@ -1364,7 +1394,8 @@ CommitStatus HwcDisplay::TestComposition(
+ 
+ void HwcDisplay::PrepareCompositionForCommit(
+     CompositionPlanner::ValidatedComposition &composition) const {
+-  UpdateClientTargetIfNeeded(client_layer_, composition.composition_plan.get());
++  UpdateClientTargetIfNeeded(client_layer_, composition.composition_plan.get(),
++                             GetLastRequestedConfig());
+ }
+ 
+ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+@@ -1391,7 +1422,7 @@ std::optional<AtomicCommitArgs> HwcDisplay::CreateFrameUpdateCommit(
+       return std::nullopt;
+     }
+ 
+-    a_args.display_mode = staged_config->mode;
++    a_args.display_mode = staged_config->GetPhysicalMode();
+     a_args.seamless = true;
+   }
+ 
+@@ -1499,6 +1530,11 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+ 
+   ALOGW_IF(z_map.empty() && !cursor_layer.has_value(), "Empty composition");
+ 
++  const HwcDisplayConfig *active_config = GetLastRequestedConfig();
++  if (cursor_layer) {
++    ScaleLayerDisplayFrame(*cursor_layer, active_config);
++  }
++
+   std::vector<LayerData> composition_layers;
+ 
+   // now that they're ordered by z, add them to the composition
+@@ -1506,7 +1542,9 @@ HwcDisplay::CreateLayerToPlaneJoiningPlan(
+     if (!layer->IsLayerUsableAsDevice()) {
+       return nullptr;
+     }
+-    composition_layers.emplace_back(layer->GetLayerData());
++    LayerData data = layer->GetLayerData();
++    ScaleLayerDisplayFrame(data, active_config);
++    composition_layers.emplace_back(std::move(data));
+   }
+   auto composition = LayerToPlaneJoiningPlan::
+       CreateLayerToPlaneJoiningPlan(GetPipe(), std::move(composition_layers),
+@@ -1768,11 +1806,12 @@ bool HwcDisplay::NeedsClientLayerUpdate() const {
+ 
+ std::optional<LayerData> HwcDisplay::GetModesetLayerData(
+     const HwcDisplayConfig *new_config) {
+-  const uint32_t new_width = new_config->mode.GetRawMode().hdisplay;
+-  const uint32_t new_height = new_config->mode.GetRawMode().vdisplay;
++  const uint32_t new_width = new_config->GetPhysicalMode().GetRawMode().hdisplay;
++  const uint32_t new_height = new_config->GetPhysicalMode().GetRawMode().vdisplay;
+ 
+   const HwcDisplayConfig *active_config = GetCurrentConfig();
+   if (client_layer_.IsLayerUsableAsDevice() && active_config &&
++      !active_config->IsScaled() &&
+       // Reuse the client layer only when the CRTC is already active. After a
+       // teardown (power-off), the cached buffer may contain stale content that
+       // we do not want to rescan on modeset.
+@@ -1813,6 +1852,14 @@ void HwcDisplay::SetConfigGroupsForActiveConfig() {
+   const std::optional<LayerData> modeset_layer_data = GetModesetLayerData(
+       active_config);
+   for (auto &[_, config] : configs_.hwc_configs) {
++    // Configs with different logical resolutions must stay in distinct groups;
++    // otherwise SanitizeGroups() drops scaled modes at the same refresh rate.
++    if (config.mode.GetRawMode().hdisplay !=
++            active_config->mode.GetRawMode().hdisplay ||
++        config.mode.GetRawMode().vdisplay !=
++            active_config->mode.GetRawMode().vdisplay) {
++      continue;
++    }
+     AtomicCommitArgs commit_args = CreateModesetCommit(&config,
+                                                        modeset_layer_data);
+     commit_args.seamless = true;
+diff --git a/hwc/HwcDisplayConfigs.cpp b/hwc/HwcDisplayConfigs.cpp
+index 861c987..39408de 100644
+--- a/hwc/HwcDisplayConfigs.cpp
++++ b/hwc/HwcDisplayConfigs.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <optional>
+ #include <unordered_set>
+@@ -199,6 +200,47 @@ HwcDisplayConfigsGenerator::GenerateDisplayConfigs(
+     configs.preferred_config_id = configs.hwc_configs.begin()->first;
+   }
+ 
++  // Synthesize optional scaled logical modes for internal panels (e.g.
++  // vendor.hwc.drm.scaled_modes=1080x1920 on a 1440x2560 panel) so Android's
++  // Settings -> Display -> Screen resolution can switch live without a reboot.
++  if (connector.IsInternal() && !params.scaled_modes.empty()) {
++    const auto pref_it = configs.hwc_configs.find(configs.preferred_config_id);
++    if (pref_it != configs.hwc_configs.end()) {
++      const HwcDisplayConfig pref = pref_it->second;
++      const drmModeModeInfo &pm = pref.mode.GetRawMode();
++      size_t pos = 0;
++      while (pos < params.scaled_modes.size()) {
++        size_t comma = params.scaled_modes.find(',', pos);
++        std::string tok = params.scaled_modes.substr(
++            pos, comma == std::string::npos ? std::string::npos : comma - pos);
++        pos = (comma == std::string::npos) ? params.scaled_modes.size()
++                                           : comma + 1;
++        unsigned int sw = 0;
++        unsigned int sh = 0;
++        if (sscanf(tok.c_str(), "%ux%u", &sw, &sh) != 2 || sw == 0 || sh == 0 ||
++            sw >= pm.hdisplay || sh >= pm.vdisplay) {
++          continue;
++        }
++        drmModeModeInfo sm = pm;
++        sm.hdisplay = static_cast<uint16_t>(sw);
++        sm.vdisplay = static_cast<uint16_t>(sh);
++        sm.type &= ~DRM_MODE_TYPE_PREFERRED;
++        snprintf(sm.name, sizeof(sm.name), "%ux%u", sw, sh);
++        const ConfigId new_id = next_config_id_++;
++        const uint32_t new_group = next_group_id++;
++        configs.hwc_configs[new_id] = {
++            .id = new_id,
++            .group_id = new_group,
++            .mode = DrmMode(&sm),
++            .output_type = pref.output_type,
++            .physical_mode = pref.mode,
++        };
++        ALOGI("Added scaled display config id=%d (%ux%u -> %ux%u, group=%u)",
++              new_id, sw, sh, pm.hdisplay, pm.vdisplay, new_group);
++      }
++    }
++  }
++
+   return configs;
+ }
+ 
+diff --git a/hwc/HwcDisplayConfigs.h b/hwc/HwcDisplayConfigs.h
+index 1c78428..cfb5d58 100644
+--- a/hwc/HwcDisplayConfigs.h
++++ b/hwc/HwcDisplayConfigs.h
+@@ -19,6 +19,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <optional>
++#include <string>
+ 
+ #include "drm/DrmMode.h"
+ 
+@@ -43,6 +44,15 @@ struct HwcDisplayConfig {
+   uint32_t group_id{};
+   DrmMode mode{};
+   OutputType output_type{};
++  // When set, |mode| is a logical resolution advertised to SurfaceFlinger and
++  // |physical_mode| is the underlying KMS panel mode; HwcDisplay scales each
++  // layer display_frame from |mode| to |physical_mode| on hardware planes.
++  std::optional<DrmMode> physical_mode{};
++
++  const DrmMode &GetPhysicalMode() const {
++    return physical_mode ? *physical_mode : mode;
++  }
++  bool IsScaled() const { return physical_mode.has_value(); }
+ };
+ 
+ struct HwcDisplayConfigs {
+@@ -67,6 +77,7 @@ struct HwcConfigParameters {
+   std::optional<float> min_refresh_rate = std::nullopt;
+   std::optional<float> max_refresh_rate = std::nullopt;
+   bool force_disable_mrr = false;
++  std::string scaled_modes{};
+ };
+ 
+ class HwcDisplayConfigsGenerator {
+diff --git a/utils/properties.cpp b/utils/properties.cpp
+index 06bb4fc..e3cd548 100644
+--- a/utils/properties.cpp
++++ b/utils/properties.cpp
+@@ -348,4 +348,10 @@ auto Properties::GetPrimaryDisplay() -> std::string {
+   return {disp};
+ }
+ 
++auto Properties::GetScaledModes() -> std::string {
++  char val[PROPERTY_VALUE_MAX];
++  property_get("vendor.hwc.drm.scaled_modes", val, "");
++  return {val};
++}
++
+ }  // namespace android::drm_hwcomposer
+diff --git a/utils/properties.h b/utils/properties.h
+index 0ea6a7c..b7c3e49 100644
+--- a/utils/properties.h
++++ b/utils/properties.h
+@@ -74,6 +74,7 @@ class Properties {
+   static auto GetEdidOverridePath(std::string conn) -> std::string;
+   static auto GetPortOverride(std::string conn) -> long;
+   static auto GetPrimaryDisplay() -> std::string;
++  static auto GetScaledModes() -> std::string;
+ };
+ 
+ }  // namespace android::drm_hwcomposer

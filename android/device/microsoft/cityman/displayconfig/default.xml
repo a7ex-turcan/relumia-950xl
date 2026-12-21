@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: relumia-950xl contributors
+    SPDX-License-Identifier: Apache-2.0
+-->
+<displayConfiguration>
+    <densityMapping>
+        <density>
+            <width>1080</width>
+            <height>1920</height>
+            <density>420</density>
+        </density>
+        <density>
+            <width>1440</width>
+            <height>2560</height>
+            <density>560</density>
+        </density>
+    </densityMapping>
+</displayConfiguration>
