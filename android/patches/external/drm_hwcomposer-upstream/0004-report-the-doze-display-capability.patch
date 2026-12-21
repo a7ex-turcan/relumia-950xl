@@ -1,0 +1,23 @@
+drm_hwcomposer: report the DOZE display capability
+
+SurfaceFlinger's HWComposer sends DOZE and DOZE_SUSPEND only to a display
+that lists DisplayCapability::DOZE, and turns both into ON otherwise, so
+HwcDisplay::IsDozeSupported() (patch 0003: true with a panel low-power
+switch) never reached the composer: Android dozed, the composer got ON,
+and the panel stayed in its normal mode (Lumia 950 XL, #49, 21 Dec).
+
+diff -ruN a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -398,6 +398,11 @@
+   if (display->HasBacklight()) {
+     caps->emplace_back(DisplayCapability::BRIGHTNESS);
+   }
++  // SurfaceFlinger sends DOZE and DOZE_SUSPEND only to a display that lists
++  // this capability; without it, it turns both into ON.
++  if (display->IsDozeSupported()) {
++    caps->emplace_back(DisplayCapability::DOZE);
++  }
+   return ndk::ScopedAStatus::ok();
+ }
+ 
