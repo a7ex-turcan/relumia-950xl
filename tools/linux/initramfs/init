@@ -52,8 +52,10 @@ sleep 2
 #  - XBOOTLDR holds /cityman/boot-shell-once (removed here);
 #  - the last reset was a PMIC watchdog bite (PON POFF_REASON1 0x04: a panic or a hang), so a
 #    crashing Android cannot loop;
+#  - the battery is below ANDROID_MIN_PCT (#45: at low charge Android's own boot resets in a loop);
 #  - anything is missing or fails.
 ANDROID_MSG=""
+ANDROID_MIN_PCT=25
 part_dev() {
     for U in /sys/class/block/mmcblk*p*/uevent; do
         grep -qx "PARTNAME=$1" "$U" 2>/dev/null || continue
@@ -90,12 +92,18 @@ boot_android() {
     mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
     R=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x80c)) count=1 2>/dev/null | cut -d' ' -f2)
     if [ "$R" = 04 ]; then umount $X; ANDROID_MSG="last reset was a PMIC watchdog bite"; return 1; fi
+    # Too little charge for Android's boot (#45, 20 Dec: at 15 % and 20 % Android's early boot pulled
+    # the battery under its undervoltage lockout within ~10 s, over and over, until it was flat):
+    # stay in the shell, which boots lighter and keeps USB. BATT is read before log_reset, below.
+    if [ -n "$BATT" ] && [ "$BATT" -lt $ANDROID_MIN_PCT ] 2>/dev/null; then
+        umount $X; ANDROID_MSG="battery at $BATT % (LineageOS needs $ANDROID_MIN_PCT %)"; return 1
+    fi
     for f in Image ramdisk.img cmdline.txt; do
         [ -s $A/$f ] || { umount $X; ANDROID_MSG="no $f in /cityman/android"; return 1; }
     done
     CMD="$(cat $A/cmdline.txt) oops=panic"
-    echo "LineageOS: kexec from $XD (poff ${R:-?})"
-    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
+    echo "LineageOS: kexec from $XD (poff ${R:-?}, battery ${BATT:-?} %)"
+    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, battery ${BATT:-?} %, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
     cityman-kexec $A/Image $A/ramdisk.img "$CMD"
     umount $X
     ANDROID_MSG="cityman-kexec failed"; return 1
@@ -105,7 +113,8 @@ boot_android() {
 # the time (the PMIC RTC), the boot entry, then 0x808-0x80f in order: PON_REASON1 (why it powered on),
 # 0x809, WARM_RESET_REASON1/2, POFF_REASON1/2 (why it last powered off: POFF1 0x02 PS_HOLD, 0x04 PMIC
 # watchdog; POFF2 0x10 thermal fault, 0x20 undervoltage (UVLO), 0x40 over-temperature, 0x80 stage 3
-# reset), 0x80e, 0x80f. Read with only these 8 register lines, never the whole regmap file.
+# reset), 0x80e, 0x80f. Read with only these 8 register lines, never the whole regmap file. Then the
+# battery's charge ("batt 61%", "batt ?%" when it could not be read).
 log_reset() {
     mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
     PON=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x808)) count=8 2>/dev/null | cut -d' ' -f2 | tr '\n' ' ')
@@ -118,10 +127,21 @@ log_reset() {
         L=/mnt/xbl-log/cityman/resets.log
         # keep it small: the last 500 lines
         [ -f $L ] && [ $(wc -l < $L) -gt 600 ] && tail -500 $L > $L.tmp && mv $L.tmp $L
-        echo "$(date '+%F %T') $1 pon/warm/poff 808-80f: $PON" >> $L
+        echo "$(date '+%F %T') $1 pon/warm/poff 808-80f: $PON batt ${BATT:-?}%" >> $L
     fi
     sync; umount /mnt/xbl-log
 }
+# The battery's charge in percent (the fuel gauge's MONOTONIC_SOC), read only, through this kernel's
+# qcom_pmi8994_fg.ko, unloaded again so that session-up loads its own; empty when unreadable. For
+# resets.log and boot_android's low-charge check (#45).
+BATT=""
+if [ -f /lib/modules/qcom_pmi8994_fg.ko ] && insmod /lib/modules/qcom_pmi8994_fg.ko 2>/dev/null; then
+    for i in 1 2 3 4 5; do
+        BATT=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null) && [ -n "$BATT" ] && break
+        sleep 1
+    done
+    rmmod qcom_pmi8994_fg 2>/dev/null
+fi
 if grep -q 'cityman\.boot=android' /proc/cmdline; then
     log_reset lineage
 else

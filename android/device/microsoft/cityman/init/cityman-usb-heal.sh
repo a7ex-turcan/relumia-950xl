@@ -33,6 +33,14 @@
 # resume "configured" counts again only once the host has enumerated the gadget, proven by 8 or more
 # dwc3 interrupts since the resume (an enumeration raises dozens; an idle link raises none).
 #
+# "configured" is stale after an unbind too, with no suspend at all: on 20 Dec at 10:40 the gadget
+# was unbound 46.6 s into the boot (FunctionFS's unbind, which dwc3 logs as "request ... was not
+# queued to ep0out"; the bad boot of 19 Dec 16:05 has it at 40.3 s, good boots never), nothing
+# bound it again, and the UDC said "configured" for the next 22 h with no host link, so the loop
+# called it good. So "configured" counts only while a gadget is bound to the UDC: its "function"
+# file (read under the UDC core's lock, not the configfs gadget's, which stayed held on 19 Dec)
+# names the gadget.
+#
 # Beside the loop runs a watcher that reads no USB file, so whatever holds the loop cannot hold it
 # too. The loop leaves a heartbeat in /dev (tmpfs) every pass. When it has not beaten for 60 s, the
 # watcher logs where the loop and its children wait (wchan and kernel stack), and every blocked
@@ -53,6 +61,7 @@
 
 UDC=$(getprop sys.usb.controller)
 STATE=/sys/class/udc/$UDC/state
+FN=/sys/class/udc/$UDC/function
 G=/config/usb_gadget/g1/UDC
 U=/sys/class/power_supply/usb
 HB=/dev/cityman-usb.hb
@@ -71,11 +80,32 @@ done
 say() { echo "<5>cityman-usb: $*" > /dev/kmsg; }
 uptime_s() { read up _ < /proc/uptime; up=${up%.*}; }
 kids() { for c in $(pgrep -P $1); do echo $c; kids $c; done; }
-# A USB host on VBUS: the charger sees one (SDP/CDP), not a wall charger (DCP)
+# A USB host on VBUS: the charger sees one (SDP/CDP), not a wall charger (DCP). This phone's D+/D-
+# are dead, so the charger's detection can end in "other", which the battery driver reports as DCP
+# (#38, 20 Dec 10:40: on the PC's port, adb for a few seconds, then no USB, no wakelock and no
+# fall-back). So in a VBUS session where the gadget was configured and the dwc3 core took 8 or more
+# interrupts (a host enumerating it; a wall charger never does, and a stale "configured" brings no
+# interrupts) the port counts as a host until VBUS goes away, whatever the detection said.
+hostseen=0
+vbase=0
 host_now() {
 	host=0
 	if [ "$(cat $U/online 2>/dev/null)" = 1 ]; then
-		case "$(cat $U/usb_type 2>/dev/null)" in *"[DCP]"*) ;; *) host=1 ;; esac
+		case "$(cat $U/usb_type 2>/dev/null)" in
+		*"[DCP]"*)
+			hirq=$(dwc3_irqs)
+			if [ $hostseen = 0 ] && [ "$(cat $STATE 2>/dev/null)" = configured ] &&
+				[ $((${hirq:-0} - vbase)) -ge 8 ]; then
+				hostseen=1
+				say "a host on a port the charger calls DCP (configured, $((${hirq:-0} - vbase)) dwc3 interrupts)"
+			fi
+			host=$hostseen ;;
+		*) host=1 ;;
+		esac
+	else
+		hostseen=0
+		hirq=$(dwc3_irqs)
+		vbase=${hirq:-0}
 	fi
 }
 
@@ -185,14 +215,15 @@ while :; do
 		fi
 	fi
 	st=$(cat $STATE 2>/dev/null)
+	fn=$(cat $FN 2>/dev/null)
 	cfg=$(getprop sys.usb.config)
-	[ "$st" = configured ] && [ $resumed = 0 ] && seen=1
-	now="'$st', host $host, $cfg, configured since the bind $seen, unproven since a resume $resumed"
+	[ "$st" = configured ] && [ -n "$fn" ] && [ $resumed = 0 ] && seen=1
+	now="'$st', bound to ${fn:-nothing}, host $host, $cfg, configured since the bind $seen, unproven since a resume $resumed"
 	[ "$now" != "$last" ] && say "$now"
 	last=$now
 	good=0
 	if [ $host = 0 ] || [ -z "$cfg" ] || [ "$cfg" = none ] ||
-		{ [ $resumed = 0 ] && { [ "$st" = configured ] || { [ "$st" = suspended ] && [ $seen = 1 ]; }; }; }; then
+		{ [ $resumed = 0 ] && [ -n "$fn" ] && { [ "$st" = configured ] || { [ "$st" = suspended ] && [ $seen = 1 ]; }; }; }; then
 		good=1
 	fi
 	uptime_s
@@ -210,7 +241,7 @@ while :; do
 	n=$((n + 1))
 	pol=""
 	[ $((n % 2)) = 0 ] && pol="$(flip), "
-	say "'$st' for ${bad} s with a host on VBUS ($cfg, UDC '$(cat $G)'): ${pol}re-bind $n"
+	say "'$st', bound to ${fn:-nothing}, for ${bad} s with a host on VBUS ($cfg, UDC '$(cat $G)'): ${pol}re-bind $n"
 	rebind
 	bad=0
 	[ $wait -lt 120 ] && wait=$((wait * 2))
