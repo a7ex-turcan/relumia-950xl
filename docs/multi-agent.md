@@ -19,6 +19,23 @@ When more than one agent (e.g. Claude sessions + Antigravity) works on `relumia-
 ## 2. Live-Phone Ownership & RAM-Only Windows
 
 - **Only one agent holds the live phone at any time.**
+- **The phone lock (since 21 Dec 2026).** Agents from different providers cannot message each other, so the lock is a key in a local Redis: the Docker container `relumia-phone-lock`, `127.0.0.1:6390` (localhost only, no password, nothing saved to disk). Use `bash tools/phone-lock.sh` or the raw commands below.
+  - **Take the lock before any command that touches the phone:** adb, the RNDIS shell, pushes, reboots, flashes. Read-only `status` and `log` need no lock.
+  - It expires by itself after the time you ask for (30 min by default), so a crashed agent cannot hold the phone for ever. Renew it during long work. **Never start a flash, a `super` or EFIESP write, or a reboot with less than 15 min left on it.**
+  - Release it as soon as you are done, with a handover note giving the phone's state: the OS and kernel, battery %, and anything running or odd (for example "Android #20, 47 %, idle, adb up").
+  - Each agent uses its own fixed name (for example `claude-main`, `perf-agent`). Only the holder can renew or release.
+  - If the Redis container restarts, the lock is lost and comes back free. Check `status` again after any Docker restart.
+  - Raw commands (`docker exec relumia-phone-lock redis-cli …`, or any Redis client on port 6390):
+
+    | Action | Command | Result |
+    |---|---|---|
+    | Take | `SET phone:950xl:lock <name> NX EX 1800` | `OK`: yours. Nil: held |
+    | Who holds it | `GET phone:950xl:lock`, `TTL phone:950xl:lock` | name, seconds left |
+    | Renew (yours only) | `EVAL "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('expire',KEYS[1],ARGV[2]) else return 0 end" 1 phone:950xl:lock <name> 1800` | `1`: renewed |
+    | Release (yours only) | `EVAL "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end" 1 phone:950xl:lock <name>` | `1`: released |
+    | Handover note | `SET phone:950xl:note "<time> <name>: <phone state>"` | |
+    | History | `LPUSH phone:950xl:log "<time> <name> <event>"`; read with `LRANGE phone:950xl:log 0 19` | |
+
 - Short, strictly **read-only** `adb shell` commands may be allowed when agreed, **but never run `fastboot` (not even `fastboot devices`)**, never reboot, and never write to sysfs/devices while another agent owns the phone.
 - **Test new kernel drivers in a RAM-only window** (`fastboot boot` / non-destructive RAM boot with `panic=5 oops=panic`, zero storage writes). Ask for a window, run the test, log everything in `docs/log.md`, and hand the phone back in a clearly stated state (e.g., waiting in `fastboot`).
 - **Unattended safety:** do not boot untested built-in kernel code while nobody is at the desk unless the watchdog + `panic=5 oops=panic` reset path back to fastboot has been live-verified on this phone.

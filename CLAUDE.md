@@ -117,7 +117,7 @@ This repository is **PUBLIC** (`a7ex-turcan/relumia-950xl`). **Never commit, pus
 
 When multiple agents (Claude sessions, Antigravity, etc.) work in parallel on subsystems (graphics, Wi-Fi, audio, sensors, camera, flash, modem), follow [docs/multi-agent.md](docs/multi-agent.md):
 - **One git worktree per agent** under `vendor/wt-<topic>` on a topic branch — never edit another agent's worktree or the main checkout uninvited.
-- **One owner of the live phone at a time.** Only the session holding the current window runs `fastboot` or reboots/flashes the phone. Never run even `fastboot devices` while another agent owns the phone.
+- **One owner of the live phone at a time, by the phone lock** (since 21 Dec: a separate performance agent from another provider shares the phone). **Run `bash tools/phone-lock.sh acquire claude-main [min] [note]` before any adb, shell, push, reboot or flash, and `release claude-main "<phone state>"` when done.** `status` shows the holder and the last handover note. The lock lives in the Docker container `relumia-phone-lock` (127.0.0.1:6390); the protocol is in docs/multi-agent.md. Never start a flash or a reboot with under 15 min left on the lock. Never run even `fastboot devices` while another agent holds it.
 - **Heavy builds one at a time & memory-capped.** Check free PC RAM + Windows commit before starting a kernel build (Docker `--cpus=2 --memory=2g`, isolated build volume per worktree) or a LineageOS build (dedicated memory-limited WSL cgroup).
 - **Non-overlapping numbering from Day 1:**
   - Kernel patches (`tools/linux/patches/`): `0000+` display/GPU/core, `0100+` Wi-Fi/BT, `0200+` input/sensors/NFC/battery, `0300+` camera/flash/backlight, `0400+` audio, `0500+` modem/USB-C.
