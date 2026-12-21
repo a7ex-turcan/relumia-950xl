@@ -2,7 +2,7 @@
 
 Goal: an always-on display in LineageOS that uses the panel's own low-power mode, the way Windows 10 Mobile's Glance screen did, not just a dim full-power screen.
 
-Status (21 Dec): Windows' Glance sequence is decoded, and its pieces were tried by hand in the Linux shell (see [Live results](#live-results-21-dec)). The panel has two 8-colour modes and partial mode. Its low-power mode does not save power without Windows' display-supply switch, which has not been tried.
+Status (21 Dec): Windows' Glance sequence is decoded, with its display-supply side, and all of it works by hand in the Linux shell (see [Live results](#live-results-21-dec)). The panel has two 8-colour modes and partial mode, and its low-power mode runs with the LAB/IBB supplies off. At Windows' Glance brightness it draws no measurably less than normal mode.
 
 ## What Android needs (from the Lumia 830)
 
@@ -87,7 +87,15 @@ A PMIC record carries a `PmSetPmicConfig` bit mask for the PMI8994's LAB/IBB, th
 | `0x10` / `0x08` | IBB short-circuit protection on / off | off | on |
 | `0x40` / `0x20` | LAB short-circuit protection on / off | off | on |
 
-During Glance, Windows stops the IBB (ELVSS) from following the panel's SWIRE pulses, which probably keeps the voltage fixed while the panel is in its low-power mode. These are PMIC writes: they need the owner's OK, and the first live probe goes without them.
+`qcpmic8994.sys` (`HandlePmicIbbLabRequest`) turns the three requests into masked writes in PMI8994 SID 3. The IBB is at `0xdc00` and the LAB at `0xde00` (*Live*: types `0x20` and `0x24`). `SPARE_CTL` is secured: `A5` goes to `+0xD0` first.
+
+| Request | Register | Normal | Glance |
+|---|---|---|---|
+| IBB short-circuit protection | IBB `SPARE_CTL` `0xdc60`, bits 5:0 | `0x00` | `0x01` |
+| LAB short-circuit protection | LAB `SPARE_CTL` `0xde60`, bits 3:0 | `0x00` | `0x01` |
+| IBB SWIRE control | IBB `ENABLE_CTL` `0xdc46`, bits 7:6 | `01`: SWIRE ready, the panel's SWIRE line switches the IBB | `00`: **the IBB off** |
+
+So in Glance, Windows switches the panel's ELVSS supply off, and the LAB (ELVDD) follows it: the panel powers itself in its low-power mode. The boot state of this unit is Windows' normal state (*Live*). `tools/phone/kmod/labibb` makes these writes (`state=glance`, `state=normal`); the owner OK'd LAB/IBB writes on 21 Dec.
 
 ## Live results (21 Dec)
 
@@ -122,11 +130,31 @@ Screen power, as a change in the battery's charge current at a fixed 1200 mA inp
 
 - On this AMOLED, a black screen in normal mode costs no more than display off. An always-on display can use normal mode: it pays only for the lit pixels, plus whatever keeps the SoC awake.
 - In command mode, msm sends a frame only when the content changes. Between minute updates the panel refreshes itself from its own memory.
-- The low-power bits cost *more* with the display supply in its normal state. Windows switched that supply on Glance entry (IBB SWIRE control off, short-circuit protection on). Trying that needs PMI8994 LAB/IBB register writes, so the owner's OK.
+- The low-power bits cost *more* with the display supply in its normal state.
+
+With Windows' supply state as well (`docs/log.md`, 21 Dec 14:40). The input limit was pinned at 500 mA, so the numbers are lower than above:
+
+- Windows' full entry on the test image: **both supplies report off, and the panel shows the partial band in 8 colours at its dim level.**
+- Black frame: normal +30 … +39 mA; Glance `53 27` +29/+36; Glance `53 26` +34; `53 27` without the supply switch −19 mA. The supply switch removes the extra cost; on black there is nothing left to save.
+- Clock-like image (6.4 % of the pixels lit, inside the partial band):
+
+| Clock image | Charge current |
+|---|---|
+| normal, brightness `0x80` | +35 mA |
+| normal, Windows' 10 % (`0x19`) | +44, +45, +44 mA |
+| Glance `53 27` (low-power + partial + supplies off) | +43, +43 mA |
+| Glance `53 26` | +47 mA |
+
+**At Windows' Glance brightness the low-power mode draws no measurably less than normal mode (within ~3 mA, about 10 mW).** The whole phone draws about 0.4–0.5 A in the shell with the display on. So the panel's mode is not what decides an always-on display's battery life. What decides it is whether the SoC can sleep while the panel keeps showing the picture from its own memory, which command mode makes possible.
 
 ## Plan
 
 1. ~~Decode Windows' Glance sequence.~~ Done 21 Dec.
 2. ~~Live probe in the Linux shell.~~ Done 21 Dec: both 8-colour modes and partial mode work; the low-power bits cost power without the supply switch.
-3. Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %. Doze can suspend the phone, so test only with the owner present (CLAUDE.md, #36).
-4. Hook the panel's low-power mode into Android's DOZE state: a panel driver path, plus drm_hwcomposer or a vendor service to switch it. For DOZE_SUSPEND (the SoC asleep, the panel showing), the display must stay on through a system suspend; today msm's suspend disables the CRTC and the panel driver sends display off and sleep in.
+3. ~~Windows' supply state.~~ Done 21 Dec: the low-power mode runs with LAB/IBB off and then costs the same as normal mode at 10 %.
+4. Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %. Doze can suspend the phone, so test only with the owner present (CLAUDE.md, #36).
+5. The panel's low-power mode in Android's DOZE: Windows' Glance look (8 colours, dim, supplies off).
+   - **drm_hwcomposer:** its DRM backend reports no doze support (`SupportsDoze()` false), and even with it, doze only means "display active": nothing reaches the kernel (`external/drm_hwcomposer`, checked 21 Dec). It needs to report doze for msm and tell the kernel on DOZE / DOZE_SUSPEND.
+   - **The panel driver:** a low-power switch (a sysfs knob or a DRM property) that sends Windows' entry and exit sequences and sets LAB/IBB through SID 3's regmap.
+   - Partial mode only if Android's AOD content allows it: the clock moves around against burn-in.
+6. **DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.** This is the battery win, not step 5. In command mode the panel refreshes from its own memory, and in its low-power mode it powers itself. Today msm's suspend disables the CRTC and the panel driver sends display off and sleep in. The panel must stay on through a system suspend while MDSS powers down, and come back without a re-init.

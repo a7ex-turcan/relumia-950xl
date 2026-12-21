@@ -3,7 +3,7 @@
  * cityman: send DCS commands to the panel by hand, through the panel driver's own DSI
  * devices, and read DCS registers back. For #49 (the AMOLED's low-power modes).
  *
- *   insmod dcs_send.ko cmds=28/f0,5a,5a/d20/12/30,03,00,04,ff/53,27/29 reads=0a,0e
+ *   insmod dcs_send.ko cmds=28/f0,5a,5a/d20/12/30,03,00,04,ff/53,27/29 reads=0x0a,0x0e
  *
  * cmds: commands separated by '/', each a comma-separated list of hex bytes (the DCS
  * command first); "dN" waits N ms. A command goes to DSI0, then DSI1, as the panel driver
@@ -14,7 +14,9 @@
  * reads: DCS commands to read, rlen bytes each, on DSI1 (the panel answers only there).
  *
  * Needs the display up (tools/display-up.sh): the msm DSI host refuses transfers while it
- * is powered down. It does its work at load and then refuses to stay loaded (-ENODEV).
+ * is powered down. It does its work at load and stays loaded: rmmod dcs_send before the next
+ * insmod. (It used to refuse to load, -ENODEV, but busybox insmod then retries with init_module()
+ * and the module's work runs twice.)
  * Build: make -C /src O=/build/kbuild ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- M=<this dir> modules
  */
 #include <linux/delay.h>
@@ -146,9 +148,14 @@ static int __init dcs_send_init(void)
 	}
 done:
 	put_device(&dsi0->dev);
-	return -ENODEV;
+	return 0;
 }
 module_init(dcs_send_init);
+
+static void __exit dcs_send_exit(void)
+{
+}
+module_exit(dcs_send_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("cityman: send DCS commands to the panel by hand");

@@ -2840,3 +2840,21 @@ Android's NFC stack speaks NCI from userspace through NXP's HAL, which wants the
 - **`39` (DCS idle mode)** on top of partial, with `53 20`: also 8 colours, but at the normal brightness; `0A` = `F4`. +725 mA.
 - Black frame (`dd` zeros to fb0, partial and idle off): normal +720/+742; `53 26` +660; `53 27` +686; `39` +726; display off (`28`) +737 mA. Repeated with 30 s samples, alternating: normal +717/+727/+735, `53 26` +688/+689. **Without Windows' PMIC switch (IBB SWIRE control off, short-circuit protection on), the low-power bit costs ~30–40 mA more than normal mode on a black screen**; idle mode and display off cost the same as a black screen in normal mode.
 - Left in normal mode (`0A` = `9C`, `54` = `20`), 61 %, 40.5 °C. 13:48:09 `reboot.sh` → LineageOS.
+
+## 21 Dec 2026, 14:40–14:58: Windows' Glance supply state on LAB/IBB, with the panel's low-power mode (#49)
+
+Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger and fuel gauge untouched.
+
+- Windows' PMIC side decoded first (`qcpmic8994.sys` from MainOS, `HandlePmicIbbLabRequest`). The panel driver's three requests, in order:
+  - IBB `SPARE_CTL` `0xdc60` bits 5:0 (secured, `A5` to `0xdcd0` first): Glance `0x01`, normal `0x00`.
+  - LAB `SPARE_CTL` `0xde60` bits 3:0 (secured): Glance `0x01`, normal `0x00`.
+  - IBB `ENABLE_CTL` `0xdc46` bits 7:6: Glance `00` (the IBB off), normal `01` (SWIRE ready: the panel's SWIRE line switches it).
+- New tool `tools/phone/kmod/labibb`: dumps both blocks, `state=glance`/`state=normal` makes exactly those writes; it refuses addresses outside `0xdc00`–`0xdcff`/`0xde00`–`0xdeff` and writes only if the types read `0x20`/`0x24`.
+- 14:40:05 lock taken (the perf agent had left Android #22, native 1440p build, 57 %, 46 °C). 14:40:23 `adb reboot bootloader` → shell #120 at 14:41:26. `session-up`: the firmware's limits after the warm reboot were **950 mA / 4240 mV** (not #47's 300 mA). `display-up`. The charger governor stopped (`/tmp/chg-watch.stop`, input back to 500 mA) to keep the input limit constant through the measurements.
+- Read only first: IBB type `20`, `08`=`80` (VREG OK), `44`=`80` (AMOLED), `46`=`40`, `60`=`00`; LAB type `24`, `08`=`A0`, `46`=`00`, `60`=`00`. The boot state is Windows' normal state.
+- Windows' full Glance entry on the test image (`28` … `12`, `30 02 00 05 ff`, then `state=glance`, then `51 19`, `53 27`, `29`): **IBB `08` → `00`, LAB `08` → `00` (both off), and the panel shows the partial band in 8 colours at its dim level**: it powers itself in this mode.
+- Black frame, 30 s samples, input 500 mA: normal +30/+30/+37/+39 mA; Glance `53 27` +29/+36; Glance `53 26` +34; `53 27` without the supply switch −19 mA. With Windows' supply state the low-power mode costs the same as normal mode on black (without it ~55 mA more).
+- Clock-like image (6.4 % of the pixels lit, all in the partial band): normal at `51 80` +35; normal at `51 19` (Windows' 10 %) +44/+45/+44; Glance `53 27` +43/+43; Glance `53 26` +47 mA. **At Windows' Glance brightness the low-power mode draws no measurably less than normal mode (within ~3 mA).**
+- Each restore (`state=normal`, then `00`, `51 00`, `53 04`, `13`, `38`, `53 20`, `51 xx`, `29`) brought back `0A`=`9C`, `54`=`20`, IBB `46`=`40`, `08`=`80`, both `SPARE_CTL` `00`.
+- **busybox `insmod` ran every module twice**: `dcs_send` and `labibb` refused to stay loaded (`-ENODEV`), and busybox retries a failed `finit_module()` with `init_module()` (the first Glance run's dump shows the second pass, `01 -> 01`). Both now return 0 and are removed with `rmmod`; checked: one run each (`dcs_send.ko` `bb4b122f…`, `labibb.ko` `6f97545a…`). The other refusing modules in `tools/phone/kmod/` ran twice too (#50).
+- 14:57:43 `reboot.sh` → LineageOS.
