@@ -2,7 +2,9 @@
 
 Goal: an always-on display in LineageOS that uses the panel's own low-power mode, the way Windows 10 Mobile's Glance screen did, not just a dim full-power screen.
 
-Status (21 Dec): Windows' Glance sequence is decoded, with its display-supply side. The panel driver has it as a switch, `lpm` (patch 0045), tested in the Linux shell (see [The panel driver's switch](#the-panel-drivers-switch-patch-0045)). In it the panel shows 8 colours at a dim level, with the LAB/IBB supplies off, and **draws about 40 mA (0.15 W) less than normal mode**, whatever the picture. Android does not use it yet.
+Status (21 Dec): Windows' Glance sequence is decoded, with its display-supply side. The panel driver has it as a switch, `lpm` (patch 0045), tested in the Linux shell (see [The panel driver's switch](#the-panel-drivers-switch-patch-0045)). In it the panel shows 8 colours at a dim level, with the LAB/IBB supplies off, and **draws about 40 mA (0.15 W) less than normal mode**, whatever the picture.
+
+**Since 21 Dec evening LineageOS uses it** (see [In Android](#in-android-21-dec)). Screen off gives the always-on display: SystemUI's clock in the panel's low-power mode, which draws **~58 mA less than the same doze in normal mode** (A/B in one boot). Left: keeping the panel lit through a system suspend (plan step 6). Unplugged, Android suspends in doze, and today msm's suspend turns the panel off.
 
 ## What Android needs (from the Lumia 830)
 
@@ -187,14 +189,41 @@ On the clock image, brightness 128 against 25 costs only 9 mA, and the image cos
 
 With the SoC awake (the shell draws 0.4–0.5 A), 40 mA is under a tenth of the total. With the SoC asleep it would be most of what is left. So both pieces matter: the low-power mode, and keeping the panel on while the phone sleeps.
 
+## In Android (21 Dec)
+
+The pieces:
+
+| Piece | Where | What it does |
+|---|---|---|
+| Patch 0045 | Android kernel #24 (`dd4839d4…`), on XBOOTLDR since 20:57 | The panel driver's `lpm` switch, with Windows' supply switch. A write while the panel is off is kept and applied at the next prepare. |
+| `microsoft,lab-ibb` | EFIESP's DTB `5ed4cd93…` (`efiesp-cityman-k120-aod.bin`, written 20:37) | The panel's link to the LAB/IBB block. Android's kernel is kexec'd with the shell's DT, so it has to be in EFIESP. |
+| drm_hwcomposer 0003 | `android/patches/external/drm_hwcomposer-upstream/` | With `vendor.hwc.drm.panel_lpm_path` set, the primary display supports doze and doze-suspend, and every power mode change ends with `1` (DOZE, DOZE_SUSPEND) or `0` written to the switch. The DRM side does not change. |
+| drm_hwcomposer 0004 | same | `hwc3` lists `DisplayCapability::DOZE`. Without it SurfaceFlinger turns DOZE and DOZE_SUSPEND into ON, and 0003 never sees them. |
+| Overlays | `CitymanFrameworksOverlay` (doze component, AOD available, doze brightness 0.1, the 830's decoupling), new `CitymanSystemUIOverlay` (`doze_display_state_supported`, `doze_suspend_display_state_supported`) | SystemUI's DozeService, the AOD. `doze_always_on` is unset, and the framework's default is on. |
+| `vendor.prop`, `ueventd.cityman.rc` | device tree | The switch's path; `lpm` is `system graphics 0664` for the composer. |
+
+Live, build `e2c5a051…` (21 Dec, 21:29–21:41; on the PC, so the `cityman-usb-host` wakelock keeps Android out of suspend):
+
+- `input keyevent 26`: DozeService starts, the display goes DOZE, then DOZE_SUSPEND 4 s later. The composer writes `lpm` 1 at once. Supplies: IBB ENABLE_CTL `00`, IBB and LAB SPARE_CTL `01`, as in Windows' Glance. The clock is dim and in reduced colour, and it still moves on with the minutes in DOZE_SUSPEND.
+- `KEYCODE_WAKEUP`: `lpm` 0, the supplies back (`40`, `00`, `00`), the lock screen in full colour.
+- **A/B in doze, one boot** (`lpm` switched by hand as root between windows, battery current from the plain adb shell over 45 s, + = charging, 500 mA USB input):
+
+  | `lpm` | Round 1 | Round 2 |
+  |---|---|---|
+  | 0 (normal mode) | −64 mA | −57 mA |
+  | 1 (low-power mode) | −5 mA | 0 mA |
+
+  So the mode takes ~58 mA off the doze. With the screen on and awake, the same phone drew ~−300 mA.
+- Before patch 0004 (kernel #24 + build `4fc31cb5…`, 20:48): the same doze and AOD picture in full colour at −99 mA, with `lpm` 0 throughout.
+- State check, as root: `bash tools/android/root.sh tools/android/root/aod-state.sh` (`lpm`, the display state, the three supply registers; read-only).
+
+Not tried yet: a system suspend in doze (never without the owner at the phone). msm's suspend turns the panel off, and resume lights it again in the low-power mode (the switch keeps the request). So unplugged the AOD would be dark between wake-ups. That is plan step 6.
+
 ## Plan
 
 1. ~~Decode Windows' Glance sequence.~~ Done 21 Dec.
 2. ~~Live probe in the Linux shell.~~ Done 21 Dec: both 8-colour modes and partial mode work; the low-power bits cost power without the supply switch.
 3. ~~Windows' supply state.~~ Done 21 Dec: the low-power mode runs with LAB/IBB off.
-4. Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %. Doze can suspend the phone, so test only with the owner present (CLAUDE.md, #36).
-5. The panel's low-power mode in Android's DOZE: Windows' Glance look (8 colours, dim, supplies off).
-   - **drm_hwcomposer:** its DRM backend reports no doze support (`SupportsDoze()` false), and even with it, doze only means "display active": nothing reaches the kernel (`external/drm_hwcomposer`, checked 21 Dec). It needs to report doze for msm and tell the kernel on DOZE / DOZE_SUSPEND.
-   - ~~**The panel driver:** a low-power switch.~~ Done 21 Dec: patch 0045's `lpm`, tested in the shell. In service once the kernel is rebuilt and EFIESP's DTB has `microsoft,lab-ibb`.
-   - Partial mode: not needed, it saves nothing.
+4. ~~Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %.~~ Done 21 Dec (doze brightness 0.1).
+5. ~~The panel's low-power mode in Android's DOZE.~~ Done 21 Dec: drm_hwcomposer 0003 + 0004 drive patch 0045's `lpm`; ~58 mA saved in doze. Partial mode is not used: it saves nothing.
 6. **DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.** The bigger win: with the SoC asleep, the panel in its low-power mode would be most of the draw. In command mode the panel refreshes from its own memory, and in its low-power mode it powers itself. Today msm's suspend disables the CRTC and the panel driver sends display off and sleep in. The panel must stay on through a system suspend while MDSS powers down, and come back without a re-init.
