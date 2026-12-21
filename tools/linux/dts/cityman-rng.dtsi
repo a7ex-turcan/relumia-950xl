@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * Lumia 950 XL (cityman): the PRNG as /dev/hwrng (#33), for Android's prng_seeder.
+ *
+ * ACPI's QBCC (QCOM241D) gives Windows 0xf9bff000 and gcc_prng_ahb_clk. TrustZone has set the
+ * block up, so "qcom,prng-ee": the driver reads only its status and data registers, never the
+ * configuration. Patch 0047 registers it as a hwrng (quality 1: a DRBG, it credits next to
+ * nothing to the kernel's pool). Live 22 Dec (shell #137, as an overlay with the driver as a
+ * module): no fault, 1 MiB at 7.9998 bits/byte.
+ */
+
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+
+&soc {
+	rng@f9bff000 {
+		compatible = "qcom,prng-ee";
+		reg = <0xf9bff000 0x200>;
+		clocks = <&gcc GCC_PRNG_AHB_CLK>;
+		clock-names = "core";
+	};
+};
