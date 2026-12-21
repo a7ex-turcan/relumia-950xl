@@ -1,0 +1,67 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0043] watchdog: pm8916_wdt: stop a running watchdog in suspend even if not opened
+
+pm8916_wdt_suspend() stops the PMIC watchdog only if watchdog_active(),
+i.e. if userspace has it open. A watchdog that was already armed when the
+driver probed (WDOG_HW_RUNNING: here the Linux shell arms it before it
+kexecs Android's kernel) and that userspace never opens is fed by the
+watchdog core's hrtimer instead, and that timer cannot run while the system
+is in s2idle. The watchdog then keeps counting through the suspend and
+hard-resets the phone once the suspend outlasts its timer, which the probe
+sets to the default 32 s.
+
+Live on cityman, 21 Dec 2026 (#48):
+- Android (kernel #19), screen off: a ~20 s suspend survived, a longer one
+  reset the phone with PON POFF_REASON1 0x04 (PMIC watchdog);
+- the Linux shell in the same state (kexec with the watchdog armed,
+  pm8916_wdt loaded, no userspace feeder): a 90 s s2idle reset it the same
+  way.
+
+Stop it whenever it runs, opened or not, and on resume pet it before
+enabling it again. The keep_in_suspend bring-up parameter (patch 0013)
+keeps its meaning.
+
+diff -ur a/drivers/watchdog/pm8916_wdt.c b/drivers/watchdog/pm8916_wdt.c
+--- a/drivers/watchdog/pm8916_wdt.c
++++ b/drivers/watchdog/pm8916_wdt.c
+@@ -292,11 +292,22 @@
+ module_param(keep_in_suspend, bool, 0644);
+ MODULE_PARM_DESC(keep_in_suspend, "Keep the watchdog running in system suspend (bring-up aid)");
+ 
++/*
++ * A watchdog that is running but that userspace has not opened (WDOG_HW_RUNNING: armed before
++ * this kernel, e.g. across a kexec, and fed by the watchdog core's hrtimer) must be stopped in
++ * suspend too: that timer cannot run while the system sleeps, so left running it bites any
++ * suspend longer than its timeout. watchdog_active() alone covers only an opened watchdog.
++ */
++static bool pm8916_wdt_running(struct pm8916_wdt *wdt)
++{
++	return watchdog_active(&wdt->wdev) || watchdog_hw_running(&wdt->wdev);
++}
++
+ static int __maybe_unused pm8916_wdt_suspend(struct device *dev)
+ {
+ 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
+ 
+-	if (watchdog_active(&wdt->wdev)) {
++	if (pm8916_wdt_running(wdt)) {
+ 		if (keep_in_suspend)
+ 			return pm8916_wdt_ping(&wdt->wdev);
+ 		return pm8916_wdt_stop(&wdt->wdev);
+@@ -308,10 +319,13 @@
+ static int __maybe_unused pm8916_wdt_resume(struct device *dev)
+ {
+ 	struct pm8916_wdt *wdt = dev_get_drvdata(dev);
++	int ret;
+ 
+-	if (watchdog_active(&wdt->wdev)) {
+-		if (keep_in_suspend)
+-			return pm8916_wdt_ping(&wdt->wdev);
++	if (pm8916_wdt_running(wdt)) {
++		/* pet first, so a timer that kept counting cannot bite on the enable */
++		ret = pm8916_wdt_ping(&wdt->wdev);
++		if (ret || keep_in_suspend)
++			return ret;
+ 		return pm8916_wdt_start(&wdt->wdev);
+ 	}
+ 
