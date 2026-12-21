@@ -36,6 +36,12 @@ on early-init
     mkdir /metadata/cityman 0770 root system
     copy /metadata/cityman/kmsg.txt /metadata/cityman/kmsg-prev.txt
     start cityman_klog
+    # Android's own log (logcat) of the boot's first 15 minutes, likewise; logcat appends, so the
+    # last one is moved aside first. For #38: what unbinds the USB gadget ~40 s into some boots
+    # (the gadget HAL, system_server's UsbDeviceManager and adbd only log there). Started at post-fs
+    copy /metadata/cityman/logcat.txt /metadata/cityman/logcat-prev.txt
+    rm /metadata/cityman/logcat.txt
+    rm /metadata/cityman/logcat.txt.1
 
 # The fstab entries first stage left: the rest now (xbootldr, nofail: the read-only root has no
 # /xbootldr to mount it on yet), /data at late-fs. userdata is
@@ -59,6 +65,7 @@ on post-fs
     start cityman_btaddr
     # The loudspeaker (#14): the ADSP, its audio services and the card, before the audio HAL starts
     start cityman_audio
+    start cityman_logcat
     trigger start_all_remoteproc
 
 on post-fs-data
@@ -195,6 +202,16 @@ service watchdogd /system/bin/watchdogd 10 20
 service cityman_klog /vendor/bin/sh -c "cat /dev/kmsg | head -c 8388608 > /metadata/cityman/kmsg.txt"
     user root
     group root
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Android's log (main, system, crash) of the boot's first 15 minutes, with uptime stamps to match
+# the kernel log, at most 6 MiB (two files of 3 MiB). It stays on the phone: it can hold network
+# names and addresses
+service cityman_logcat /vendor/bin/sh -c "timeout 900 /system/bin/logcat -b main,system,crash -v threadtime -v uptime -f /metadata/cityman/logcat.txt -r 3072 -n 1"
+    user root
+    group root log readproc
     disabled
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
