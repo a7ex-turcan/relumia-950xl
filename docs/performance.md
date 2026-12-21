@@ -72,7 +72,31 @@ Rules that keep the numbers comparable:
 | zram, no swap read-ahead | `persist.sys.zram_enabled=1`, `vm.page-cluster 0` (from the Lumia 830) | Memory pressure, not fps; not measured | 18 Dec |
 | A57s capped at 1536 MHz | `vendor.prop`: `debug.cityman.a57_max=1536000` | Keeps the old battery out of undervoltage resets (#37); costs the UI nothing measurable (see below) | 17 Dec 21:52 |
 
-Going back to 1440p needs a build without the overlay: `wm size 1440x2560` still gives 1080×1920 while it is installed.
+For going back to the full resolution, see the next section.
+
+## Resolution: 1080p (now) or the panel's 1440p
+
+The UI is drawn at 1080×1920 and the display planes scale it up to the 1440×2560 panel. From the A/B of 18 Dec 20:31 (`ab.sh res1080 2`, 2 rounds each):
+
+| | 1440p | 1080p |
+|---|---|---|
+| Settings fps; p50 / p90 | 59.0, 59.4; 12 / 17, 12 / 18 ms | 58.3, 58.9; 10 / 15, 10 / 15 ms |
+| Settings late frames | 3, 6 | 2, 2 |
+| Drawer fps; p90; late frames | 59.1, 57.2; 23, 23 ms; 29, 37 | 57.6, 58.6; 20, 18 ms; 16, 14 |
+| Shade fps; p90 | 49.9, 48.6; 65, 85 ms | 49.0, 47.6; 53, 53 ms |
+| GPU time per frame (median), Settings / drawer | 5.7 / 7.9 ms | 3.6 / 4.9 ms |
+
+What going back to 1440p would cost:
+
+- **No fps.** All three scenarios are within the noise.
+- **Some smoothness.** The drawer's late frames double, and the shade's worst frames get longer (p90 65–85 ms against 53).
+- **GPU headroom.** The GPU does ~60 % more work per frame. Simple UI does not notice; heavier apps and games would reach the GPU's limit sooner.
+- **Memory and bandwidth** (*calculated, not measured*): a screen buffer grows from 8.3 to 14.7 MB, and each window has 3–4. That means tens of MB more, and more traffic on a memory bus that already runs at its top clock (#41).
+- **Power and heat: not measured.** The A/B did not record the current.
+
+What it would gain: **native sharpness**, 518 ppi instead of 386 on the 5.7" panel, with no scaling step. Only a look at the phone can tell whether that shows; the desk camera is too far away and at too steep an angle to judge.
+
+How to switch: `config_maxUiWidth` is in a static overlay (`android.overlay.cityman`), read once at boot, and WindowManager applies it on top of any `wm size`. So today 1440p needs a build without the overlay. Making the overlay non-static would let `cmd overlay disable android.overlay.cityman` plus a reboot switch it (planned, not done).
 
 ## Tried and not adopted
 
