@@ -1,0 +1,265 @@
+From: relumia-950xl bring-up
+Subject: [PATCH 0506] usb: gadget: f_fs: use spinlock for FFS_DEACTIVATED/FFS_CLOSING transitions (backport)
+
+A 6.12.121 backport of upstream 2005aabe94ea ("functionfs: use spinlock
+for FFS_DEACTIVATED/FFS_CLOSING transitions", Al Viro, Jan 2026).
+
+On cityman (21 Dec 2026, Android, live) adbd's ep0 re-open deadlocks:
+ffs_ep0_open() takes ffs->mutex, and ffs_data_opened() sees
+FFS_DEACTIVATED (Android mounts FunctionFS with no_disconnect=1, so adbd
+closing ep0 leaves that) and calls ffs_data_reset() under it:
+
+  ffs_ep0_open -> ffs_data_clear -> ffs_closed -> unregister_gadget_item
+    -> gadget_unbind_driver -> configfs_composite_unbind -> purge_configs_funcs
+    -> ffs_func_unbind -> functionfs_unbind -> mutex_lock(&ffs->mutex)
+
+which the same thread already holds. functionfs_unbind() first dequeues
+ep0's request (dwc3: "request ... was not queued to ep0out"), then blocks
+for good, holding the configfs gadget's lock: the gadget HAL's UDC write and
+any read of g1/UDC block behind it, the tasks in D state stop every later
+suspend, and USB never comes back. It happened after a 0.7 s s2idle
+suspend (the gadget's soft disconnect) and, ~40-47 s into some boots, after
+the gadget's re-configuration.
+
+Upstream drops ffs->mutex from both open paths and makes the open count a
+plain int under ffs->eps_lock, which also covers the FFS_DEACTIVATED ->
+FFS_CLOSING transitions in ffs_func_set_alt()/ffs_func_disable() and the
+return to FFS_READ_DESCRIPTORS in ffs_data_reset(). 6.12 differs from the
+tree that patch was made for: open still takes a reference
+(ffs_data_get(), which ffs_data_closed() puts), ffs_epfiles_destroy() has
+no superblock argument, reset_work is initialised in ffs_data_new(), and
+the unmount (ffs_fs_kill_sb) drives the count to -1 to reset the data.
+All of that is kept.
+
+diff -ur a/drivers/usb/gadget/function/f_fs.c b/drivers/usb/gadget/function/f_fs.c
+--- a/drivers/usb/gadget/function/f_fs.c
++++ b/drivers/usb/gadget/function/f_fs.c
+@@ -59,7 +59,6 @@
+ 	__attribute__((malloc));
+ 
+ /* Opened counter handling. */
+-static void ffs_data_opened(struct ffs_data *ffs);
+ static void ffs_data_closed(struct ffs_data *ffs);
+ 
+ /* Called with ffs->mutex held; take over ownership of data. */
+@@ -647,23 +646,25 @@
+ 	return ret;
+ }
+ 
++static void ffs_data_reset(struct ffs_data *ffs);
++
+ static int ffs_ep0_open(struct inode *inode, struct file *file)
+ {
+ 	struct ffs_data *ffs = inode->i_sb->s_fs_info;
+-	int ret;
+-
+-	/* Acquire mutex */
+-	ret = ffs_mutex_lock(&ffs->mutex, file->f_flags & O_NONBLOCK);
+-	if (ret < 0)
+-		return ret;
+ 
+-	ffs_data_opened(ffs);
++	spin_lock_irq(&ffs->eps_lock);
+ 	if (ffs->state == FFS_CLOSING) {
+-		ffs_data_closed(ffs);
+-		mutex_unlock(&ffs->mutex);
++		spin_unlock_irq(&ffs->eps_lock);
+ 		return -EBUSY;
+ 	}
+-	mutex_unlock(&ffs->mutex);
++	ffs_data_get(ffs);
++	if (!ffs->opened++ && ffs->state == FFS_DEACTIVATED) {
++		ffs->state = FFS_CLOSING;
++		spin_unlock_irq(&ffs->eps_lock);
++		ffs_data_reset(ffs);
++	} else {
++		spin_unlock_irq(&ffs->eps_lock);
++	}
+ 	file->private_data = ffs;
+ 
+ 	return stream_open(inode, file);
+@@ -1223,18 +1224,12 @@
+ {
+ 	struct ffs_data *ffs = inode->i_sb->s_fs_info;
+ 	struct ffs_epfile *epfile;
+-	int ret;
+ 
+-	/* Acquire mutex */
+-	ret = ffs_mutex_lock(&ffs->mutex, file->f_flags & O_NONBLOCK);
+-	if (ret < 0)
+-		return ret;
+-
+-	if (!atomic_inc_not_zero(&ffs->opened)) {
+-		mutex_unlock(&ffs->mutex);
++	spin_lock_irq(&ffs->eps_lock);
++	if (!ffs->opened) {
++		spin_unlock_irq(&ffs->eps_lock);
+ 		return -ENODEV;
+ 	}
+-	ffs_data_get(ffs);
+ 	/*
+ 	 * we want the state to be FFS_ACTIVE; FFS_ACTIVE alone is
+ 	 * not enough, though - we might have been through FFS_CLOSING
+@@ -1242,11 +1237,12 @@
+ 	 */
+ 	epfile = smp_load_acquire(&inode->i_private);
+ 	if (unlikely(ffs->state != FFS_ACTIVE || !epfile)) {
+-		mutex_unlock(&ffs->mutex);
+-		ffs_data_closed(ffs);
++		spin_unlock_irq(&ffs->eps_lock);
+ 		return -ENODEV;
+ 	}
+-	mutex_unlock(&ffs->mutex);
++	ffs->opened++;
++	ffs_data_get(ffs);
++	spin_unlock_irq(&ffs->eps_lock);
+ 
+ 	file->private_data = epfile;
+ 	return stream_open(inode, file);
+@@ -2209,16 +2205,6 @@
+ 	refcount_inc(&ffs->ref);
+ }
+ 
+-static void ffs_data_opened(struct ffs_data *ffs)
+-{
+-	refcount_inc(&ffs->ref);
+-	if (atomic_add_return(1, &ffs->opened) == 1 &&
+-			ffs->state == FFS_DEACTIVATED) {
+-		ffs->state = FFS_CLOSING;
+-		ffs_data_reset(ffs);
+-	}
+-}
+-
+ static void ffs_data_put(struct ffs_data *ffs)
+ {
+ 	if (refcount_dec_and_test(&ffs->ref)) {
+@@ -2237,30 +2223,28 @@
+ static void ffs_data_closed(struct ffs_data *ffs)
+ {
+ 	struct ffs_epfile *epfiles;
+-	unsigned long flags;
++	int opened;
+ 
+-	if (atomic_dec_and_test(&ffs->opened)) {
+-		if (ffs->no_disconnect) {
+-			ffs->state = FFS_DEACTIVATED;
+-			spin_lock_irqsave(&ffs->eps_lock, flags);
+-			epfiles = ffs->epfiles;
+-			ffs->epfiles = NULL;
+-			spin_unlock_irqrestore(&ffs->eps_lock,
+-							flags);
+-
+-			if (epfiles)
+-				ffs_epfiles_destroy(epfiles,
+-						 ffs->eps_count);
++	spin_lock_irq(&ffs->eps_lock);
++	opened = --ffs->opened;
++	if (opened > 0) {	/* not the last opener */
++		spin_unlock_irq(&ffs->eps_lock);
++	} else if (opened == 0 && ffs->no_disconnect) {
++		ffs->state = FFS_DEACTIVATED;
++		epfiles = ffs->epfiles;
++		ffs->epfiles = NULL;
++		spin_unlock_irq(&ffs->eps_lock);
+ 
+-			if (ffs->setup_state == FFS_SETUP_PENDING)
+-				__ffs_ep0_stall(ffs);
+-		} else {
+-			ffs->state = FFS_CLOSING;
+-			ffs_data_reset(ffs);
+-		}
+-	}
+-	if (atomic_read(&ffs->opened) < 0) {
++		if (epfiles)
++			ffs_epfiles_destroy(epfiles,
++					 ffs->eps_count);
++
++		if (ffs->setup_state == FFS_SETUP_PENDING)
++			__ffs_ep0_stall(ffs);
++	} else {
++		/* the last opener without no_disconnect, or the unmount (opened < 0) */
+ 		ffs->state = FFS_CLOSING;
++		spin_unlock_irq(&ffs->eps_lock);
+ 		ffs_data_reset(ffs);
+ 	}
+ 
+@@ -2280,7 +2264,7 @@
+ 	}
+ 
+ 	refcount_set(&ffs->ref, 1);
+-	atomic_set(&ffs->opened, 0);
++	ffs->opened = 0;
+ 	ffs->state = FFS_READ_DESCRIPTORS;
+ 	mutex_init(&ffs->mutex);
+ 	spin_lock_init(&ffs->eps_lock);
+@@ -2333,6 +2317,7 @@
+ {
+ 	ffs_data_clear(ffs);
+ 
++	spin_lock_irq(&ffs->eps_lock);
+ 	ffs->raw_descs_data = NULL;
+ 	ffs->raw_descs = NULL;
+ 	ffs->raw_strings = NULL;
+@@ -2356,6 +2341,7 @@
+ 	ffs->ms_os_descs_ext_prop_count = 0;
+ 	ffs->ms_os_descs_ext_prop_name_len = 0;
+ 	ffs->ms_os_descs_ext_prop_data_len = 0;
++	spin_unlock_irq(&ffs->eps_lock);
+ }
+ 
+ 
+@@ -3825,6 +3811,7 @@
+ {
+ 	struct ffs_function *func = ffs_func_from_usb(f);
+ 	struct ffs_data *ffs = func->ffs;
++	unsigned long flags;
+ 	int ret = 0, intf;
+ 
+ 	if (alt > MAX_ALT_SETTINGS)
+@@ -3837,11 +3824,14 @@
+ 	if (ffs->func)
+ 		ffs_func_eps_disable(ffs->func);
+ 
++	spin_lock_irqsave(&ffs->eps_lock, flags);
+ 	if (ffs->state == FFS_DEACTIVATED) {
+ 		ffs->state = FFS_CLOSING;
++		spin_unlock_irqrestore(&ffs->eps_lock, flags);
+ 		schedule_work(&ffs->reset_work);
+ 		return -ENODEV;
+ 	}
++	spin_unlock_irqrestore(&ffs->eps_lock, flags);
+ 
+ 	if (ffs->state != FFS_ACTIVE)
+ 		return -ENODEV;
+@@ -3859,15 +3849,19 @@
+ {
+ 	struct ffs_function *func = ffs_func_from_usb(f);
+ 	struct ffs_data *ffs = func->ffs;
++	unsigned long flags;
+ 
+ 	if (ffs->func)
+ 		ffs_func_eps_disable(ffs->func);
+ 
++	spin_lock_irqsave(&ffs->eps_lock, flags);
+ 	if (ffs->state == FFS_DEACTIVATED) {
+ 		ffs->state = FFS_CLOSING;
++		spin_unlock_irqrestore(&ffs->eps_lock, flags);
+ 		schedule_work(&ffs->reset_work);
+ 		return;
+ 	}
++	spin_unlock_irqrestore(&ffs->eps_lock, flags);
+ 
+ 	if (ffs->state == FFS_ACTIVE) {
+ 		ffs->func = NULL;
+diff -ur a/drivers/usb/gadget/function/u_fs.h b/drivers/usb/gadget/function/u_fs.h
+--- a/drivers/usb/gadget/function/u_fs.h
++++ b/drivers/usb/gadget/function/u_fs.h
+@@ -176,7 +176,7 @@
+ 	/* reference counter */
+ 	refcount_t			ref;
+ 	/* how many files are opened (EP0 and others) */
+-	atomic_t			opened;
++	int				opened;
+ 
+ 	/* EP0 state */
+ 	enum ffs_state			state;
