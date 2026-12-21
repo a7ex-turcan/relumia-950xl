@@ -5,7 +5,23 @@ that lists DisplayCapability::DOZE, and turns both into ON otherwise, so
 HwcDisplay::IsDozeSupported() (patch 0003: true with a panel low-power
 switch) never reached the composer: Android dozed, the composer got ON,
 and the panel stayed in its normal mode (Lumia 950 XL, #49, 21 Dec).
+IsDozeSupported() is private: HasDozeCapability() is its public face.
 
+diff -ruN a/hwc/HwcDisplay.h b/hwc/HwcDisplay.h
+--- a/hwc/HwcDisplay.h
++++ b/hwc/HwcDisplay.h
+@@ -199,6 +199,11 @@
+   // Get the port id that this display is plugged into.
+   auto GetPort() const -> uint8_t;
+ 
++  // DisplayCapability::DOZE: doze is supported (hwc3's capability list).
++  auto HasDozeCapability() const -> bool {
++    return IsDozeSupported();
++  }
++
+   auto HasBacklight() const -> bool {
+     return backlight_controller_ != nullptr;
+   }
 diff -ruN a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
 --- a/hwc3/ComposerClient.cpp
 +++ b/hwc3/ComposerClient.cpp
@@ -15,7 +31,7 @@ diff -ruN a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
    }
 +  // SurfaceFlinger sends DOZE and DOZE_SUSPEND only to a display that lists
 +  // this capability; without it, it turns both into ON.
-+  if (display->IsDozeSupported()) {
++  if (display->HasDozeCapability()) {
 +    caps->emplace_back(DisplayCapability::DOZE);
 +  }
    return ndk::ScopedAStatus::ok();
