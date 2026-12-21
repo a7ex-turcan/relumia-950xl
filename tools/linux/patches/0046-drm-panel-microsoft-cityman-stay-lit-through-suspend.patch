@@ -1,0 +1,162 @@
+From: relumia-950xl
+Subject: [PATCH 0046] drm/panel: microsoft-cityman: stay lit through a suspend in the low-power mode
+
+An always-on display with the SoC asleep (#49 step 6, docs/aod.md). msm's
+system suspend disables the CRTC (drm_mode_config_helper_suspend from its
+.prepare), so unprepare used to put the supplies back and send display off
+and sleep in: the panel went dark for every suspend in doze. Now, in a
+system suspend (between PM_SUSPEND_PREPARE and PM_POST_SUSPEND, from a PM
+notifier) with the low-power mode on, unprepare sends nothing and leaves
+the supplies as they are: msm turns the DSI hosts and MDSS off under the
+panel, and this command-mode panel keeps showing the frame in its own
+memory. The next prepare reads the power mode (DCS 0A on DSI1): with sleep
+out and display on it sends nothing more (or only the exit, if normal mode
+was asked for while held); otherwise it warns and runs the full init.
+
+The hold_test parameter holds through any display off in the mode (fb
+blank, runtime PM), to try it without a suspend.
+
+Live 22 Dec (shell #137, as a module, panel in the mode):
+- hold_test=1, fb0 blank: MDSS runtime-suspended, the panel kept the
+  console at 5 s and 60 s; unblank found it lit, no re-init.
+- A real 30 s s2idle (RTC wake, hold_test=0): the panel stayed lit through
+  the suspend and resume found it lit. With fbcon bound, the VT switch at
+  suspend entry (pm_prepare_console) draws the empty suspend console first,
+  so the panel holds a black frame; with the console unbound it holds the
+  picture.
+---
+diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+--- a/drivers/gpu/drm/panel/panel-microsoft-cityman.c
++++ b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
+@@ -21,6 +21,10 @@
+  * with it the LAB (ELVDD), off for it, and the panel powers itself; without that switch the
+  * mode costs more than normal mode. So the mode is only offered with the "microsoft,lab-ibb"
+  * PMIC.
++ *
++ * A system suspend in the low-power mode leaves the panel lit: msm turns the links off under it,
++ * and the command-mode panel keeps showing the frame in its memory. Resume finds it still lit
++ * and sends nothing, or starts it again if it is not.
+  */
+ 
+ #include <linux/backlight.h>
+@@ -31,6 +35,7 @@
+ #include <linux/of_graph.h>
+ #include <linux/regmap.h>
+ #include <linux/spmi.h>
++#include <linux/suspend.h>
+ 
+ #include <video/mipi_display.h>
+ 
+@@ -68,10 +73,18 @@
+ 	bool on;		/* between prepare and unprepare: the links take commands */
+ 	bool lpm;		/* the low-power mode asked for (sysfs), kept while the panel is off */
+ 	bool lpm_on;		/* the panel in the low-power mode, its supplies off */
++	bool held;		/* left lit in the low-power mode by an unprepare, the links off */
++	bool suspending;	/* a system suspend: between PM_SUSPEND_PREPARE and PM_POST_SUSPEND */
++	struct notifier_block pm_nb;
+ 	u8 id[3];
+ 	bool id_read;
+ };
+ 
++/* To try the hold without a suspend: any display off in the low-power mode leaves the panel lit. */
++static bool hold_test;
++module_param(hold_test, bool, 0644);
++MODULE_PARM_DESC(hold_test, "keep the panel lit in the low-power mode through any display off (test)");
++
+ static inline struct cityman_panel *to_cityman_panel(struct drm_panel *panel)
+ {
+ 	return container_of(panel, struct cityman_panel, panel);
+@@ -270,12 +283,41 @@
+ 	return cityman_write_seq(ctx, MIPI_DCS_SET_DISPLAY_ON);
+ }
+ 
++/* After a hold: the panel still out of sleep with its display on (DCS 0A on DSI1, which answers). */
++static bool cityman_still_lit(struct cityman_panel *ctx)
++{
++	u8 mode;
++	int ret;
++
++	ret = mipi_dsi_dcs_get_power_mode(ctx->dsi[1], &mode);
++	if (ret) {
++		dev_warn(&ctx->dsi[0]->dev, "reading the power mode after the hold failed: %d\n", ret);
++		return false;
++	}
++	dev_dbg(&ctx->dsi[0]->dev, "power mode after the hold: %02x\n", mode);
++
++	return (mode & (MIPI_DSI_DCS_POWER_MODE_DISPLAY | MIPI_DSI_DCS_POWER_MODE_SLEEP)) ==
++	       (MIPI_DSI_DCS_POWER_MODE_DISPLAY | MIPI_DSI_DCS_POWER_MODE_SLEEP);
++}
++
+ static int cityman_prepare(struct drm_panel *panel)
+ {
+ 	struct cityman_panel *ctx = to_cityman_panel(panel);
+ 	int ret;
+ 
+ 	mutex_lock(&ctx->lock);
++	if (ctx->held) {
++		ctx->held = false;
++		if (cityman_still_lit(ctx)) {
++			ctx->on = true;
++			/* normal mode asked for while held */
++			if (!ctx->lpm && cityman_lpm_exit(ctx))
++				dev_warn(&ctx->dsi[0]->dev, "leaving the low-power mode failed\n");
++			mutex_unlock(&ctx->lock);
++			return 0;
++		}
++		dev_warn(&ctx->dsi[0]->dev, "the panel did not stay lit, starting it again\n");
++	}
+ 	if (!ctx->id_read)
+ 		cityman_read_id(ctx);
+ 	/* an unprepare that could not give the supplies back */
+@@ -298,6 +340,12 @@
+ 
+ 	mutex_lock(&ctx->lock);
+ 	ctx->on = false;
++	/* a suspend in the low-power mode: the panel stays lit, the supplies as they are */
++	if (ctx->lpm_on && (ctx->suspending || hold_test)) {
++		ctx->held = true;
++		mutex_unlock(&ctx->lock);
++		return 0;
++	}
+ 	/* the supplies go back first; the next prepare's init clears the low-power bits */
+ 	if (ctx->lpm_on && !cityman_labibb_glance(ctx, false))
+ 		ctx->lpm_on = false;
+@@ -425,6 +473,24 @@
+ 	put_device(dev);
+ }
+ 
++static int cityman_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	struct cityman_panel *ctx = container_of(nb, struct cityman_panel, pm_nb);
++
++	if (action == PM_SUSPEND_PREPARE || action == PM_POST_SUSPEND) {
++		mutex_lock(&ctx->lock);
++		ctx->suspending = action == PM_SUSPEND_PREPARE;
++		mutex_unlock(&ctx->lock);
++	}
++
++	return NOTIFY_DONE;
++}
++
++static void cityman_pm_unregister(void *nb)
++{
++	unregister_pm_notifier(nb);
++}
++
+ /*
+  * The PMIC behind "microsoft,lab-ibb", for the low-power mode. Not used unless its LAB and IBB
+  * are where Windows has them and in Windows' normal state.
+@@ -502,6 +568,13 @@
+ 	ret = cityman_get_pmic(ctx, dev);
+ 	if (ret)
+ 		return ret;
++	ctx->pm_nb.notifier_call = cityman_pm_notify;
++	ret = register_pm_notifier(&ctx->pm_nb);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, cityman_pm_unregister, &ctx->pm_nb);
++	if (ret)
++		return ret;
+ 
+ 	/* the right half: the DSI1 host behind the panel's port@1 */
+ 	dsi1 = of_graph_get_remote_node(dev->of_node, 1, -1);
