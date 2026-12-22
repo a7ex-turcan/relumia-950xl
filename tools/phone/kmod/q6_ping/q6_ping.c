@@ -17,7 +17,9 @@ static int __init q6_ping_init(void)
 
 	pr_info("q6_ping: ADSP %s (%lld ms)\n", ready ? "ready" : "NOT ready",
 		ktime_ms_delta(ktime_get(), t0));
-	return -EAGAIN;
+	return 0;
 }
 module_init(q6_ping_init);
+static void __exit q6_ping_exit(void) {}
+module_exit(q6_ping_exit);
 MODULE_LICENSE("GPL");

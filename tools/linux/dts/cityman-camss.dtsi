@@ -188,6 +188,13 @@
 };
 
 &cci_i2c1 {
+	rear_lens: lens@3e {
+		compatible = "rohm,bu242xx";
+		reg = <0x3e>;
+		vdd-supply = <&vreg_l29a_2p8>;
+		vio-supply = <&vreg_lvs1a_1p8>;
+	};
+
 	camera@10 {
 		compatible = "nokia,smia";
 		reg = <0x10>;
@@ -198,6 +205,7 @@
 		clock-frequency = <9600000>;
 		pinctrl-names = "default";
 		pinctrl-0 = <&cityman_cam_mclk0_default>;
+		lens-focus = <&rear_lens>;
 
 		port {
 			imx230_ep: endpoint {

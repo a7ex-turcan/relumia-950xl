@@ -20,22 +20,20 @@
     <bool name="config_powerDecoupleInteractiveModeFromDisplay">true</bool>
     <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
 
-    <!-- Adaptive brightness from the APDS-9930's lux (#13, the mainline Sensors HAL), the simple
-         lux -> backlight mapping (0-255, the panel's DCS brightness). The levels are in the
-         sensor's own lux: behind this phone's cover glass it reads far below a lux meter (Live,
-         16 Dec: 23 in the lit office, 0 in the dark, ~2000 with a flashlight on it), so the
-         office is mid-scale. The slider still moves the curve (the short-term model). -->
+    <!-- Adaptive brightness from the APDS-9930's calibrated lux (#13, patch 0205 + cityman-sensors.dtsi
+         with Lumia 950 XL cover-glass attenuation GA=11.2003, ATIME=238): true physical lux -> DCS
+         backlight (0-255). ~200-300 lux lit office sits mid-scale; direct sunlight reaches 20,000+. -->
     <bool name="config_automatic_brightness_available">true</bool>
     <integer-array name="config_autoBrightnessLevels">
-        <item>1</item>
-        <item>3</item>
-        <item>8</item>
-        <item>20</item>
-        <item>50</item>
-        <item>120</item>
-        <item>300</item>
-        <item>800</item>
-        <item>2000</item>
+        <item>10</item>
+        <item>30</item>
+        <item>80</item>
+        <item>200</item>
+        <item>500</item>
+        <item>1200</item>
+        <item>3000</item>
+        <item>8000</item>
+        <item>20000</item>
     </integer-array>
     <integer-array name="config_autoBrightnessLcdBacklightValues">
         <item>10</item>

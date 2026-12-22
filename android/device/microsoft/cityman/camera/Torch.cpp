@@ -55,10 +55,10 @@ std::vector<uint8_t> characteristics() {
     const uint8_t caps[] = {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
     add(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps, 1);
 
-    const int32_t active[] = {0, 0, Imx230Camera::kRawW, Imx230Camera::kRawH};
+    const int32_t active[] = {0, 0, Imx230Camera::kFullW, Imx230Camera::kFullH};
     add(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active, 4);
     add(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, active, 4);
-    const int32_t pixels[] = {Imx230Camera::kRawW, Imx230Camera::kRawH};
+    const int32_t pixels[] = {Imx230Camera::kFullW, Imx230Camera::kFullH};
     add(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, pixels, 2);
     const float physSize[] = {5.98f, 4.49f};
     add(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physSize, 2);
@@ -75,11 +75,15 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, focal, 1);
     const float aperture[] = {1.9f};
     add(ANDROID_LENS_INFO_AVAILABLE_APERTURES, aperture, 1);
-    const float minFocus = 0.0f;
+    const float minFocus = 10.0f;  // ~10 cm macro on ROHM BU242xx
     add(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &minFocus, 1);
-    add(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &minFocus, 1);
-    const uint8_t focusCal = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+    const float hyperfocal = 0.5f;
+    add(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &hyperfocal, 1);
+    const uint8_t focusCal = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_APPROXIMATE;
     add(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focusCal, 1);
+    const uint8_t oisModes[] = {ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF,
+                                ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON};
+    add(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, oisModes, std::size(oisModes));
 
     const int32_t out = ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
     const int32_t streams[] = {
@@ -91,6 +95,7 @@ std::vector<uint8_t> characteristics() {
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  out,
+            HAL_PIXEL_FORMAT_BLOB,                   5344, 4016, out,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, out,
             HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, out,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  out,
@@ -109,6 +114,7 @@ std::vector<uint8_t> characteristics() {
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  frame,
+            HAL_PIXEL_FORMAT_BLOB,                   5344, 4016, 250000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, 66666666LL,
             HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, 50000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  frame,
@@ -118,6 +124,7 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations, std::size(durations));
 
     const int64_t stalls[] = {
+            HAL_PIXEL_FORMAT_BLOB, 5344, 4016, 1500000000LL,
             HAL_PIXEL_FORMAT_BLOB, 2560, 1920, 200000000LL,
             HAL_PIXEL_FORMAT_BLOB, 1920, 1080, 150000000LL,
             HAL_PIXEL_FORMAT_BLOB, 1280, 960,  100000000LL,
@@ -126,12 +133,12 @@ std::vector<uint8_t> characteristics() {
     };
     add(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, stalls, std::size(stalls));
 
-    const float zoom = 1.0f;
+    const float zoom = 4.0f;
     add(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &zoom, 1);
-    const uint8_t cropType = ANDROID_SCALER_CROPPING_TYPE_CENTER_ONLY;
+    const uint8_t cropType = ANDROID_SCALER_CROPPING_TYPE_FREEFORM;
     add(ANDROID_SCALER_CROPPING_TYPE, &cropType, 1);
 
-    const int32_t jpegMax = 2560 * 1920 * 3 / 2 + 65536;
+    const int32_t jpegMax = 16 * 1024 * 1024;
     add(ANDROID_JPEG_MAX_SIZE, &jpegMax, 1);
     const int32_t thumbSizes[] = {0, 0};
     add(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbSizes, 2);
@@ -160,8 +167,10 @@ std::vector<uint8_t> characteristics() {
     const uint8_t aeLockAvail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
     add(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvail, 1);
 
-    const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF};
-    add(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, 1);
+    const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF, ANDROID_CONTROL_AF_MODE_AUTO,
+                               ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO,
+                               ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE};
+    add(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, std::size(afModes));
     const uint8_t awbModes[] = {ANDROID_CONTROL_AWB_MODE_OFF, ANDROID_CONTROL_AWB_MODE_AUTO};
     add(ANDROID_CONTROL_AWB_AVAILABLE_MODES, awbModes, std::size(awbModes));
     const uint8_t awbLockAvail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
@@ -172,7 +181,7 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scenes, 1);
     const uint8_t stab[] = {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF};
     add(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, stab, 1);
-    const int32_t maxRegions[] = {0, 0, 0};
+    const int32_t maxRegions[] = {1, 0, 1};
     add(ANDROID_CONTROL_MAX_REGIONS, maxRegions, 3);
 
     const uint8_t faceModes[] = {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF};
@@ -193,8 +202,10 @@ std::vector<uint8_t> characteristics() {
             ANDROID_CONTROL_AE_LOCK,
             ANDROID_CONTROL_AE_MODE,
             ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+            ANDROID_CONTROL_AE_REGIONS,
             ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
             ANDROID_CONTROL_AF_MODE,
+            ANDROID_CONTROL_AF_REGIONS,
             ANDROID_CONTROL_AF_TRIGGER,
             ANDROID_CONTROL_AWB_LOCK,
             ANDROID_CONTROL_AWB_MODE,
@@ -208,6 +219,8 @@ std::vector<uint8_t> characteristics() {
             ANDROID_JPEG_QUALITY,
             ANDROID_JPEG_THUMBNAIL_QUALITY,
             ANDROID_JPEG_THUMBNAIL_SIZE,
+            ANDROID_LENS_FOCUS_DISTANCE,
+            ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
             ANDROID_SCALER_CROP_REGION,
             ANDROID_STATISTICS_FACE_DETECT_MODE,
             ANDROID_NOISE_REDUCTION_MODE,
@@ -219,9 +232,11 @@ std::vector<uint8_t> characteristics() {
             ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
             ANDROID_CONTROL_AE_LOCK,
             ANDROID_CONTROL_AE_MODE,
+            ANDROID_CONTROL_AE_REGIONS,
             ANDROID_CONTROL_AE_STATE,
             ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
             ANDROID_CONTROL_AF_MODE,
+            ANDROID_CONTROL_AF_REGIONS,
             ANDROID_CONTROL_AF_STATE,
             ANDROID_CONTROL_AWB_LOCK,
             ANDROID_CONTROL_AWB_MODE,
@@ -234,6 +249,8 @@ std::vector<uint8_t> characteristics() {
             ANDROID_JPEG_THUMBNAIL_SIZE,
             ANDROID_LENS_APERTURE,
             ANDROID_LENS_FOCAL_LENGTH,
+            ANDROID_LENS_FOCUS_DISTANCE,
+            ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
             ANDROID_LENS_STATE,
             ANDROID_REQUEST_PIPELINE_DEPTH,
             ANDROID_SCALER_CROP_REGION,

@@ -1,0 +1,109 @@
+From: relumia-950xl
+Subject: [PATCH] iio: light: tsl2772: 64-bit lux math, dark-room zero fix, and DT glass calibration (#13)
+
+Three fixes for APDS-9930 / QPDS-T900 behind tinted cover glass (Lumia 950 XL,
+where Windows' generic cover-glass attenuation is GA = 11.2003, B = 1.872,
+C = 0.1476, D = 0.2219, ATIME = 238 / 18 cycles):
+
+1. When ALS ADC valid is set and als_ch0 == 0 (dark room), return 0 lux instead
+   of freezing forever at chip->als_cur_info.lux.
+2. Compute lux in 64-bit (s64 / div_s64) so high cover-glass coefficients
+   (ch0 ~ 582416, ch1 ~ 1090282) cannot overflow 32-bit int.
+3. Read optional DT properties "amstaos,als-time" (ATIME register byte) and
+   "amstaos,lux-table" (pairs of ch0, ch1 coefficients) in tsl2772_parse_dt().
+
+---
+ drivers/iio/light/tsl2772.c | 52 +++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 41 insertions(+), 11 deletions(-)
+
+diff --git a/drivers/iio/light/tsl2772.c b/drivers/iio/light/tsl2772.c
+--- a/drivers/iio/light/tsl2772.c
++++ b/drivers/iio/light/tsl2772.c
+@@ -12,6 +12,7 @@
+ #include <linux/i2c.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/property.h>
+@@ -453,20 +454,19 @@ static int tsl2772_get_lux(struct iio_dev *indio_dev)
+ 	}
+ 
+ 	if (!chip->als_cur_info.als_ch0) {
+-		/* have no data, so return LAST VALUE */
+-		ret = chip->als_cur_info.lux;
+-		goto out_unlock;
++		max_lux = 0;
++		goto update_struct_with_max_lux;
+ 	}
+ 
+ 	max_lux = 0;
+ 	overflow = false;
+ 	for (p = (struct tsl2772_lux *)chip->tsl2772_device_lux; p->ch0 != 0;
+ 	     p++) {
+-		int lux;
++		s64 lux;
+ 
+-		lux = ((chip->als_cur_info.als_ch0 * p->ch0) -
+-		       (chip->als_cur_info.als_ch1 * p->ch1)) /
+-			chip->als_gain_time_scale;
++		lux = ((s64)chip->als_cur_info.als_ch0 * p->ch0) -
++		      ((s64)chip->als_cur_info.als_ch1 * p->ch1);
++		lux = div_s64(lux, chip->als_gain_time_scale);
+ 
+ 		/*
+ 		 * The als_gain_trim can have a value within the range 250..4000
+@@ -473,14 +475,14 @@ static int tsl2772_get_lux(struct iio_dev *indio_dev)
+ 		 * changes to the lux, less than 1000 scales it down, and
+ 		 * greater than 1000 scales it up.
+ 		 */
+-		lux = (lux * chip->settings.als_gain_trim) / 1000;
++		lux = div_s64(lux * chip->settings.als_gain_trim, 1000);
+ 
+ 		if (lux > TSL2772_LUX_CALC_OVER_FLOW) {
+ 			overflow = true;
+ 			continue;
+ 		}
+ 
+-		max_lux = max(max_lux, lux);
++		max_lux = max_t(s64, max_lux, lux);
+ 	}
+ 
+ 	if (overflow && max_lux == 0)
+@@ -608,8 +610,33 @@ static int tsl2772_read_prox_diodes(struct tsl2772_chip *chip)
+ 
+ static void tsl2772_parse_dt(struct tsl2772_chip *chip)
+ {
++	struct device *dev = &chip->client->dev;
++	u32 tmp, tbl[TSL2772_MAX_LUX_TABLE_SIZE * 2];
++	int cnt, i;
++
+ 	tsl2772_read_prox_led_current(chip);
+ 	tsl2772_read_prox_diodes(chip);
++
++	if (device_property_read_u32(dev, "amstaos,als-time", &tmp) == 0 &&
++	    tmp <= 255)
++		chip->settings.als_time = tmp;
++
++	cnt = device_property_count_u32(dev, "amstaos,lux-table");
++	if (cnt >= 2 && (cnt % 2) == 0) {
++		int pairs = min(cnt / 2, TSL2772_MAX_LUX_TABLE_SIZE - 1);
++
++		if (device_property_read_u32_array(dev, "amstaos,lux-table",
++						   tbl, pairs * 2) == 0) {
++			memset(chip->tsl2772_device_lux, 0,
++			       sizeof(chip->tsl2772_device_lux));
++			for (i = 0; i < pairs; i++) {
++				chip->tsl2772_device_lux[i].ch0 = tbl[i * 2];
++				chip->tsl2772_device_lux[i].ch1 = tbl[i * 2 + 1];
++			}
++			chip->tsl2772_device_lux[pairs].ch0 = 0;
++			chip->tsl2772_device_lux[pairs].ch1 = 0;
++		}
++	}
+ }
+ 
+ /**
+-- 
+2.47.0

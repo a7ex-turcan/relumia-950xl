@@ -1,0 +1,516 @@
+From: relumia-950xl
+Subject: [PATCH] media: i2c: add ROHM BU242xx OIS + AF lens actuator driver (#16)
+
+Adds a V4L2 subdevice driver for the ROHM BU242xx OIS + AF MCU/DSP found on
+the Microsoft Lumia 950 XL (cityman) rear 20 MP Sony IMX230 camera module
+(CCI master 1, 7-bit I2C 0x3e, internal Flash/ROM, 16-bit BE register map).
+
+Protocol verified from W10M qccamrearsensor_primarySMIApp8994.sys and
+0AEACA05.dcc (SMIA++ module 0x0a/0xeaca rev 5):
+- Powered by LDO29_A (2.85 V) + LVS1_A (1.80 V), 25 ms MCU boot delay.
+- Ready barrier: poll 0x0524 != 0 (1 ms, up to 100 ms).
+- Init: 0x0520=0x01, poll 0x0524, 0x05F2=0x02 (AF enable).
+- Focus move (150..850, infinity=300, macro=650): poll 0x05F3 & 0x01 == 0,
+  write 0x05F0=pos>>8, 0x05F1=pos&0xFF, 0x05F2=0x02, 0x05F3=0x01.
+- OIS: 0x0520=0x01, 0x0525=0xE0, 0x0521=0x02 (still) / 0x06 (video),
+  0x0520=0x02 (each followed by 0x0524 ready poll).
+- Soft-park + deinit: step cur->300->150->1 (500 us/step), 0x0520=0x01,
+  0x0520=0x00, 0x0550=0x01, 0x0C00..0x0C03=00 D0 00 74,
+  0xD000..0xD003=00 00 00 02, enforcing >= 700 ms from init before power-off.
+
+Exposes V4L2_CID_FOCUS_ABSOLUTE (150..850, def 300),
+V4L2_CID_IMAGE_STABILIZATION (0=off, 1=on), and sysfs ois_mode (0/1/2).
+
+---
+ drivers/media/i2c/Kconfig        |  13 ++
+ drivers/media/i2c/Makefile       |   1 +
+ drivers/media/i2c/rohm-bu242xx.c | 378 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 392 insertions(+)
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -758,6 +758,20 @@ config VIDEO_DW9714
+ 	  capability. This is designed for linear control of
+ 	  voice coil motors, controlled via I2C serial interface.
+ 
++config VIDEO_ROHM_BU242XX
++	tristate "ROHM BU242xx OIS + AF lens actuator support"
++	depends on I2C && VIDEO_DEV
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_ASYNC
++	help
++	  This is a V4L2 subdevice driver for the ROHM BU242xx OIS + AF
++	  MCU/DSP actuator (e.g. Microsoft Lumia 950 XL rear 20 MP IMX230
++	  module). Exposes V4L2_CID_FOCUS_ABSOLUTE and OIS control.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called rohm-bu242xx.
++
+ config VIDEO_DW9719
+ 	tristate "DW9719 lens voice coil support"
+ 	depends on I2C && VIDEO_DEV
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_VIDEO_DS90UB913) += ds90ub913.o
+ obj-$(CONFIG_VIDEO_DS90UB953) += ds90ub953.o
+ obj-$(CONFIG_VIDEO_DS90UB960) += ds90ub960.o
+ obj-$(CONFIG_VIDEO_DW9714) += dw9714.o
++obj-$(CONFIG_VIDEO_ROHM_BU242XX) += rohm-bu242xx.o
+ obj-$(CONFIG_VIDEO_DW9719) += dw9719.o
+ obj-$(CONFIG_VIDEO_DW9768) += dw9768.o
+ obj-$(CONFIG_VIDEO_DW9807_VCM) += dw9807-vcm.o
+diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
+--- /dev/null
++++ b/drivers/media/i2c/rohm-bu242xx.c
+@@ -0,0 +1,446 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ROHM BU242xx OIS + AF MCU/DSP V4L2 lens actuator driver.
++ *
++ * Written for the Microsoft Lumia 950 XL (cityman) rear 20 MP Sony IMX230
++ * camera module on CCI master 1 (0x3e). Uses internal ROM/Flash (no I2C
++ * firmware upload needed) and 16-bit big-endian register addresses.
++ */
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-subdev.h>
++
++#define BU_REG_OIS_CTRL		0x0520
++#define BU_REG_OIS_MODE		0x0521
++#define BU_REG_OIS_READY	0x0524
++#define BU_REG_OIS_PARAM	0x0525
++#define BU_REG_OIS_SLEEP	0x0550
++#define BU_REG_AF_POS_MSB	0x05F0
++#define BU_REG_AF_POS_LSB	0x05F1
++#define BU_REG_AF_CMD		0x05F2
++#define BU_REG_AF_STATUS	0x05F3
++
++#define BU_REG_MEM_ADDR_0	0x0C00
++#define BU_REG_MEM_DATA_0	0xD000
++
++#define BU_FOCUS_MIN		150
++#define BU_FOCUS_INF		300
++#define BU_FOCUS_MAX		850
++#define BU_FOCUS_PARK		1
++
++#define BU_OIS_OFF		0
++#define BU_OIS_STILL		1
++#define BU_OIS_VIDEO		2
++
++struct bu242xx_dev {
++	struct i2c_client *client;
++	struct v4l2_subdev sd;
++	struct v4l2_ctrl_handler ctrls;
++	struct regulator_bulk_data supplies[2];
++	struct mutex lock;
++	unsigned long init_jiffies;
++	u16 focus_pos;
++	u8 ois_mode;
++	bool powered;
++};
++
++static inline struct bu242xx_dev *sd_to_bu(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct bu242xx_dev, sd);
++}
++
++static int bu_write_reg(struct i2c_client *client, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xff, val };
++	int ret;
++
++	ret = i2c_master_send(client, buf, sizeof(buf));
++	if (ret == sizeof(buf))
++		return 0;
++	return ret < 0 ? ret : -EIO;
++}
++
++static int bu_read_reg(struct i2c_client *client, u16 reg, u8 *val)
++{
++	u8 addr[2] = { reg >> 8, reg & 0xff };
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = client->addr,
++			.flags = 0,
++			.len = sizeof(addr),
++			.buf = addr,
++		},
++		{
++			.addr = client->addr,
++			.flags = I2C_M_RD,
++			.len = 1,
++			.buf = val,
++		},
++	};
++	int ret;
++
++	ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
++	if (ret == ARRAY_SIZE(msgs))
++		return 0;
++	return ret < 0 ? ret : -EIO;
++}
++
++static int bu_poll_ready(struct i2c_client *client)
++{
++	u8 val = 0;
++	int i, ret;
++
++	for (i = 0; i < 100; i++) {
++		ret = bu_read_reg(client, BU_REG_OIS_READY, &val);
++		if (ret)
++			return ret;
++		if (val != 0)
++			return 0;
++		usleep_range(1000, 1500);
++	}
++	return -ETIMEDOUT;
++}
++
++static int bu_move_lens_locked(struct bu242xx_dev *bu, u16 pos)
++{
++	struct i2c_client *client = bu->client;
++	u8 busy = 0;
++	int i, ret;
++
++	if (pos == 0)
++		return 0;
++
++	for (i = 0; i < 5; i++) {
++		ret = bu_read_reg(client, BU_REG_AF_STATUS, &busy);
++		if (ret)
++			return ret;
++		if (!(busy & 0x01))
++			break;
++		usleep_range(5000, 5500);
++	}
++
++	ret = bu_write_reg(client, BU_REG_AF_POS_MSB, pos >> 8);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_AF_POS_LSB, pos & 0xff);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_AF_CMD, 0x02);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_AF_STATUS, 0x01);
++	if (!ret)
++		bu->focus_pos = pos;
++	return ret;
++}
++
++static int bu_apply_ois_locked(struct bu242xx_dev *bu, u8 mode)
++{
++	struct i2c_client *client = bu->client;
++	int ret;
++
++	ret = bu_write_reg(client, BU_REG_OIS_CTRL, 0x01);
++	if (ret)
++		return ret;
++	ret = bu_poll_ready(client);
++	if (ret)
++		return ret;
++
++	if (mode == BU_OIS_OFF)
++		return 0;
++
++	ret = bu_write_reg(client, BU_REG_OIS_PARAM, 0xE0);
++	if (!ret)
++		ret = bu_poll_ready(client);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_OIS_MODE,
++				   mode == BU_OIS_VIDEO ? 0x06 : 0x02);
++	if (!ret)
++		ret = bu_poll_ready(client);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_OIS_CTRL, 0x02);
++	if (!ret)
++		ret = bu_poll_ready(client);
++	return ret;
++}
++
++static int bu_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct bu242xx_dev *bu = sd_to_bu(sd);
++	struct i2c_client *client = bu->client;
++	int ret;
++
++	mutex_lock(&bu->lock);
++	ret = regulator_bulk_enable(ARRAY_SIZE(bu->supplies), bu->supplies);
++	if (ret)
++		goto out_unlock;
++
++	msleep(25);
++
++	ret = bu_poll_ready(client);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_OIS_CTRL, 0x01);
++	if (!ret)
++		ret = bu_poll_ready(client);
++	if (!ret)
++		ret = bu_write_reg(client, BU_REG_AF_CMD, 0x02);
++	if (ret) {
++		dev_warn(dev, "BU242xx init failed (%d)\n", ret);
++		regulator_bulk_disable(ARRAY_SIZE(bu->supplies), bu->supplies);
++		goto out_unlock;
++	}
++
++	bu->init_jiffies = jiffies;
++	bu->powered = true;
++
++	bu_move_lens_locked(bu, bu->focus_pos);
++	if (bu->ois_mode != BU_OIS_OFF)
++		bu_apply_ois_locked(bu, bu->ois_mode);
++
++out_unlock:
++	mutex_unlock(&bu->lock);
++	return ret;
++}
++
++static int bu_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct bu242xx_dev *bu = sd_to_bu(sd);
++	struct i2c_client *client = bu->client;
++	unsigned long elapsed_ms;
++
++	mutex_lock(&bu->lock);
++	if (!bu->powered) {
++		mutex_unlock(&bu->lock);
++		return 0;
++	}
++
++	/* Soft-park lens to avoid mechanical slam */
++	if (bu->focus_pos > BU_FOCUS_INF) {
++		bu_move_lens_locked(bu, BU_FOCUS_INF);
++		usleep_range(500, 800);
++	}
++	if (bu->focus_pos > BU_FOCUS_MIN) {
++		bu_move_lens_locked(bu, BU_FOCUS_MIN);
++		usleep_range(500, 800);
++	}
++	bu_move_lens_locked(bu, BU_FOCUS_PARK);
++	usleep_range(500, 800);
++
++	/* Put OIS in standby (coils off, MCU stays responsive to I2C on reopen) */
++	bu_write_reg(client, BU_REG_OIS_CTRL, 0x01);
++	bu_poll_ready(client);
++
++	/* Enforce W10M >= 700 ms power-off guard after OIS init */
++	elapsed_ms = jiffies_to_msecs(jiffies - bu->init_jiffies);
++	if (elapsed_ms < 700)
++		msleep(700 - elapsed_ms);
++
++	bu->focus_pos = BU_FOCUS_INF;
++	bu->powered = false;
++	regulator_bulk_disable(ARRAY_SIZE(bu->supplies), bu->supplies);
++	mutex_unlock(&bu->lock);
++	return 0;
++}
++
++static int bu_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct bu242xx_dev *bu =
++		container_of(ctrl->handler, struct bu242xx_dev, ctrls);
++	struct device *dev = &bu->client->dev;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&bu->lock);
++	switch (ctrl->id) {
++	case V4L2_CID_FOCUS_ABSOLUTE:
++		ret = bu_move_lens_locked(bu, ctrl->val);
++		break;
++	case V4L2_CID_IMAGE_STABILIZATION:
++		bu->ois_mode = ctrl->val ? BU_OIS_STILL : BU_OIS_OFF;
++		ret = bu_apply_ois_locked(bu, bu->ois_mode);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	mutex_unlock(&bu->lock);
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops bu_ctrl_ops = {
++	.s_ctrl = bu_s_ctrl,
++};
++
++static int bu_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	return pm_runtime_resume_and_get(sd->dev);
++}
++
++static int bu_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	pm_runtime_mark_last_busy(sd->dev);
++	pm_runtime_put_autosuspend(sd->dev);
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops bu_int_ops = {
++	.open = bu_open,
++	.close = bu_close,
++};
++
++static const struct v4l2_subdev_ops bu_ops = { };
++
++static ssize_t ois_mode_show(struct device *dev, struct device_attribute *attr,
++			     char *buf)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct bu242xx_dev *bu = sd_to_bu(sd);
++
++	return sysfs_emit(buf, "%u\n", bu->ois_mode);
++}
++
++static ssize_t ois_mode_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct bu242xx_dev *bu = sd_to_bu(sd);
++	u8 mode;
++	int ret;
++
++	if (kstrtou8(buf, 0, &mode) || mode > BU_OIS_VIDEO)
++		return -EINVAL;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0)
++		return ret;
++
++	mutex_lock(&bu->lock);
++	bu->ois_mode = mode;
++	ret = bu_apply_ois_locked(bu, mode);
++	mutex_unlock(&bu->lock);
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(ois_mode);
++
++static int bu_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct bu242xx_dev *bu;
++	int ret;
++
++	bu = devm_kzalloc(dev, sizeof(*bu), GFP_KERNEL);
++	if (!bu)
++		return -ENOMEM;
++
++	bu->client = client;
++	bu->focus_pos = BU_FOCUS_INF;
++	bu->ois_mode = BU_OIS_OFF;
++	mutex_init(&bu->lock);
++
++	bu->supplies[0].supply = "vdd";
++	bu->supplies[1].supply = "vio";
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(bu->supplies), bu->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++
++	v4l2_i2c_subdev_init(&bu->sd, client, &bu_ops);
++	bu->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	bu->sd.internal_ops = &bu_int_ops;
++	snprintf(bu->sd.name, sizeof(bu->sd.name), "bu242xx %d-%04x",
++		 i2c_adapter_id(client->adapter), client->addr);
++
++	v4l2_ctrl_handler_init(&bu->ctrls, 2);
++	v4l2_ctrl_new_std(&bu->ctrls, &bu_ctrl_ops, V4L2_CID_FOCUS_ABSOLUTE,
++			  BU_FOCUS_MIN, BU_FOCUS_MAX, 1, BU_FOCUS_INF);
++	v4l2_ctrl_new_std(&bu->ctrls, &bu_ctrl_ops, V4L2_CID_IMAGE_STABILIZATION,
++			  0, 1, 1, 0);
++	if (bu->ctrls.error) {
++		ret = bu->ctrls.error;
++		goto err_ctrl;
++	}
++	bu->sd.ctrl_handler = &bu->ctrls;
++
++	ret = media_entity_pads_init(&bu->sd.entity, 0, NULL);
++	if (ret)
++		goto err_ctrl;
++	bu->sd.entity.function = MEDIA_ENT_F_LENS;
++
++	ret = device_create_file(dev, &dev_attr_ois_mode);
++	if (ret)
++		goto err_media;
++
++	pm_runtime_set_suspended(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev(&bu->sd);
++	if (ret)
++		goto err_pm;
++
++	dev_info(dev, "ROHM BU242xx OIS+AF actuator registered (focus %d..%d)\n",
++		 BU_FOCUS_MIN, BU_FOCUS_MAX);
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	device_remove_file(dev, &dev_attr_ois_mode);
++err_media:
++	media_entity_cleanup(&bu->sd.entity);
++err_ctrl:
++	v4l2_ctrl_handler_free(&bu->ctrls);
++	return ret;
++}
++
++static void bu_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct bu242xx_dev *bu = sd_to_bu(sd);
++
++	v4l2_async_unregister_subdev(&bu->sd);
++	pm_runtime_disable(&client->dev);
++	bu_power_off(&client->dev);
++	device_remove_file(&client->dev, &dev_attr_ois_mode);
++	media_entity_cleanup(&bu->sd.entity);
++	v4l2_ctrl_handler_free(&bu->ctrls);
++}
++
++static const struct dev_pm_ops bu_pm_ops = {
++	SET_RUNTIME_PM_OPS(bu_power_off, bu_power_on, NULL)
++};
++
++static const struct of_device_id bu_of_match[] = {
++	{ .compatible = "rohm,bu242xx" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, bu_of_match);
++
++static struct i2c_driver bu_i2c_driver = {
++	.driver = {
++		.name = "rohm-bu242xx",
++		.of_match_table = bu_of_match,
++		.pm = &bu_pm_ops,
++	},
++	.probe = bu_probe,
++	.remove = bu_remove,
++};
++module_i2c_driver(bu_i2c_driver);
++
++MODULE_DESCRIPTION("ROHM BU242xx OIS + AF lens actuator driver");
++MODULE_LICENSE("GPL");
+-- 
+2.47.0

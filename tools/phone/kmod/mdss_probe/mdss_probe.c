@@ -376,9 +376,11 @@ static int __init mdss_probe_init(void)
 	show("end");
 	iounmap(gicd);
 	iounmap(cc);
-	return -ENODEV;	/* nothing to keep loaded */
+	return 0;	/* nothing to keep loaded */
 }
 
 module_init(mdss_probe_init);
+static void __exit mdss_probe_exit(void) {}
+module_exit(mdss_probe_exit);
 MODULE_DESCRIPTION("Lumia 950 XL display power experiments (diagnostic)");
 MODULE_LICENSE("GPL");

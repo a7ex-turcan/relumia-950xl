@@ -508,9 +508,11 @@ out:
 		put_device(&smmu->dev);
 	if (gpu)
 		put_device(&gpu->dev);
-	return -ENODEV;
+	return 0;
 }
 module_init(smmu_probe_init);
+static void __exit smmu_probe_exit(void) {}
+module_exit(smmu_probe_exit);
 
 MODULE_DESCRIPTION("cityman: program the GPU SMMU's context banks by hand");
 MODULE_LICENSE("GPL");

@@ -45,7 +45,7 @@ using ::aidl::android::hardware::graphics::common::PixelFormat;
 namespace {
 
 constexpr size_t kFmqSizeBytes = 1 << 20;  // 1 MiB
-constexpr int32_t kMaxJpegSize = 2560 * 1920 * 3 / 2 + 65536;
+constexpr int32_t kMaxJpegSize = 16 * 1024 * 1024;  // 16 MiB for full 20 MP (5344x4016) JPEGs
 
 ndk::ScopedAStatus errStatus(Status s) {
     return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(s));
@@ -80,6 +80,46 @@ int32_t getI32Setting(const std::vector<uint8_t>& raw, uint32_t tag, int32_t fal
         return e.data.i32[0];
     }
     return fallback;
+}
+
+float getFloatSetting(const std::vector<uint8_t>& raw, uint32_t tag, float fallback) {
+    if (raw.empty()) return fallback;
+    const camera_metadata_t* m = reinterpret_cast<const camera_metadata_t*>(raw.data());
+    camera_metadata_ro_entry_t e {};
+    if (find_camera_metadata_ro_entry(m, tag, &e) == 0 && e.count > 0) {
+        return e.data.f[0];
+    }
+    return fallback;
+}
+
+CropRect getCropRegion(const std::vector<uint8_t>& raw) {
+    CropRect r {0, 0, Imx230Camera::kFullW, Imx230Camera::kFullH};
+    if (raw.empty()) return r;
+    const camera_metadata_t* m = reinterpret_cast<const camera_metadata_t*>(raw.data());
+    camera_metadata_ro_entry_t e {};
+    if (find_camera_metadata_ro_entry(m, ANDROID_SCALER_CROP_REGION, &e) == 0 && e.count >= 4) {
+        int32_t x = std::clamp(e.data.i32[0], 0, Imx230Camera::kFullW - 16);
+        int32_t y = std::clamp(e.data.i32[1], 0, Imx230Camera::kFullH - 16);
+        int32_t w = std::clamp(e.data.i32[2], 16, Imx230Camera::kFullW - x);
+        int32_t h = std::clamp(e.data.i32[3], 16, Imx230Camera::kFullH - y);
+        r = {x, y, w, h};
+    }
+    return r;
+}
+
+MeteringRegion getMeteringRegion(const std::vector<uint8_t>& raw, uint32_t tag) {
+    MeteringRegion mr {};
+    if (raw.empty()) return mr;
+    const camera_metadata_t* m = reinterpret_cast<const camera_metadata_t*>(raw.data());
+    camera_metadata_ro_entry_t e {};
+    if (find_camera_metadata_ro_entry(m, tag, &e) == 0 && e.count >= 5) {
+        mr.x0 = e.data.i32[0];
+        mr.y0 = e.data.i32[1];
+        mr.x1 = e.data.i32[2];
+        mr.y1 = e.data.i32[3];
+        mr.weight = e.data.i32[4];
+    }
+    return mr;
 }
 
 }  // namespace
@@ -201,8 +241,13 @@ ndk::ScopedAStatus CameraSession::constructDefaultRequestSettings(RequestTemplat
             30,
     };
     const uint8_t aePrecap = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
-    const uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
+    const uint8_t afMode =
+            (type == RequestTemplate::VIDEO_RECORD || type == RequestTemplate::VIDEO_SNAPSHOT)
+                    ? ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                    : ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE;
     const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
+    const float focusDist = 0.0f;
+    const uint8_t oisMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON;
     const uint8_t awbMode = ANDROID_CONTROL_AWB_MODE_AUTO;
     const uint8_t awbLock = ANDROID_CONTROL_AWB_LOCK_OFF;
     const uint8_t effectMode = ANDROID_CONTROL_EFFECT_MODE_OFF;
@@ -213,7 +258,8 @@ ndk::ScopedAStatus CameraSession::constructDefaultRequestSettings(RequestTemplat
     const uint8_t thumbQuality = 85;
     const int32_t thumbSize[] = {0, 0};
     const int32_t jpegOrient = 0;
-    const int32_t cropRegion[] = {0, 0, Imx230Camera::kRawW, Imx230Camera::kRawH};
+    const int32_t cropRegion[] = {0, 0, Imx230Camera::kFullW, Imx230Camera::kFullH};
+    const int32_t defaultRegion[] = {0, 0, 0, 0, 0};
     const uint8_t faceMode = ANDROID_STATISTICS_FACE_DETECT_MODE_OFF;
     const uint8_t noiseMode = ANDROID_NOISE_REDUCTION_MODE_FAST;
     const uint8_t abMode = ANDROID_COLOR_CORRECTION_ABERRATION_MODE_FAST;
@@ -224,10 +270,14 @@ ndk::ScopedAStatus CameraSession::constructDefaultRequestSettings(RequestTemplat
     add(ANDROID_CONTROL_AE_ANTIBANDING_MODE, &aeAntibanding, 1);
     add(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
     add(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
+    add(ANDROID_CONTROL_AE_REGIONS, defaultRegion, 5);
     add(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fpsRange, 2);
     add(ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER, &aePrecap, 1);
     add(ANDROID_CONTROL_AF_MODE, &afMode, 1);
+    add(ANDROID_CONTROL_AF_REGIONS, defaultRegion, 5);
     add(ANDROID_CONTROL_AF_TRIGGER, &afTrigger, 1);
+    add(ANDROID_LENS_FOCUS_DISTANCE, &focusDist, 1);
+    add(ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &oisMode, 1);
     add(ANDROID_CONTROL_AWB_MODE, &awbMode, 1);
     add(ANDROID_CONTROL_AWB_LOCK, &awbLock, 1);
     add(ANDROID_CONTROL_EFFECT_MODE, &effectMode, 1);
@@ -511,8 +561,9 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const uint8_t aeState = (aeLock == ANDROID_CONTROL_AE_LOCK_ON)
                                     ? ANDROID_CONTROL_AE_STATE_LOCKED
                                     : ANDROID_CONTROL_AE_STATE_CONVERGED;
-    const uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
-    const uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
+    const uint8_t afMode = getU8Setting(reqSettings, ANDROID_CONTROL_AF_MODE,
+                                        ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+    const uint8_t afState = mCamera.afState();
     const uint8_t awbMode = getU8Setting(reqSettings, ANDROID_CONTROL_AWB_MODE, ANDROID_CONTROL_AWB_MODE_AUTO);
     const uint8_t awbLock = getU8Setting(reqSettings, ANDROID_CONTROL_AWB_LOCK, ANDROID_CONTROL_AWB_LOCK_OFF);
     const uint8_t awbState = (awbLock == ANDROID_CONTROL_AWB_LOCK_ON)
@@ -520,7 +571,10 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
                                      : ANDROID_CONTROL_AWB_STATE_CONVERGED;
     const uint8_t ctrlMode = ANDROID_CONTROL_MODE_AUTO;
     const uint8_t flashMode = getU8Setting(reqSettings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
-    const uint8_t lensState = ANDROID_LENS_STATE_STATIONARY;
+    const uint8_t lensState = mCamera.lensState();
+    const float focusDist = mCamera.focusDistanceDiopters();
+    const uint8_t oisMode = mCamera.oisEnabled() ? ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON
+                                                 : ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     const float focalLen = 4.5f;
     const float aperture = 1.9f;
     const int64_t expNs = mCamera.exposureNs();
@@ -535,7 +589,12 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
             fpsRange[1] = fe.data.i32[1];
         }
     }
-    const int32_t cropRegion[] = {0, 0, Imx230Camera::kRawW, Imx230Camera::kRawH};
+    const CropRect cr = getCropRegion(reqSettings);
+    const int32_t cropRegion[] = {cr.x, cr.y, cr.w, cr.h};
+    const MeteringRegion aeReg = getMeteringRegion(reqSettings, ANDROID_CONTROL_AE_REGIONS);
+    const int32_t aeRegArr[] = {aeReg.x0, aeReg.y0, aeReg.x1, aeReg.y1, aeReg.weight};
+    const MeteringRegion afReg = getMeteringRegion(reqSettings, ANDROID_CONTROL_AF_REGIONS);
+    const int32_t afRegArr[] = {afReg.x0, afReg.y0, afReg.x1, afReg.y1, afReg.weight};
     const uint8_t jpegQuality = getU8Setting(reqSettings, ANDROID_JPEG_QUALITY, 92);
     const int32_t jpegOrient = getI32Setting(reqSettings, ANDROID_JPEG_ORIENTATION, 0);
     const int32_t thumbSize[] = {0, 0};
@@ -548,9 +607,11 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
     add(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
     add(ANDROID_CONTROL_AE_MODE, &aeMode, 1);
+    add(ANDROID_CONTROL_AE_REGIONS, aeRegArr, 5);
     add(ANDROID_CONTROL_AE_STATE, &aeState, 1);
     add(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fpsRange, 2);
     add(ANDROID_CONTROL_AF_MODE, &afMode, 1);
+    add(ANDROID_CONTROL_AF_REGIONS, afRegArr, 5);
     add(ANDROID_CONTROL_AF_STATE, &afState, 1);
     add(ANDROID_CONTROL_AWB_LOCK, &awbLock, 1);
     add(ANDROID_CONTROL_AWB_MODE, &awbMode, 1);
@@ -558,6 +619,8 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_FLASH_MODE, &flashMode, 1);
     add(ANDROID_FLASH_STATE, &flashState, 1);
     add(ANDROID_LENS_STATE, &lensState, 1);
+    add(ANDROID_LENS_FOCUS_DISTANCE, &focusDist, 1);
+    add(ANDROID_LENS_OPTICAL_STABILIZATION_MODE, &oisMode, 1);
     add(ANDROID_LENS_FOCAL_LENGTH, &focalLen, 1);
     add(ANDROID_LENS_APERTURE, &aperture, 1);
     add(ANDROID_SCALER_CROP_REGION, cropRegion, 4);
@@ -594,13 +657,25 @@ void CameraSession::processOne(PendingRequest& req) {
         return;
     }
 
-    // Update AE & AWB smoothly from the live raw frame, honoring EV comp and AE/AWB locks.
+    // Update AE, AWB, and ROHM BU242xx AF/OIS from the live raw frame.
     const int32_t aeComp = getI32Setting(req.settings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
     const bool aeLock = (getU8Setting(req.settings, ANDROID_CONTROL_AE_LOCK,
                                       ANDROID_CONTROL_AE_LOCK_OFF) == ANDROID_CONTROL_AE_LOCK_ON);
     const bool awbLock = (getU8Setting(req.settings, ANDROID_CONTROL_AWB_LOCK,
                                        ANDROID_CONTROL_AWB_LOCK_OFF) == ANDROID_CONTROL_AWB_LOCK_ON);
-    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock);
+    const MeteringRegion aeReg = getMeteringRegion(req.settings, ANDROID_CONTROL_AE_REGIONS);
+    const uint8_t afMode = getU8Setting(req.settings, ANDROID_CONTROL_AF_MODE,
+                                        ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+    const uint8_t afTrigger = getU8Setting(req.settings, ANDROID_CONTROL_AF_TRIGGER,
+                                           ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    const float focusDist = getFloatSetting(req.settings, ANDROID_LENS_FOCUS_DISTANCE, 0.0f);
+    const MeteringRegion afReg = getMeteringRegion(req.settings, ANDROID_CONTROL_AF_REGIONS);
+    const bool oisOn =
+            (getU8Setting(req.settings, ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+                          ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ==
+             ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON);
+    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock, aeReg, afMode, afTrigger, focusDist,
+                     afReg, oisOn);
 
     // Send SHUTTER notify first (required by Camera3 spec).
     NotifyMsg shutterMsg;
@@ -612,6 +687,57 @@ void CameraSession::processOne(PendingRequest& req) {
 
     const uint8_t jpegQuality = getU8Setting(req.settings, ANDROID_JPEG_QUALITY, 92);
     const int32_t jpegOrient = getI32Setting(req.settings, ANDROID_JPEG_ORIENTATION, 0);
+    const CropRect activeCrop = getCropRegion(req.settings);
+
+    // Check whether any requested BLOB stream needs native 20 MP (5344x4016) capture.
+    bool needFull20MP = false;
+    {
+        std::lock_guard<std::mutex> l(mLock);
+        for (const auto& pb : req.buffers) {
+            auto it = mStreams.find(pb.streamId);
+            if (it != mStreams.end() && it->second.format == PixelFormat::BLOB &&
+                (it->second.width > Imx230Camera::kRawW ||
+                 it->second.height > Imx230Camera::kRawH)) {
+                needFull20MP = true;
+                break;
+            }
+        }
+    }
+
+    std::vector<uint8_t> fullResRaw;
+    bool releasedEarly = false;
+    if (needFull20MP) {
+        // Fill any YCbCr preview buffer from the already-acquired 2x2 binned frame first.
+        for (auto& pb : req.buffers) {
+            Stream stream {};
+            {
+                std::lock_guard<std::mutex> l(mLock);
+                auto it = mStreams.find(pb.streamId);
+                if (it != mStreams.end()) stream = it->second;
+            }
+            if (stream.format == PixelFormat::BLOB) continue;
+            if (pb.acquireFence >= 0) {
+                sync_wait(pb.acquireFence, 1000);
+                mImporter.closeFence(pb.acquireFence);
+                pb.acquireFence = -1;
+            }
+            if (stream.width > 0 && stream.height > 0 && pb.handle) {
+                ::android::Rect rect(stream.width, stream.height);
+                const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
+                android_ycbcr ycbcr = mImporter.lockYCbCr(pb.handle, cpuWrite, rect);
+                if (ycbcr.y && ycbcr.cb && ycbcr.cr) {
+                    mCamera.renderToYCbCr(raw, ycbcr, stream.width, stream.height, activeCrop);
+                    int rf = mImporter.unlock(pb.handle);
+                    if (rf >= 0) mImporter.closeFence(rf);
+                }
+            }
+        }
+        mCamera.releaseFrame(bufIdx);
+        releasedEarly = true;
+        if (!mCamera.captureFullResFrame(fullResRaw)) {
+            LOG(WARNING) << "20 MP switch failed; falling back to next binned frame";
+        }
+    }
 
     CaptureResult res;
     res.frameNumber = req.frameNumber;
@@ -648,8 +774,17 @@ void CameraSession::processOne(PendingRequest& req) {
                 if (ptr && blobSize > sizeof(CameraBlob)) {
                     uint8_t* dst = static_cast<uint8_t*>(ptr);
                     size_t maxJpeg = blobSize - sizeof(CameraBlob);
-                    size_t jpegBytes = mCamera.renderToJpeg(raw, stream.width, stream.height,
-                                                            jpegQuality, jpegOrient, dst, maxJpeg);
+                    const uint8_t* jpgSrc = (!fullResRaw.empty()) ? fullResRaw.data() : raw;
+                    const int jpgSrcW =
+                            (!fullResRaw.empty()) ? Imx230Camera::kFullW : Imx230Camera::kRawW;
+                    const int jpgSrcH =
+                            (!fullResRaw.empty()) ? Imx230Camera::kFullH : Imx230Camera::kRawH;
+                    size_t jpegBytes = 0;
+                    if (jpgSrc) {
+                        jpegBytes = mCamera.renderToJpeg(jpgSrc, jpgSrcW, jpgSrcH, stream.width,
+                                                         stream.height, jpegQuality, jpegOrient,
+                                                         activeCrop, dst, maxJpeg);
+                    }
                     if (jpegBytes > 0) {
                         CameraBlob blob;
                         blob.blobId = CameraBlobId::JPEG;
@@ -657,7 +792,8 @@ void CameraSession::processOne(PendingRequest& req) {
                         memcpy(dst + blobSize - sizeof(CameraBlob), &blob, sizeof(CameraBlob));
                         outBuf.status = BufferStatus::OK;
                         LOG(INFO) << "captured JPEG " << stream.width << "x" << stream.height
-                                  << " (" << jpegBytes << " B, orient=" << jpegOrient << ")";
+                                  << " from " << jpgSrcW << "x" << jpgSrcH << " (" << jpegBytes
+                                  << " B, orient=" << jpegOrient << ")";
                     }
                     int relFence = mImporter.unlock(h);
                     if (relFence >= 0) {
@@ -670,13 +806,15 @@ void CameraSession::processOne(PendingRequest& req) {
                 } else {
                     LOG(ERROR) << "lock BLOB failed for stream " << pb.streamId;
                 }
+            } else if (releasedEarly) {
+                outBuf.status = BufferStatus::OK;
             } else {
                 ::android::Rect rect(stream.width, stream.height);
                 buffer_handle_t h = pb.handle;
                 const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
                 android_ycbcr ycbcr = mImporter.lockYCbCr(h, cpuWrite, rect);
                 if (ycbcr.y && ycbcr.cb && ycbcr.cr) {
-                    mCamera.renderToYCbCr(raw, ycbcr, stream.width, stream.height);
+                    mCamera.renderToYCbCr(raw, ycbcr, stream.width, stream.height, activeCrop);
                     outBuf.status = BufferStatus::OK;
                     int relFence = mImporter.unlock(h);
                     if (relFence >= 0) {
@@ -694,7 +832,9 @@ void CameraSession::processOne(PendingRequest& req) {
         res.outputBuffers.push_back(std::move(outBuf));
     }
 
-    mCamera.releaseFrame(bufIdx);
+    if (!releasedEarly) {
+        mCamera.releaseFrame(bufIdx);
+    }
 
     const uint8_t flashState =
             mTorchActive ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;

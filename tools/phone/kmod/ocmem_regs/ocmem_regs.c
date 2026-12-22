@@ -92,9 +92,11 @@ out:
 			clk_disable_unprepare(clk[i]);
 			clk_put(clk[i]);
 		}
-	return -ENODEV;
+	return 0;
 }
 module_init(ocmem_regs_init);
+static void __exit ocmem_regs_exit(void) {}
+module_exit(ocmem_regs_exit);
 
 MODULE_DESCRIPTION("Read and try OCMEM's control registers");
 MODULE_LICENSE("GPL");

@@ -42,7 +42,7 @@ static int __init pll_relock_init(void)
 	u32 m, mode, old_l, mode_after, user;
 	unsigned long flags;
 	ktime_t t0, t1;
-	int i, locked = 0, ret = -EAGAIN;
+	int i, locked = 0, ret = 0;
 
 	if (cluster < 0 || cluster > 1 || l < 63 || l > 83) {
 		pr_err("pll_relock: need cluster=0|1 and l=63..83\n");
@@ -118,6 +118,8 @@ out:
 	return ret;
 }
 module_init(pll_relock_init);
+static void __exit pll_relock_exit(void) {}
+module_exit(pll_relock_exit);
 
 MODULE_DESCRIPTION("MSM8994 CPU PLL0 relock test (bring-up)");
 MODULE_LICENSE("GPL");

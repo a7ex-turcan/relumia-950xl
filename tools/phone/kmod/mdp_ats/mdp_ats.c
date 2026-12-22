@@ -177,9 +177,11 @@ out_put:
 	pm_runtime_put(&pdev->dev);
 out_dev:
 	put_device(&pdev->dev);
-	return -ENODEV;
+	return 0;
 }
 module_init(mdp_ats_init);
+static void __exit mdp_ats_exit(void) {}
+module_exit(mdp_ats_exit);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("cityman: translate through the display SMMU's bank 0 by hand");

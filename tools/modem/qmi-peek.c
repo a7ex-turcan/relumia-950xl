@@ -54,8 +54,8 @@
 #define AF_QIPCRTR 42
 #endif
 
-enum { SVC_CTL = 0, SVC_WDS = 1, SVC_DMS = 2, SVC_NAS = 3, SVC_WMS = 5, SVC_VOICE = 9, SVC_UIM = 11, SVC_WDA = 0x1a,
-       SVC_DPM = 0x2f };
+enum { SVC_CTL = 0, SVC_WDS = 1, SVC_DMS = 2, SVC_NAS = 3, SVC_WMS = 5, SVC_VOICE = 9, SVC_UIM = 11,
+       SVC_LOC = 0x10, SVC_WDA = 0x1a, SVC_DPM = 0x2f };
 
 struct ctrl_pkt {
 	uint32_t cmd;
@@ -1357,6 +1357,37 @@ static void data(int seconds, const char *apn)
 		printf("WDS: stopped after %d s\n", i - 1);
 }
 
+/*
+ * Safe read-only GNSS/Location service probe (#18): queries QMI_LOC service revision (0x0022)
+ * and engine lock state (0x0039) only. Never requests or prints coordinates/position.
+ */
+static void loc_probe(void)
+{
+	uint8_t b[512];
+	const uint8_t *v;
+	int n, l;
+
+	printf("LOC (GNSS service 0x10, read-only):\n");
+	n = ask(SVC_LOC, 0x0022, NULL, 0, b, sizeof(b));
+	if (n < 0) {
+		printf("  no answer to QMI_LOC_GET_SERVICE_REVISION\n");
+		return;
+	}
+	if (!result("loc get service revision", b, n)) {
+		if ((v = field(b, n, 0x01, &l)) && l >= 4)
+			printf("  revision: %u\n", get32(v));
+		else
+			printf("  revision response ok (len %d)\n", n);
+	}
+	n = ask(SVC_LOC, 0x0039, NULL, 0, b, sizeof(b));
+	if (n >= 0 && !result("loc get engine lock", b, n)) {
+		if ((v = field(b, n, 0x01, &l)) && l >= 4)
+			printf("  engine lock: %u\n", get32(v));
+		else
+			printf("  engine lock response ok (len %d)\n", n);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	struct timeval tv = { .tv_sec = 2 };
@@ -1369,7 +1400,7 @@ int main(int argc, char **argv)
 	}
 	what = argc > i ? argv[i] : "all";
 	if (strcmp(what, "dms") && strcmp(what, "nas") && strcmp(what, "uim") && strcmp(what, "all") &&
-	    strcmp(what, "online") && strcmp(what, "lowpower") && strcmp(what, "provision") &&
+	    strcmp(what, "loc") && strcmp(what, "online") && strcmp(what, "lowpower") && strcmp(what, "provision") &&
 	    strcmp(what, "uimconfig") && strcmp(what, "subok") && strcmp(what, "attach") && strcmp(what, "profiles") &&
 	    strcmp(what, "format") && strcmp(what, "sysinfo") && strcmp(what, "smscount") &&
 	    ((strcmp(what, "smswait") && strcmp(what, "smsself")) || argc <= i + 1 || atoi(argv[i + 1]) <= 0) && (strcmp(what, "data") || argc <= i + 1 || atoi(argv[i + 1]) <= 0) &&
@@ -1434,6 +1465,8 @@ int main(int argc, char **argv)
 	if (!strcmp(what, "dpm"))
 		dpm(argv[i + 1], argc > i + 2 ? strtoul(argv[i + 2], NULL, 0) : 4,
 		    argc > i + 3 ? strtoul(argv[i + 3], NULL, 0) : 1);
+	if (!strcmp(what, "loc"))
+		loc_probe();
 	if (!strcmp(what, "dms") || !strcmp(what, "all"))
 		dms();
 	if (!strcmp(what, "nas") || !strcmp(what, "all"))

@@ -87,9 +87,11 @@ static int __init ocmem_lock_init(void)
 		ret = qcom_scm_ocmem_unlock(id, off, size);
 		pr_info("ocmem_lock: unlock again -> %d\n", ret);
 	}
-	return -ENODEV;
+	return 0;
 }
 module_init(ocmem_lock_init);
+static void __exit ocmem_lock_exit(void) {}
+module_exit(ocmem_lock_exit);
 
 MODULE_DESCRIPTION("Try TrustZone's OCMEM lock by hand");
 MODULE_LICENSE("GPL");

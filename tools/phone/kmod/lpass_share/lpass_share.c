@@ -41,9 +41,11 @@ static int __init lpass_share_init(void)
 
 	pr_info("lpass_share: SiP %#x (%#lx, %#lx, %d, %d) -> a0 %ld a1 %#lx\n", fn, start, size,
 		sub, perms, (long)res.a0, res.a1);
-	return -ENODEV;
+	return 0;
 }
 module_init(lpass_share_init);
+static void __exit lpass_share_exit(void) {}
+module_exit(lpass_share_exit);
 
 MODULE_DESCRIPTION("Share a DDR region with the ADSP through TrustZone (test)");
 MODULE_LICENSE("GPL");

@@ -1,6 +1,6 @@
 # Android performance on the 950 XL
 
-Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **21 Dec 2026** (LineageOS `super` `3f97e380…`, Android kernel #23 `da6764dd…`). Native **1440×2560** is the default again, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
+Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **22 Dec 2026** (LineageOS `super` `8a4887db…`, Android kernel `#38`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
 
 Every figure below is *Live*, measured on this phone. The full data, with the exact commands, is in [log.md](log.md) under the date given. Related issues: [#9](https://github.com/a7ex-turcan/relumia-950xl/issues/9) (display and GPU), [#19](https://github.com/a7ex-turcan/relumia-950xl/issues/19) (CPU clocks and thermal), [#37](https://github.com/a7ex-turcan/relumia-950xl/issues/37) (battery undervoltage), [#41](https://github.com/a7ex-turcan/relumia-950xl/issues/41) (bus clocks), [#42](https://github.com/a7ex-turcan/relumia-950xl/issues/42) (video decode).
 
@@ -10,7 +10,8 @@ Every figure below is *Live*, measured on this phone. The full data, with the ex
 - **RenderThread kernel overhead was cut from 37–39 % down to 28.1 % at native 1440p** via transparent hugepages for shmem/DRM GEM (`shmem_enabled=within_size`), GPU SMMU runtime-PM autosuspend (patch `0044`, eliminating 13.5 % of RenderThread CPU spent in TrustZone `restore_sec_cfg(18)` SMCs and GDSC power-collapse spin-waits during buffer unmap), and a 388 MHz GPU touch boost floor.
 - The shade is still held primarily by **SystemUI's own UI thread** (`73/78` late frames in 1440p shade; Compose, coroutines, ART allocation/GC). Higher CPU clocks, stronger boosts, CC GC, and 64 KiB anonymous mTHP did not reliably move it.
 - **The A57 cap (1536 MHz, for the battery) does not limit the UI.** Lifting it to 1958 MHz gained ~2 fps in the shade, within the noise. The new battery matters for heavy sustained loads (games, benchmarks), not for UI smoothness.
-- The biggest real-world gap left is **video**: no hardware decoder, so every video is decoded on the CPU (#42).
+- **Hardware video decode & encode (#42, closed 22 Dec):** Qualcomm Venus (`qcom-venus` + `v4l2_codec2`) now decodes 1080p60 H.264/HEVC and 720p30 VP8 (`media.swcodec` **0.0 %** vs 230–364 % CPU) and encodes H.264 for screen recording and camera video.
+- **Interconnect bus scaling (#41, closed 22 Dec):** `qnoc-msm8994` + MDP5/Adreno ICC scaling drops idle bus votes (`mmss_mmssnoc_axi_clk` `300 → 75 MHz`), saving **~130–141 mA (~550–570 mW)** at idle.
 
 ## Current numbers
 
@@ -74,6 +75,8 @@ Rules that keep the numbers comparable:
 | USAP pre-forked Zygote pool | `device.mk`: `dalvik.vm.usap_pool_enabled=true` | Pre-forks Zygote workers for faster cold app launches | 21 Dec |
 | Mesa damage region | `android/patches/external/mesa/0001` (`debug.mesa.fd.damage=0` turns it off) | Works (skips reloading tiles), but no measurable fps or current change; left on | 17 Dec 19:42, 22:02 |
 | zram, no swap read-ahead | `persist.sys.zram_enabled=1`, `vm.page-cluster 0` (from the Lumia 830) | Memory pressure, not fps; not measured | 18 Dec |
+| Hardware video decode & encode (Venus, #42) | `qcom-venus` (`0600`–`0604`) + `v4l2_codec2` (`0001`–`0003`) | 1080p60 H.264/HEVC & 720p30 VP8 decode at `0.0 %` `media.swcodec` CPU (vs 230–364 % SW); H.264 encode for screenrecord & camera video | 21–22 Dec |
+| MSM8994 interconnect scaling (#41) | `qnoc-msm8994` (`0700`–`0702`), `cityman-icc.dtsi` | Scales 6 NoCs via SMD-RPM (`mmss_mmssnoc_axi_clk` `300 → 75 MHz`); saves **~130–141 mA** (~550–570 mW) at idle | 22 Dec |
 | A57s capped at 1536 MHz | `vendor.prop`: `debug.cityman.a57_max=1536000` | Keeps the old battery out of undervoltage resets (#37); costs the UI nothing measurable (see below) | 17 Dec 21:52 |
 
 For switching between 1440p and 1080p, see the next section.
@@ -123,10 +126,11 @@ From the kernel #23 native-1440p profiles of 21 Dec (`out/prof/perf-final-1440p-
 
 Ranked by value.
 
-1. **Hardware video decode (#42).** Every video is decoded on the CPU: heavy, hot and hard on the battery. This is the largest real-world gain left. It means bringing up the Venus video block in the kernel and Android's codec stack, which is a multi-session project.
-2. **Per-pull `NotificationShade` gralloc churn (`10.8 %` of RenderThread).** `NotificationShade` destroys and re-allocates 3–4 × 15 MiB `BLASTBufferQueue` buffers every open/close cycle (`msm_gem` zeroes + cache-cleans them on RenderThread's first submit). A gralloc/MSM buffer pool or keeping the shade surface's buffer pool warm across visibility changes would save that `10.8 %` RenderThread CPU.
-3. **Power, not speed:** re-test the 388 MHz GPU cap now that the touch boost floors the GPU at 388 MHz; lower the bus clocks at idle (#41); let Android suspend on the PC (#36).
-4. **With the new battery:** lift the A57 cap for sustained loads, and run games or 3D benchmarks in Android. Neither has been measured yet, and neither has the CPU cost of video playback.
+1. **Per-pull `NotificationShade` gralloc churn (`10.8 %` of RenderThread).** `NotificationShade` destroys and re-allocates 3–4 × 15 MiB `BLASTBufferQueue` buffers every open/close cycle (`msm_gem` zeroes + cache-cleans them on RenderThread's first submit). A gralloc/MSM buffer pool or keeping the shade surface's buffer pool warm across visibility changes would save that `10.8 %` RenderThread CPU.
+2. **Power, not speed:** re-test the 388 MHz GPU cap now that the touch boost floors the GPU at 388 MHz; let Android suspend cleanly on the PC (#36).
+3. **With a fresh battery:** lift the A57 cap for sustained loads, and run games or 3D benchmarks in Android.
+
+*(Completed from previous leads: #42 hardware video decode & encode — closed 22 Dec; #41 idle bus clock scaling — closed 22 Dec.)*
 
 Not examined yet: drm_hwcomposer waits for the previous frame's present fence before each commit, and in command mode that fence signals at the end of the panel transfer, ~15 ms after kickoff (log, 17 Dec 22:35). Whether this costs frames has not been measured.
 

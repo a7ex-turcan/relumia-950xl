@@ -32,7 +32,7 @@ done
 for m in \
 	mc.ko videodev.ko v4l2-async.ko v4l2-fwnode.ko v4l2-cci.ko \
 	videobuf2-common.ko videobuf2-memops.ko videobuf2-dma-sg.ko videobuf2-v4l2.ko \
-	ccs-pll.ko ccs.ko qcom-camss.ko; do
+	ccs-pll.ko ccs.ko rohm-bu242xx.ko qcom-camss.ko; do
 	load_mod "$m"
 done
 

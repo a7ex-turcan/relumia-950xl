@@ -20,7 +20,9 @@ static int __init socver_init(void)
 	}
 	pr_info("socver: format 0x%x id %u version %u.%u\n", info[0], info[1],
 		info[2] >> 16, info[2] & 0xffff);
-	return -EAGAIN;
+	return 0;
 }
 module_init(socver_init);
+static void __exit socver_exit(void) {}
+module_exit(socver_exit);
 MODULE_LICENSE("GPL");

@@ -78,8 +78,10 @@ static int __init rpm_probe_init(void)
 		send(rpm, QCOM_SMD_RPM_MEM_CLK, 1, KEY_KHZ, gfx_khz, "clk2 id1 (gfx3d) KHz");
 	if (ocmem_khz >= 0)
 		send(rpm, QCOM_SMD_RPM_MEM_CLK, 2, KEY_KHZ, ocmem_khz, "clk2 id2 (ocmemgx) KHz");
-	return -ENODEV;
+	return 0;
 }
 module_init(rpm_probe_init);
+static void __exit rpm_probe_exit(void) {}
+module_exit(rpm_probe_exit);
 MODULE_DESCRIPTION("relumia-950xl: single RPM requests by hand (diagnostic)");
 MODULE_LICENSE("GPL");

@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * cityman: sensors (#13), fixes to the sensor nodes of msm8994-msft-lumia-octagon.dtsi.
- * On Windows 10 Mobile these chips belong to the ADSP sensor core, so the ACPI does not
- * describe them; what is below was read off the chips themselves (Live, 16 Dec).
+ * cityman: sensors (#13), fixes and board calibration for msm8994-msft-lumia-octagon.dtsi.
+ * Mount matrices match ACPI AROT/GROT/MROT and W10M qcSensors (verified 22 Dec).
+ * QPDS-T900 (APDS-9930) cover-glass lux coefficients match W10M AlsPrxAlphamon
+ * generic model parameters (GA=11.2003, B=1.872, C=0.1476, D=0.2219, DF=52, ATIME=238).
  */
 
 /*
  * The IMU at 0x68 is not an MPU6500: WHO_AM_I 0xab sits in bank 0 register 0x00 of an
- * InvenSense ICM-20x4x (ICM-20648/20948 family) register map, as W10M's ADSP driver
- * ("dd_invn_ICM") also says. Patch 0200 drives it (direct reads; the interrupt is unused).
+ * InvenSense ICM-20x4x (ICM-20630, "dd_invn_ICM"). Patch 0200 drives it.
  */
 &mpu6050 {
 	compatible = "invensense,icm20x4x";
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "1";
+};
+
+/*
+ * AK09912 magnetometer is mounted rotated 180 deg around Y (ACPI MROT = diag(-1, 1, -1),
+ * W10M GROUP 13, cross-checked with live Northern-Hemisphere magnetic dip).
+ */
+&ak09912 {
+	mount-matrix = "-1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "-1";
 };
 
 /*
@@ -21,4 +34,13 @@
 &zpa2326 {
 	/delete-property/ interrupt-parent;
 	/delete-property/ interrupts;
+};
+
+/*
+ * QPDS-T900 (APDS-9930) behind Lumia 950 XL tinted cover glass: 18-cycle integration
+ * (ATIME=238, ~49 ms) and GA=11.2003 lux table (patch 0205 uses s64 math so no overflow).
+ */
+&qpdst900 {
+	amstaos,als-time = <238>;
+	amstaos,lux-table = <582416 1090282 85965 129238>;
 };

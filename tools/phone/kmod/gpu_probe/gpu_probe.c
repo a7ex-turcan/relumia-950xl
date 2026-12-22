@@ -213,9 +213,11 @@ out:
 	}
 	of_node_put(np);
 	pr_info("gpu_probe: done\n");
-	return -ENODEV;
+	return 0;
 }
 module_init(gpu_probe_init);
+static void __exit gpu_probe_exit(void) {}
+module_exit(gpu_probe_exit);
 
 MODULE_DESCRIPTION("Power the Adreno 430 up by hand, step by step");
 MODULE_LICENSE("GPL");
