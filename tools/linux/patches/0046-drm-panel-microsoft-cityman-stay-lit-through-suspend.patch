@@ -24,6 +24,16 @@ Live 22 Dec (shell #137, as a module, panel in the mode):
   suspend entry (pm_prepare_console) draws the empty suspend console first,
   so the panel holds a black frame; with the console unbound it holds the
   picture.
+Never through a shutdown or reboot (system_state != SYSTEM_RUNNING): the
+PMIC keeps the Glance spare bits through a reset. Seen 22 Dec: a reboot
+with the panel held (hold_test) left IBB/LAB SPARE_CTL at 01 01, and the
+next boot's probe (patch 0045 checks the boot state) refused the
+low-power mode. With the check, the same reboot leaves 40 00 00 (Live).
+And probe now puts a leftover Glance state (both spare bits 01) back to
+normal, Windows' order, so a reset in a held suspend (a hang, a watchdog
+bite) does not cost the next boot its low-power mode (Live: "LAB/IBB were
+left in the Glance state (40 01 01), put back to normal", then lpm 1/0
+switched the supplies as before).
 ---
 diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/panel/panel-microsoft-cityman.c
 --- a/drivers/gpu/drm/panel/panel-microsoft-cityman.c
@@ -108,12 +118,15 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  	if (!ctx->id_read)
  		cityman_read_id(ctx);
  	/* an unprepare that could not give the supplies back */
-@@ -298,6 +340,12 @@
+@@ -298,6 +340,15 @@
  
  	mutex_lock(&ctx->lock);
  	ctx->on = false;
-+	/* a suspend in the low-power mode: the panel stays lit, the supplies as they are */
-+	if (ctx->lpm_on && (ctx->suspending || hold_test)) {
++	/*
++	 * A suspend in the low-power mode: the panel stays lit, the supplies as they are. Never
++	 * through a shutdown or reboot: the PMIC keeps the Glance state through a reset.
++	 */
++	if (ctx->lpm_on && (ctx->suspending || hold_test) && system_state == SYSTEM_RUNNING) {
 +		ctx->held = true;
 +		mutex_unlock(&ctx->lock);
 +		return 0;
@@ -121,7 +134,7 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  	/* the supplies go back first; the next prepare's init clears the low-power bits */
  	if (ctx->lpm_on && !cityman_labibb_glance(ctx, false))
  		ctx->lpm_on = false;
-@@ -425,6 +473,24 @@
+@@ -425,6 +476,24 @@
  	put_device(dev);
  }
  
@@ -146,7 +159,40 @@ diff -ruN a/drivers/gpu/drm/panel/panel-microsoft-cityman.c b/drivers/gpu/drm/pa
  /*
   * The PMIC behind "microsoft,lab-ibb", for the low-power mode. Not used unless its LAB and IBB
   * are where Windows has them and in Windows' normal state.
-@@ -502,6 +568,13 @@
+@@ -464,6 +533,32 @@
+ 		dev_warn(dev, "reading the LAB/IBB failed: %d, no low-power mode\n", ret);
+ 		return 0;
+ 	}
++	/*
++	 * Windows' Glance spare bits left set: a reset while the panel was held in the low-power
++	 * mode (a hang in a suspend in doze). The PMIC keeps them through a reset (seen 22 Dec), so
++	 * the normal state goes back first.
++	 */
++	if (ibb_type == PMI8994_IBB_TYPE && lab_type == PMI8994_LAB_TYPE &&
++	    (ibb_spare & 0x3f) == 0x01 && (lab_spare & 0x0f) == 0x01) {
++		ctx->pmic = map;
++		ret = cityman_labibb_write(ctx, PMI8994_IBB_BASE + LABIBB_SPARE_CTL, 0x3f, 0);
++		if (!ret)
++			ret = cityman_labibb_write(ctx, PMI8994_LAB_BASE + LABIBB_SPARE_CTL, 0x0f, 0);
++		if (!ret)
++			ret = cityman_labibb_write(ctx, PMI8994_IBB_BASE + LABIBB_ENABLE_CTL,
++						   IBB_SWIRE_MASK, IBB_SWIRE_RDY);
++		ctx->pmic = NULL;
++		if (ret) {
++			dev_warn(dev, "putting the LAB/IBB back from the Glance state failed: %d, no low-power mode\n",
++				 ret);
++			return 0;
++		}
++		dev_warn(dev, "LAB/IBB were left in the Glance state (%02x %02x %02x), put back to normal\n",
++			 ibb_en, ibb_spare, lab_spare);
++		ibb_en = (ibb_en & ~IBB_SWIRE_MASK) | IBB_SWIRE_RDY;
++		ibb_spare &= ~0x3f;
++		lab_spare &= ~0x0f;
++	}
+ 	if (ibb_type != PMI8994_IBB_TYPE || lab_type != PMI8994_LAB_TYPE ||
+ 	    (ibb_en & IBB_SWIRE_MASK) != IBB_SWIRE_RDY || (ibb_spare & 0x3f) || (lab_spare & 0x0f)) {
+ 		dev_warn(dev, "LAB/IBB not as Windows has them (%02x %02x %02x %02x %02x), no low-power mode\n",
+@@ -502,6 +597,13 @@
  	ret = cityman_get_pmic(ctx, dev);
  	if (ret)
  		return ret;
