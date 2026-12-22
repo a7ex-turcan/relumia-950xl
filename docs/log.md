@@ -3221,3 +3221,24 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - Promoted `cityman-camss.dtso` → `tools/linux/dts/cityman-camss.dtsi` (`vfe_smmu`, `camss`, `camera@10` with `data-lanes = <3 2 4 0>`, `&vreg_lvs1a_1p8` `regulator-enable-ramp-delay = <25000>` matching Windows PEP). Added `tools/phone/cam-cap.c` and `tools/phone/cam-up.sh`.
   - Built shell kernel **#156** (`vmlinuz.efi` `fbe7c199…`, `cityman.dtb` `a4fea476…`). Pulled fresh live `EFIESP` (`29907710…`, post-W10M boot), repacked via `repack-efiesp.sh --kernel` → `efiesp-cityman-k154-camss.bin` (`21f135c203d6b69ad0bd94043302f20cd18122e1a65dbdd50d2973a0de747b93`; 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present, `877 KB` free), flashed via `write_efiesp.py --expect-current 29907710…`, readback OK.
   - Cold-booted shell `#156` straight off `EFIESP`: `arm-smmu fda44000.iommu` probed cleanly at `0.87 s` and runtime-suspended (`vfe_gdsc` off). Isolated a first-transfer CCI master 1 timeout when `ccs` probed within 500 ms of `leds-ms-hill` dropping `LVS1` (before `i2c-qcom-cci` autosuspended); waiting for `cci` autosuspend in `cam-up.sh` yields 100% clean first-try cold `cam-up.sh tpg` (`mean=63.50`) + `cam-up.sh grab` (`mean=26.37` dark / `46.32` torch-lit) with zero errors and full runtime PM (`vfe_gdsc`/`camss_top_gdsc` `off-0` when idle).
+
+### 22 Dec 2026, 17:12–18:01: Android Rear 20 MP IMX230 AIDL Camera HAL (`#16`, Android kernel `#34`, `super` `c0a416ca…`)
+
+- **Sensor preview mode benchmark (shell `#156`, *Live*):**
+  - Verified 2×2 hardware binning (`2672×2008 SRGGB12P`, `8,048,064 B/frame`) at **600 MHz MIPI CSI-2 DDR** (`menu[8]`, 4.8 Gbps): 25/25 consecutive frames in `1.84 s` (~15–20 fps including `STREAMON` + byte stats) with zero drops, zero ECC/CRC errors, and zero SMMU faults.
+  - Verified module load order `i2c-qcom-cci` → `ccs` → `qcom-camss` → `leds-ms-hill` binds both `/dev/media0`+`/dev/video0` and `/sys/class/leds/white:torch` cleanly on cold boot without sleeps (`leds-ms-hill` retries past CCI reset).
+- **Android AIDL Camera HAL (`android/device/microsoft/cityman/camera/`):**
+  - Upgraded `android.hardware.camera.provider-service.cityman` (`ICameraProvider/internal/0`) from torch-only to a full Camera2 AIDL V1 provider (`Imx230Camera.{h,cpp}`, `CameraSession.{h,cpp}`, `Torch.{h,cpp}`):
+    - V4L2/Media pipeline driver configuring `2672×2008 pRCC` @ 600 MHz DDR (fallback 336/240 MHz) with 4 MMAP buffers.
+    - Real-time CPU ISP: black-level 64 subtraction, damped AE (`V4L2_CID_EXPOSURE` + `V4L2_CID_ANALOGUE_GAIN`), Gray-World AWB, sRGB gamma LUT, aspect-preserving YCbCr_420_888 rendering (`1280×960`, `1280×720`, `640×480`), and 2×2 bilinear demosaic `libjpeg` still encoder (`2560×1920`) with `0/90/180/270°` pixel rotation and `CameraBlob` trailer.
+    - Preserves Quick Settings Flashlight (`setTorchMode`) when camera is closed, reports `NOT_AVAILABLE` while open, and honors `ANDROID_FLASH_MODE` (`TORCH`/`SINGLE`) in-session.
+  - Updated `ueventd.cityman.rc` (`/dev/media*`, `/dev/video*`, `/dev/v4l-subdev*` `0660 cameraserver camera`), `modules.load` (`ccs` + `qcom-camss` before `leds-ms-hill`), `device.mk` (`android.hardware.camera.xml`), and `setup-tree.sh` (skip `cam_power.ko`).
+- **Builds & deployment (17:18–17:51):**
+  - Android kernel **#34** (`Image` `d98a7f67…`, `vmlinuz.efi` `e9b621ac…`, `cityman.dtb` `a4fea476…` byte-identical to `EFIESP`).
+  - LineageOS `super.img`: `c0a416ca834f1f3037e3f06efe58a4a89ab7c5d727c0e26845f13f944195aea8` (99 MiB delta written over `ebe5c437…` in 3 s, full 6 GiB readback matched `c0a416ca…`, `~/super-live.img` updated).
+  - `xbootldr-sync.sh`: synced all 5 Android `#34` files, all 5 read back OK.
+- **Live verification on cold-booted LineageOS 24.0 (17:57–18:01, *Live*):**
+  - `cameraserver` registered `device@1.1/internal/0` cleanly (`Number of camera devices: 1`, `Has a flash unit: true`, `Facing: Back`, `Orientation: 90`, `63/63` Camera2 characteristics).
+  - Launched LineageOS **Aperture** (`org.lineageos.aperture`): opened IMX230 on first try (`configured stream 0: 1280x960 fmt=0x23`, `stream 1: 2560x1920 fmt=0x21`, `IMX230 streaming started (2672x2008 pRCC)`).
+  - Long-pressed Aperture's flash button to enable Torch mode → live viewfinder illuminated cleanly with neutral Gray-World AWB + AE; tapped shutter → captured real portrait-rotated `1920×2560` JPEG (`1.64 MB`, `captured JPEG 2560x1920 (1642278 B, orient=90)`), visually verified clean and artifact-free, then deleted test photos/screenshots.
+  - Closed Aperture → `camera session closed`, `torch=0`, `Torch status changed for cameraId=0, newStatus=1` (Quick Settings Flashlight restored).

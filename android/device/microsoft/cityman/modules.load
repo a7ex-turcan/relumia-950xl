@@ -16,4 +16,6 @@ venus-core
 venus-dec
 venus-enc
 i2c-qcom-cci
+ccs
+qcom-camss
 leds-ms-hill

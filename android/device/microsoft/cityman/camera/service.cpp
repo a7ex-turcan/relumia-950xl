@@ -4,7 +4,7 @@
  *
  * The torch-only camera provider's service (#17): see Torch.h.
  */
-#define LOG_TAG "cityman-torch"
+#define LOG_TAG "cityman-camera"
 
 #include <android-base/logging.h>
 #include <android/binder_manager.h>
@@ -15,8 +15,8 @@
 using aidl::android::hardware::camera::provider::implementation::TorchProvider;
 
 int main() {
-    LOG(INFO) << "camera provider (rear flash as a torch only) starting";
-    ABinderProcess_setThreadPoolMaxThreadCount(2);
+    LOG(INFO) << "cityman camera provider (rear 20 MP IMX230 + Hill flash) starting";
+    ABinderProcess_setThreadPoolMaxThreadCount(4);
     ABinderProcess_startThreadPool();
 
     auto provider = ndk::SharedRefBase::make<TorchProvider>();

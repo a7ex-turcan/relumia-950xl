@@ -2,11 +2,11 @@
  * SPDX-FileCopyrightText: relumia-950xl contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * A camera provider with one camera that is only a torch (#17), until the cameras work (#16):
- * the rear flash IC (Microsoft's "Hill", kernel patch 0300) as /sys/class/leds/white:torch.
- * Android's flashlight (Quick Settings, CameraManager.setTorchMode) needs a camera device with
- * android.flash.info.available; this one has it, a back-facing lens and a minimal, consistent
- * set of static metadata, and refuses open(): there is no image yet.
+ * Lumia 950 XL (cityman) AIDL ICameraProvider V1 (#16, #17):
+ * - Rear 20 MP Sony IMX230 over MSM8994 CAMSS (2x2 hardware-binned 2672x2008 SRGGB12P
+ *   live preview + still JPEG capture with real-time AE/AWB).
+ * - Rear triple-LED flash (Microsoft "Hill", kernel patch 0300) via /sys/class/leds/white:torch
+ *   for both Quick Settings Flashlight (setTorchMode) and in-session camera flash.
  */
 #pragma once
 
@@ -23,6 +23,7 @@
 namespace aidl::android::hardware::camera::provider::implementation {
 
 using ::aidl::android::hardware::camera::common::CameraResourceCost;
+using ::aidl::android::hardware::camera::common::TorchModeStatus;
 using ::aidl::android::hardware::camera::common::VendorTagSection;
 using ::aidl::android::hardware::camera::device::BnCameraDevice;
 using ::aidl::android::hardware::camera::device::CameraMetadata;
@@ -33,6 +34,7 @@ using ::aidl::android::hardware::camera::device::ICameraInjectionSession;
 using ::aidl::android::hardware::camera::device::StreamConfiguration;
 
 class TorchProvider;
+class CameraSession;
 
 class TorchDevice : public BnCameraDevice {
   public:
@@ -54,7 +56,7 @@ class TorchDevice : public BnCameraDevice {
     ndk::ScopedAStatus getTorchStrengthLevel(int32_t* out) override;
 
   private:
-    TorchProvider* mProvider;  // the process's one provider, which outlives its device
+    TorchProvider* mProvider;
 };
 
 class TorchProvider : public BnCameraProvider {
@@ -75,21 +77,22 @@ class TorchProvider : public BnCameraProvider {
 
     TorchProvider();
 
-    // Writes the LED, then queues the news for the framework (torchModeStatusChange); false if
-    // the LED failed
     bool setTorch(bool on);
+    bool setFlashHardware(bool on);
+    void onCameraOpened();
+    void onCameraClosed();
+    bool isCameraOpen();
 
   private:
-    // cameraserver may hold its provider's lock while it calls setTorchMode (it turns the torch
-    // off as it sets the device up), and its torchModeStatusChange takes that lock: the callback
-    // goes from this thread, in order, never from inside the binder call
     void notifier();
+    void queueTorchStatusLocked(TorchModeStatus st);
 
     std::mutex mLock;
     std::shared_ptr<ICameraProviderCallback> mCallback;
     std::shared_ptr<TorchDevice> mDevice;
+    bool mCameraOpen = false;
     std::condition_variable mQueued;
-    std::deque<bool> mNews;  // torch states not told yet
+    std::deque<TorchModeStatus> mNews;
     std::thread mNotifier;
 };
 

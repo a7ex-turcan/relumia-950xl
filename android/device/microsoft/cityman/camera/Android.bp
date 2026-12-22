@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: relumia-950xl contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// A camera provider whose one camera is only the rear flash as a torch (#17), for Android's
-// flashlight, until the cameras work (#16); see Torch.h.
+// Lumia 950 XL (cityman) AIDL camera provider (#16, #17):
+// rear 20 MP Sony IMX230 over MSM8994 CAMSS + rear Hill triple-LED flash/torch.
 
 cc_binary {
     name: "android.hardware.camera.provider-service.cityman",
@@ -12,6 +12,8 @@ cc_binary {
     vintf_fragments: ["android.hardware.camera.provider-service.cityman.xml"],
     vendor: true,
     srcs: [
+        "CameraSession.cpp",
+        "Imx230Camera.cpp",
         "Torch.cpp",
         "service.cpp",
     ],
@@ -19,15 +21,31 @@ cc_binary {
         "libbase",
         "libbinder_ndk",
         "libcamera_metadata",
+        "libcutils",
+        "libfmq",
+        "libhardware",
+        "libhidlbase",
+        "libjpeg",
         "liblog",
+        "libsync",
+        "libui",
+        "libutils",
         "android.hardware.camera.common-V1-ndk",
         "android.hardware.camera.device-V1-ndk",
         "android.hardware.camera.provider-V1-ndk",
+        "android.hardware.graphics.mapper@2.0",
+        "android.hardware.graphics.mapper@3.0",
+        "android.hardware.graphics.mapper@4.0",
+    ],
+    static_libs: [
+        "android.hardware.camera.common@1.0-helper",
+        "libaidlcommonsupport",
     ],
     header_libs: [
         "libhardware_headers",
     ],
     cflags: [
+        "-O2",
         "-Wall",
         "-Werror",
     ],

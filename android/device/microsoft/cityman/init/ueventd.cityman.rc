@@ -5,8 +5,11 @@
 # the panel's low-power mode switch (#49, kernel patch 0045), for drm_hwcomposer (user system)
 /sys/devices/platform/soc@0/*.display-subsystem/*.dsi/*.dsi.0  lpm  0664  system  graphics
 
-# the rear flash's torch (#17, kernel patch 0300) for the torch-only camera provider (camera/)
+# the rear flash's torch (#17, kernel patch 0300) and rear 20 MP IMX230 CAMSS (#16)
 /sys/class/leds/white:torch  brightness  0664  cameraserver  camera
+/dev/media*                  0660  cameraserver  camera
+/dev/video*                  0660  cameraserver  camera
+/dev/v4l-subdev*             0660  cameraserver  camera
 
 # NFC (#15): the PN547 for NXP's HAL (the pn54x_i2c module)
 /dev/pn54x               0660  nfc     nfc

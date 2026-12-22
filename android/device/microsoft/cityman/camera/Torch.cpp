@@ -2,14 +2,17 @@
  * SPDX-FileCopyrightText: relumia-950xl contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * The torch-only camera provider (#17): see Torch.h.
+ * Lumia 950 XL (cityman) AIDL ICameraProvider V1 (#16, #17): rear 20 MP IMX230 + Hill flash.
  */
-#define LOG_TAG "cityman-torch"
+#define LOG_TAG "cityman-camera"
 
 #include "Torch.h"
+#include "CameraSession.h"
+#include "Imx230Camera.h"
 
 #include <aidl/android/hardware/camera/common/Status.h>
 #include <aidl/android/hardware/camera/common/TorchModeStatus.h>
+#include <aidl/android/hardware/graphics/common/PixelFormat.h>
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <system/camera_metadata.h>
@@ -22,6 +25,7 @@ namespace aidl::android::hardware::camera::provider::implementation {
 
 using ::aidl::android::hardware::camera::common::Status;
 using ::aidl::android::hardware::camera::common::TorchModeStatus;
+using ::aidl::android::hardware::graphics::common::PixelFormat;
 
 namespace {
 
@@ -29,14 +33,17 @@ ndk::ScopedAStatus error(Status s) {
     return ndk::ScopedAStatus::fromServiceSpecificError(static_cast<int32_t>(s));
 }
 
-// The static metadata: a back camera with a flash, 640x480 outputs it never produces
 std::vector<uint8_t> characteristics() {
-    camera_metadata_t* m = allocate_camera_metadata(32, 1024);
+    camera_metadata_t* m = allocate_camera_metadata(96, 4096);
     std::vector<int32_t> keys;
     auto add = [&](uint32_t tag, const void* data, size_t count) {
-        if (add_camera_metadata_entry(m, tag, data, count) == 0) keys.push_back(tag);
-        else LOG(ERROR) << "metadata tag " << tag << " not added";
+        if (add_camera_metadata_entry(m, tag, data, count) == 0) {
+            keys.push_back(static_cast<int32_t>(tag));
+        } else {
+            LOG(ERROR) << "metadata tag " << tag << " not added";
+        }
     };
+
     const uint8_t facing = ANDROID_LENS_FACING_BACK;
     add(ANDROID_LENS_FACING, &facing, 1);
     const int32_t orientation = 90;
@@ -47,42 +54,185 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &level, 1);
     const uint8_t caps[] = {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
     add(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps, 1);
-    const int32_t active[] = {0, 0, 640, 480};
+
+    const int32_t active[] = {0, 0, Imx230Camera::kRawW, Imx230Camera::kRawH};
     add(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active, 4);
     add(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, active, 4);
-    const int32_t pixels[] = {640, 480};
+    const int32_t pixels[] = {Imx230Camera::kRawW, Imx230Camera::kRawH};
     add(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, pixels, 2);
+    const float physSize[] = {5.98f, 4.49f};
+    add(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physSize, 2);
+    const uint8_t tsSource = ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+    add(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &tsSource, 1);
+    const int32_t sensRange[] = {100, 800};
+    add(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, sensRange, 2);
+    const int64_t expRange[] = {160000LL, 64000000LL};
+    add(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, expRange, 2);
+    const int64_t maxFrameDur = 100000000LL;
+    add(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &maxFrameDur, 1);
+
+    const float focal[] = {4.5f};
+    add(ANDROID_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, focal, 1);
+    const float aperture[] = {1.9f};
+    add(ANDROID_LENS_INFO_AVAILABLE_APERTURES, aperture, 1);
+    const float minFocus = 0.0f;
+    add(ANDROID_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &minFocus, 1);
+    add(ANDROID_LENS_INFO_HYPERFOCAL_DISTANCE, &minFocus, 1);
+    const uint8_t focusCal = ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED;
+    add(ANDROID_LENS_INFO_FOCUS_DISTANCE_CALIBRATION, &focusCal, 1);
+
     const int32_t out = ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
     const int32_t streams[] = {
-            HAL_PIXEL_FORMAT_YCBCR_420_888,         640, 480, out,
-            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640, 480, out,
-            HAL_PIXEL_FORMAT_BLOB,                  640, 480, out,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 960,  out,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  out,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          640,  480,  out,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  out,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  out,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  out,
+            HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, out,
+            HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  out,
+            HAL_PIXEL_FORMAT_BLOB,                   1280, 720,  out,
+            HAL_PIXEL_FORMAT_BLOB,                   640,  480,  out,
     };
-    add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, streams, 12);
-    const int64_t frame = 33333333;
+    add(ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, streams, std::size(streams));
+
+    const int64_t frame = 33333333LL;
     const int64_t durations[] = {
-            HAL_PIXEL_FORMAT_YCBCR_420_888,         640, 480, frame,
-            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640, 480, frame,
-            HAL_PIXEL_FORMAT_BLOB,                  640, 480, frame,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 960,  frame,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  frame,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          640,  480,  frame,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  frame,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  frame,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  frame,
+            HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, 66666666LL,
+            HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  frame,
+            HAL_PIXEL_FORMAT_BLOB,                   1280, 720,  frame,
+            HAL_PIXEL_FORMAT_BLOB,                   640,  480,  frame,
     };
-    add(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations, 12);
-    const int64_t stalls[] = {HAL_PIXEL_FORMAT_BLOB, 640, 480, frame};
-    add(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, stalls, 4);
+    add(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations, std::size(durations));
+
+    const int64_t stalls[] = {
+            HAL_PIXEL_FORMAT_BLOB, 2560, 1920, 200000000LL,
+            HAL_PIXEL_FORMAT_BLOB, 1280, 960,  100000000LL,
+            HAL_PIXEL_FORMAT_BLOB, 1280, 720,  100000000LL,
+            HAL_PIXEL_FORMAT_BLOB, 640,  480,  50000000LL,
+    };
+    add(ANDROID_SCALER_AVAILABLE_STALL_DURATIONS, stalls, std::size(stalls));
+
     const float zoom = 1.0f;
     add(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &zoom, 1);
-    const int32_t jpeg = 640 * 480 * 3 / 2 + 8192;
-    add(ANDROID_JPEG_MAX_SIZE, &jpeg, 1);
+    const uint8_t cropType = ANDROID_SCALER_CROPPING_TYPE_CENTER_ONLY;
+    add(ANDROID_SCALER_CROPPING_TYPE, &cropType, 1);
+
+    const int32_t jpegMax = 2560 * 1920 * 3 / 2 + 65536;
+    add(ANDROID_JPEG_MAX_SIZE, &jpegMax, 1);
+    const int32_t thumbSizes[] = {0, 0};
+    add(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbSizes, 2);
+
     const int32_t outStreams[] = {0, 2, 1};
     add(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, outStreams, 3);
     const uint8_t depth = 4;
     add(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &depth, 1);
     const int32_t partial = 1;
     add(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partial, 1);
-    const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_ON};
-    add(ANDROID_CONTROL_AE_AVAILABLE_MODES, aeModes, 1);
-    const int32_t noKeys[] = {ANDROID_FLASH_MODE};
-    add(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, noKeys, 1);
-    add(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, noKeys, 1);
+
+    const uint8_t ctrlModes[] = {ANDROID_CONTROL_MODE_OFF, ANDROID_CONTROL_MODE_AUTO};
+    add(ANDROID_CONTROL_AVAILABLE_MODES, ctrlModes, std::size(ctrlModes));
+    const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON,
+                               ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH};
+    add(ANDROID_CONTROL_AE_AVAILABLE_MODES, aeModes, std::size(aeModes));
+    const uint8_t antibanding[] = {ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF,
+                                   ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO};
+    add(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding, std::size(antibanding));
+    const int32_t fpsRanges[] = {10, 30, 15, 30};
+    add(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fpsRanges, std::size(fpsRanges));
+    const int32_t aeCompRange[] = {0, 0};
+    add(ANDROID_CONTROL_AE_COMPENSATION_RANGE, aeCompRange, 2);
+    const camera_metadata_rational_t aeCompStep = {1, 1};
+    add(ANDROID_CONTROL_AE_COMPENSATION_STEP, &aeCompStep, 1);
+    const uint8_t aeLockAvail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
+    add(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvail, 1);
+
+    const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF};
+    add(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, 1);
+    const uint8_t awbModes[] = {ANDROID_CONTROL_AWB_MODE_OFF, ANDROID_CONTROL_AWB_MODE_AUTO};
+    add(ANDROID_CONTROL_AWB_AVAILABLE_MODES, awbModes, std::size(awbModes));
+    const uint8_t awbLockAvail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
+    add(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvail, 1);
+    const uint8_t effects[] = {ANDROID_CONTROL_EFFECT_MODE_OFF};
+    add(ANDROID_CONTROL_AVAILABLE_EFFECTS, effects, 1);
+    const uint8_t scenes[] = {ANDROID_CONTROL_SCENE_MODE_DISABLED};
+    add(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scenes, 1);
+    const uint8_t stab[] = {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF};
+    add(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, stab, 1);
+    const int32_t maxRegions[] = {0, 0, 0};
+    add(ANDROID_CONTROL_MAX_REGIONS, maxRegions, 3);
+
+    const uint8_t faceModes[] = {ANDROID_STATISTICS_FACE_DETECT_MODE_OFF};
+    add(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES, faceModes, 1);
+    const int32_t maxFaces = 0;
+    add(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, &maxFaces, 1);
+    const uint8_t nrModes[] = {ANDROID_NOISE_REDUCTION_MODE_OFF, ANDROID_NOISE_REDUCTION_MODE_FAST};
+    add(ANDROID_NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, nrModes, std::size(nrModes));
+    const uint8_t abModes[] = {ANDROID_COLOR_CORRECTION_ABERRATION_MODE_OFF,
+                               ANDROID_COLOR_CORRECTION_ABERRATION_MODE_FAST};
+    add(ANDROID_COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES, abModes, std::size(abModes));
+    const int32_t syncLatency = ANDROID_SYNC_MAX_LATENCY_UNKNOWN;
+    add(ANDROID_SYNC_MAX_LATENCY, &syncLatency, 1);
+
+    const int32_t reqKeys[] = {
+            ANDROID_CONTROL_AE_ANTIBANDING_MODE,
+            ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+            ANDROID_CONTROL_AE_LOCK,
+            ANDROID_CONTROL_AE_MODE,
+            ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+            ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+            ANDROID_CONTROL_AF_MODE,
+            ANDROID_CONTROL_AF_TRIGGER,
+            ANDROID_CONTROL_AWB_LOCK,
+            ANDROID_CONTROL_AWB_MODE,
+            ANDROID_CONTROL_CAPTURE_INTENT,
+            ANDROID_CONTROL_EFFECT_MODE,
+            ANDROID_CONTROL_MODE,
+            ANDROID_CONTROL_SCENE_MODE,
+            ANDROID_CONTROL_VIDEO_STABILIZATION_MODE,
+            ANDROID_FLASH_MODE,
+            ANDROID_JPEG_ORIENTATION,
+            ANDROID_JPEG_QUALITY,
+            ANDROID_JPEG_THUMBNAIL_QUALITY,
+            ANDROID_JPEG_THUMBNAIL_SIZE,
+            ANDROID_SCALER_CROP_REGION,
+            ANDROID_STATISTICS_FACE_DETECT_MODE,
+            ANDROID_NOISE_REDUCTION_MODE,
+            ANDROID_COLOR_CORRECTION_ABERRATION_MODE,
+    };
+    add(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, reqKeys, std::size(reqKeys));
+
+    const int32_t resKeys[] = {
+            ANDROID_CONTROL_AE_MODE,
+            ANDROID_CONTROL_AE_STATE,
+            ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+            ANDROID_CONTROL_AF_MODE,
+            ANDROID_CONTROL_AF_STATE,
+            ANDROID_CONTROL_AWB_MODE,
+            ANDROID_CONTROL_AWB_STATE,
+            ANDROID_CONTROL_MODE,
+            ANDROID_FLASH_MODE,
+            ANDROID_FLASH_STATE,
+            ANDROID_JPEG_ORIENTATION,
+            ANDROID_JPEG_QUALITY,
+            ANDROID_JPEG_THUMBNAIL_SIZE,
+            ANDROID_LENS_APERTURE,
+            ANDROID_LENS_FOCAL_LENGTH,
+            ANDROID_LENS_STATE,
+            ANDROID_REQUEST_PIPELINE_DEPTH,
+            ANDROID_SCALER_CROP_REGION,
+            ANDROID_SENSOR_EXPOSURE_TIME,
+            ANDROID_SENSOR_SENSITIVITY,
+            ANDROID_SENSOR_TIMESTAMP,
+    };
+    add(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, resKeys, std::size(resKeys));
+
     keys.push_back(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS);
     add_camera_metadata_entry(m, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, keys.data(),
                               keys.size());
@@ -109,29 +259,52 @@ ndk::ScopedAStatus TorchDevice::getPhysicalCameraCharacteristics(const std::stri
 }
 
 ndk::ScopedAStatus TorchDevice::getResourceCost(CameraResourceCost* out) {
-    out->resourceCost = 50;
+    out->resourceCost = 100;
     out->conflictingDevices.clear();
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus TorchDevice::isStreamCombinationSupported(const StreamConfiguration&,
+ndk::ScopedAStatus TorchDevice::isStreamCombinationSupported(const StreamConfiguration& cfg,
                                                              bool* out) {
-    *out = false;
+    if (cfg.streams.empty() || cfg.streams.size() > 3) {
+        *out = false;
+        return ndk::ScopedAStatus::ok();
+    }
+    for (const auto& s : cfg.streams) {
+        switch (s.format) {
+            case PixelFormat::BLOB:
+            case PixelFormat::YCBCR_420_888:
+            case PixelFormat::YV12:
+            case PixelFormat::IMPLEMENTATION_DEFINED:
+                break;
+            default:
+                *out = false;
+                return ndk::ScopedAStatus::ok();
+        }
+    }
+    *out = true;
     return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus TorchDevice::open(const std::shared_ptr<ICameraDeviceCallback>&,
-                                     std::shared_ptr<ICameraDeviceSession>*) {
-    LOG(INFO) << "open refused: this camera is only a torch (#16)";
-    return error(Status::OPERATION_NOT_SUPPORTED);
+ndk::ScopedAStatus TorchDevice::open(const std::shared_ptr<ICameraDeviceCallback>& callback,
+                                     std::shared_ptr<ICameraDeviceSession>* out) {
+    if (!callback) return error(Status::ILLEGAL_ARGUMENT);
+    if (mProvider->isCameraOpen()) return error(Status::CAMERA_IN_USE);
+    mProvider->onCameraOpened();
+    auto session = ndk::SharedRefBase::make<CameraSession>(mProvider, callback);
+    *out = session;
+    LOG(INFO) << "rear IMX230 camera opened";
+    return ndk::ScopedAStatus::ok();
 }
 
-ndk::ScopedAStatus TorchDevice::openInjectionSession(const std::shared_ptr<ICameraDeviceCallback>&,
-                                                     std::shared_ptr<ICameraInjectionSession>*) {
+ndk::ScopedAStatus TorchDevice::openInjectionSession(
+        const std::shared_ptr<ICameraDeviceCallback>&,
+        std::shared_ptr<ICameraInjectionSession>*) {
     return error(Status::OPERATION_NOT_SUPPORTED);
 }
 
 ndk::ScopedAStatus TorchDevice::setTorchMode(bool on) {
+    if (mProvider->isCameraOpen()) return error(Status::CAMERA_IN_USE);
     return mProvider->setTorch(on) ? ndk::ScopedAStatus::ok() : error(Status::INTERNAL_ERROR);
 }
 
@@ -192,32 +365,56 @@ void TorchProvider::notifier() {
     std::unique_lock<std::mutex> l(mLock);
     for (;;) {
         mQueued.wait(l, [this] { return !mNews.empty() && mCallback; });
-        const bool on = mNews.front();
+        const TorchModeStatus st = mNews.front();
         mNews.pop_front();
         auto cb = mCallback;
         l.unlock();
-        cb->torchModeStatusChange(kDeviceName, on ? TorchModeStatus::AVAILABLE_ON
-                                                  : TorchModeStatus::AVAILABLE_OFF);
+        cb->torchModeStatusChange(kDeviceName, st);
         l.lock();
     }
 }
 
-bool TorchProvider::setTorch(bool on) {
-    std::lock_guard<std::mutex> l(mLock);
-    // The LED comes with the CCI's and the flash's modules (modules.load): give them a moment
+void TorchProvider::queueTorchStatusLocked(TorchModeStatus st) {
+    mNews.push_back(st);
+    mQueued.notify_one();
+}
+
+bool TorchProvider::setFlashHardware(bool on) {
     bool ok = false;
     for (int i = 0; i < 20 && !ok; i++) {
         ok = ::android::base::WriteStringToFile(on ? "1" : "0", kLed);
-        if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (!ok) {
-        PLOG(ERROR) << "torch " << (on ? "on" : "off") << ": " << kLed;
-        return false;
+        PLOG(ERROR) << "flash " << (on ? "on" : "off") << ": " << kLed;
     }
+    return ok;
+}
+
+bool TorchProvider::setTorch(bool on) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!setFlashHardware(on)) return false;
     LOG(INFO) << "torch " << (on ? "on" : "off");
-    mNews.push_back(on);
-    mQueued.notify_one();
+    queueTorchStatusLocked(on ? TorchModeStatus::AVAILABLE_ON : TorchModeStatus::AVAILABLE_OFF);
     return true;
+}
+
+void TorchProvider::onCameraOpened() {
+    std::lock_guard<std::mutex> l(mLock);
+    mCameraOpen = true;
+    setFlashHardware(false);
+    queueTorchStatusLocked(TorchModeStatus::NOT_AVAILABLE);
+}
+
+void TorchProvider::onCameraClosed() {
+    std::lock_guard<std::mutex> l(mLock);
+    mCameraOpen = false;
+    queueTorchStatusLocked(TorchModeStatus::AVAILABLE_OFF);
+}
+
+bool TorchProvider::isCameraOpen() {
+    std::lock_guard<std::mutex> l(mLock);
+    return mCameraOpen;
 }
 
 }  // namespace aidl::android::hardware::camera::provider::implementation
