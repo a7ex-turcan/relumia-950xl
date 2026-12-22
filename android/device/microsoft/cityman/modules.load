@@ -13,3 +13,5 @@ pn54x_i2c
 venus-core
 venus-dec
 venus-enc
+i2c-qcom-cci
+leds-ms-hill

@@ -1,0 +1,7 @@
+# The torch-only camera provider (#17, Torch.h). /sys/class/leds/white:torch/brightness is made
+# cameraserver's by ueventd.cityman.rc.
+service vendor.camera-provider-cityman /vendor/bin/hw/android.hardware.camera.provider-service.cityman
+    interface aidl android.hardware.camera.provider.ICameraProvider/internal/0
+    class hal
+    user cameraserver
+    group camera

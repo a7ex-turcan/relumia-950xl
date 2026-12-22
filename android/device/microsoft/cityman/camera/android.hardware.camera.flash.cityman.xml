@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The rear flash as a torch (#17): SystemUI offers the flashlight only with this feature.
+     No android.hardware.camera: the torch-only camera provider cannot take pictures yet (#16). -->
+<permissions>
+    <feature name="android.hardware.camera.flash" />
+</permissions>

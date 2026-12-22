@@ -9,3 +9,6 @@
 # /data/vendor/nfc keeps the default vendor_data_file
 /dev/pn54x                                                  u:object_r:nfc_device:s0
 /vendor/bin/hw/android\.hardware\.nfc-service\.cityman      u:object_r:hal_nfc_default_exec:s0
+
+# The torch-only camera provider (#17, camera/Torch.h), in AOSP's domain for camera HALs
+/vendor/bin/hw/android\.hardware\.camera\.provider-service\.cityman    u:object_r:hal_camera_default_exec:s0

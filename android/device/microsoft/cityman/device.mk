@@ -75,6 +75,13 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     android.hardware.power-service.cityman
 
+# The rear flash as a torch (#17): a camera provider whose one camera is only the torch
+# (camera/Torch.h) on /sys/class/leds/white:torch (the i2c-qcom-cci and leds-ms-hill modules),
+# and the camera.flash feature, without which SystemUI offers no flashlight
+PRODUCT_PACKAGES += \
+    android.hardware.camera.provider-service.cityman \
+    android.hardware.camera.flash.cityman.xml
+
 # NFC (#15): NXP's pn8x HAL for the PN547 behind an AIDL service (nfc/Nfc.h), on /dev/pn54x
 # (the pn54x_i2c module); reader mode, host card emulation and MIFARE Classic
 PRODUCT_PACKAGES += \
