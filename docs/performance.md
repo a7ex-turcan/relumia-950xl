@@ -1,6 +1,6 @@
 # Android performance on the 950 XL
 
-Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **22 Dec 2026** (LineageOS `super` `8a4887db…`, Android kernel `#38`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
+Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **23 Dec 2026** (LineageOS `super` `3befe5ef…`, Android kernel `#41`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
 
 Every figure below is *Live*, measured on this phone. The full data, with the exact commands, is in [log.md](log.md) under the date given. Related issues: [#9](https://github.com/a7ex-turcan/relumia-950xl/issues/9) (display and GPU), [#19](https://github.com/a7ex-turcan/relumia-950xl/issues/19) (CPU clocks and thermal), [#37](https://github.com/a7ex-turcan/relumia-950xl/issues/37) (battery undervoltage), [#41](https://github.com/a7ex-turcan/relumia-950xl/issues/41) (bus clocks), [#42](https://github.com/a7ex-turcan/relumia-950xl/issues/42) (video decode).
 
@@ -14,6 +14,8 @@ Every figure below is *Live*, measured on this phone. The full data, with the ex
 - **Interconnect bus scaling (#41, closed 22 Dec):** `qnoc-msm8994` + MDP5/Adreno ICC scaling drops idle bus votes (`mmss_mmssnoc_axi_clk` `300 → 75 MHz`), saving **~130–141 mA (~550–570 mW)** at idle.
 
 ## Current numbers
+
+Latest verification on **kernel `#41` + `super` `3befe5ef…` (23 Dec 2026, native 1440×2560, `0` client composition frames, `0` `pp done` timeouts across 1,952 frames):** Settings **59.1 fps** (`p50=12 ms`, `-163 mA` mean on 1200 mA USB), Notification shade **53.3 fps** (`201/228` frames at 16 ms), Recents **59.3 fps** (`p50=13 ms`).
 
 Kernel #23 (`da6764dd…`) + `super` `3f97e380…` (21 Dec 2026), on the PC's USB port, switched live via **Settings → Display → Screen resolution** (`usesDeviceComposition=true`, `clientCompositionFrames=0` in both modes).
 
