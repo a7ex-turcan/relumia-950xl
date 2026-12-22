@@ -1,0 +1,100 @@
+From: relumia-950xl
+Subject: [PATCH 0804] media: qcom: camss: program 20nm CSIPHY v3.1.1 and CSID v3.1 for MSM8994
+
+MSM8994 uses 20nm CSIPHY v3.1.1 (qcom,csiphy-v3.1.1) and CSID v3.1.
+Match Windows 10 Mobile's exact qccamrearsensor_primarySMIApp8994.sys
+programming sequence:
+- Program LNn_MISC1 (+0x28), LNn_CFG1..5 (0x00, 0x3f, settle_cnt, 0xff,
+  0x22) BEFORE enabling GLBL_PWR_CFG, then GLBL_T_INIT_CFG0 = 1 and
+  LNn_TEST_IMP (+0x1c) = 0x17.
+- Set CSID CORE_CTRL_1 = (csiphy_id << 17) | 0x1000f on MSM8994 (matching
+  both W10M 0x1000f and downstream angler msm_csid 0xf).
+---
+--- a/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
+@@ -9,14 +9,20 @@
+  * Copyright (C) 2016-2018 Linaro Ltd.
+  */
+ 
++#include "camss.h"
+ #include "camss-csiphy.h"
+ 
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ 
++#define CAMSS_CSI_PHY_LNn_CFG1(n)		(0x000 + 0x40 * (n))
+ #define CAMSS_CSI_PHY_LNn_CFG2(n)		(0x004 + 0x40 * (n))
+ #define CAMSS_CSI_PHY_LNn_CFG3(n)		(0x008 + 0x40 * (n))
++#define CAMSS_CSI_PHY_LNn_CFG4(n)		(0x00c + 0x40 * (n))
++#define CAMSS_CSI_PHY_LNn_CFG5(n)		(0x010 + 0x40 * (n))
++#define CAMSS_CSI_PHY_LNn_TEST_IMP(n)		(0x01c + 0x40 * (n))
++#define CAMSS_CSI_PHY_LNn_MISC1(n)		(0x028 + 0x40 * (n))
+ #define		CAMSS_CSI_PHY_LN_CLK		1
+ #define CAMSS_CSI_PHY_GLBL_RESET		0x140
+ #define CAMSS_CSI_PHY_GLBL_PWR_CFG		0x144
+@@ -106,6 +112,50 @@
+ 
+ 	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
+ 
++	if (csiphy->camss->res->version == CAMSS_8x94) {
++		u8 mask = lane_mask & 0x1f;
++		u8 curr_lane = 0;
++		u8 j = 0;
++
++		val = cfg->combo_mode << 4;
++		writel_relaxed(val, csiphy->base + CAMSS_CSI_PHY_GLBL_RESET);
++
++		while (mask) {
++			if (mask & 0x1) {
++				u32 lane_val = 0;
++
++				if (j > CAMSS_CSI_PHY_LN_CLK)
++					lane_val = 0x8 | ((c->num_data - curr_lane) << 4);
++				else if (j == CAMSS_CSI_PHY_LN_CLK)
++					lane_val = 0x4;
++				if (cfg->combo_mode && curr_lane == 0 &&
++				    (lane_mask & 0x18) == 0x18)
++					lane_val = 0x4;
++				writel_relaxed(lane_val, csiphy->base + CAMSS_CSI_PHY_LNn_MISC1(j));
++				writel_relaxed(0x00, csiphy->base + CAMSS_CSI_PHY_LNn_CFG1(j));
++				writel_relaxed(0x3f, csiphy->base + CAMSS_CSI_PHY_LNn_CFG2(j));
++				writel_relaxed(settle_cnt, csiphy->base + CAMSS_CSI_PHY_LNn_CFG3(j));
++				writel_relaxed(0xff, csiphy->base + CAMSS_CSI_PHY_LNn_CFG4(j));
++				writel_relaxed(0x22, csiphy->base + CAMSS_CSI_PHY_LNn_CFG5(j));
++				writel_relaxed(0x3f, csiphy->base + CAMSS_CSI_PHY_INTERRUPT_MASKn(j));
++				writel_relaxed(0x3f, csiphy->base + CAMSS_CSI_PHY_INTERRUPT_CLEARn(j));
++				curr_lane++;
++			}
++			j++;
++			mask >>= 1;
++		}
++		writel_relaxed(0x1 | (lane_mask << 1), csiphy->base + CAMSS_CSI_PHY_GLBL_PWR_CFG);
++		writel_relaxed(0x1, csiphy->base + CAMSS_CSI_PHY_GLBL_T_INIT_CFG0);
++		writel_relaxed(0x1, csiphy->base + CAMSS_CSI_PHY_T_WAKEUP_CFG0);
++		mask = lane_mask & 0x1f;
++		for (j = 0; j < 5; j++) {
++			if (mask & BIT(j))
++				writel_relaxed(0x17, csiphy->base + CAMSS_CSI_PHY_LNn_TEST_IMP(j));
++		}
++		wmb();
++		return;
++	}
++
+ 	writel_relaxed(0x1, csiphy->base +
+ 		       CAMSS_CSI_PHY_GLBL_T_INIT_CFG0);
+ 	writel_relaxed(0x1, csiphy->base +
+--- a/drivers/media/platform/qcom/camss/camss-csid-4-1.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-4-1.c
+@@ -101,7 +101,10 @@
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_0);
+ 
+ 			val = phy->csiphy_id << 17;
+-			val |= 0x9;
++			if (csid->camss->res->version == CAMSS_8x94)
++				val |= 0x1000f;
++			else
++				val |= 0x9;
+ 
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_CORE_CTRL_1);
+ 		}

@@ -1,0 +1,176 @@
+From: relumia-950xl
+Subject: [PATCH 0800] clk: qcom: mmcc-msm8994: fix CAMSS CSI2/3 parents and CLK_SET_RATE_PARENT
+
+On MSM8994, the CAMSS CSI2 and CSI3 branch clocks were copy-pasted with
+&csi1_clk_src instead of &csi2_clk_src and &csi3_clk_src, and the CAMSS
+CSI0..3, MCLK0..3, CSI0..2PHYTIMER, and VFE0/1 branch clocks lack
+CLK_SET_RATE_PARENT so clk_set_rate() from qcom-camss and sensor drivers
+(ccs) never updates their RCGs.
+
+Fix the CSI2/CSI3 parents and add CLK_SET_RATE_PARENT on the rate-scaled
+CAMSS branch clocks.
+---
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -1188,6 +1188,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi0_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &csi0_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1259,6 +1260,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi1_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1329,7 +1331,8 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi2_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi2_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1343,7 +1346,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi2phy_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi2_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1357,7 +1360,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi2pix_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi2_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1371,7 +1374,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi2rdi_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi2_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1400,7 +1403,8 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi3_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi3_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1414,7 +1418,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi3phy_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi3_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1428,7 +1432,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi3pix_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi3_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1442,7 +1446,7 @@
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_csi3rdi_clk",
+-			.parent_hws = (const struct clk_hw *[]){ &csi1_clk_src.clkr.hw },
++			.parent_hws = (const struct clk_hw *[]){ &csi3_clk_src.clkr.hw },
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1614,6 +1618,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_mclk0_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &mclk0_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1628,6 +1633,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_mclk1_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &mclk1_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1642,6 +1648,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_mclk2_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &mclk2_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1656,6 +1663,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_mclk3_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &mclk3_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1685,6 +1693,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_phy0_csi0phytimer_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &csi0phytimer_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1699,6 +1708,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_phy1_csi1phytimer_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &csi1phytimer_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1713,6 +1723,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_phy2_csi2phytimer_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &csi2phytimer_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1742,6 +1753,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_vfe_vfe0_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &vfe0_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},
+@@ -1756,6 +1768,7 @@
+ 		.hw.init = &(struct clk_init_data){
+ 			.name = "camss_vfe_vfe1_clk",
+ 			.parent_hws = (const struct clk_hw *[]){ &vfe1_clk_src.clkr.hw },
++			.flags = CLK_SET_RATE_PARENT,
+ 			.num_parents = 1,
+ 			.ops = &clk_branch2_ops,
+ 		},

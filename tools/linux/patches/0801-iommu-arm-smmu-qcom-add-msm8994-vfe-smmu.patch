@@ -1,0 +1,95 @@
+From: relumia-950xl
+Subject: [PATCH 0801] iommu/arm-smmu-qcom: add qcom,msm8994-smmu-v2 for non-secure VFE SMMU
+
+On MSM8994 (cityman), the VFE SMMU (MMU1 at 0xfda44000) has 3 non-secure
+context banks (ACPI CTXI = {3, 0, 0, 0}) and is programmed directly from
+HLOS without TrustZone restore_sec_cfg.
+
+Four MSM8994 multimedia SMMUv2 specifics (matching qcom_iommu patches
+0035/0036/0601 on MDSS/GPU/Venus):
+1. ID1.NUMPAGENDXB reports 4 pages (0x4000), but ACPI OFFI = {0,1,2,3,4,8}
+   places context bank 0 at +0x8000 (page 8, 0xfda4c000). Override
+   smmu->numpage = 8 in cfg_probe.
+2. MSM8994 multimedia SMMUs raise an Access Flag Fault (FSR=0x4 AFF) on
+   pages with AF=1 unless SCTLR.AFFD (BIT(3)) is set. Set BIT(3) in
+   write_sctlr.
+3. VFE0 issues privileged AXI writes (FSYNR0.PNU=1), which MSM8994's
+   SMMU rejects on unprivileged (AP[1]=1) PTEs. OR IOMMU_PRIV into
+   mappings for qcom,msm8994-smmu-v2.
+4. Because cityman runs with CONFIG_IOMMU_DEFAULT_PASSTHROUGH=y while
+   qcom-camss uses vb2_dma_sg, force IOMMU_DOMAIN_DMA on this SMMU.
+---
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu.c
+@@ -1263,6 +1263,11 @@
+ 	if (!ops)
+ 		return -ENODEV;
+ 
++	if (smmu->dev->of_node &&
++	    of_device_is_compatible(smmu->dev->of_node,
++				    "qcom,msm8994-smmu-v2"))
++		prot |= IOMMU_PRIV;
++
+ 	arm_smmu_rpm_get(smmu);
+ 	ret = ops->map_pages(ops, iova, paddr, pgsize, pgcount, prot, gfp, mapped);
+ 	arm_smmu_rpm_put(smmu);
+--- a/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
++++ b/drivers/iommu/arm/arm-smmu/arm-smmu-qcom.c
+@@ -426,6 +426,23 @@
+ 	return match ? IOMMU_DOMAIN_IDENTITY : 0;
+ }
+ 
++static int msm8994_smmu_cfg_probe(struct arm_smmu_device *smmu)
++{
++	smmu->numpage = 8;
++	return 0;
++}
++
++static void msm8994_smmu_write_sctlr(struct arm_smmu_device *smmu, int idx,
++				     u32 reg)
++{
++	arm_smmu_cb_write(smmu, idx, ARM_SMMU_CB_SCTLR, reg | BIT(3));
++}
++
++static int msm8994_smmu_def_domain_type(struct device *dev)
++{
++	return IOMMU_DOMAIN_DMA;
++}
++
+ static int qcom_sdm845_smmu500_reset(struct arm_smmu_device *smmu)
+ {
+ 	int ret;
+@@ -453,6 +470,14 @@
+ 	.tlb_sync = qcom_smmu_tlb_sync,
+ };
+ 
++static const struct arm_smmu_impl msm8994_smmu_v2_impl = {
++	.init_context = qcom_smmu_init_context,
++	.cfg_probe = msm8994_smmu_cfg_probe,
++	.def_domain_type = msm8994_smmu_def_domain_type,
++	.write_sctlr = msm8994_smmu_write_sctlr,
++	.tlb_sync = qcom_smmu_tlb_sync,
++};
++
+ static const struct arm_smmu_impl qcom_smmu_500_impl = {
+ 	.init_context = qcom_smmu_init_context,
+ 	.cfg_probe = qcom_smmu_cfg_probe,
+@@ -545,6 +570,10 @@
+  * It is not yet possible to use MDP SMMU with the bypass quirk on the msm8996,
+  * there are not enough context banks.
+  */
++static const struct qcom_smmu_match_data msm8994_smmu_data = {
++	.impl = &msm8994_smmu_v2_impl,
++};
++
+ static const struct qcom_smmu_match_data msm8996_smmu_data = {
+ 	.impl = NULL,
+ 	.adreno_impl = &qcom_adreno_smmu_v2_impl,
+@@ -575,6 +604,7 @@
+  * special handling and can not be covered by the qcom,smmu-500 entry.
+  */
+ static const struct of_device_id __maybe_unused qcom_smmu_impl_of_match[] = {
++	{ .compatible = "qcom,msm8994-smmu-v2", .data = &msm8994_smmu_data },
+ 	{ .compatible = "qcom,msm8996-smmu-v2", .data = &msm8996_smmu_data },
+ 	{ .compatible = "qcom,msm8998-smmu-v2", .data = &qcom_smmu_v2_data },
+ 	{ .compatible = "qcom,qcm2290-smmu-500", .data = &qcom_smmu_500_impl0_data },
