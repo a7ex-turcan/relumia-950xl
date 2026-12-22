@@ -4,7 +4,7 @@ Goal: an always-on display in LineageOS that uses the panel's own low-power mode
 
 Status (22 Dec): Windows' Glance sequence is decoded, with its display-supply side. The panel driver has it as a switch, `lpm` (patch 0045), tested in the Linux shell (see [The panel driver's switch](#the-panel-drivers-switch-patch-0045)). In it the panel shows 8 colours at a dim level, with the LAB/IBB supplies off, and **draws about 40 mA (0.15 W) less than normal mode**, whatever the picture.
 
-**Since 21 Dec evening LineageOS uses it** (see [In Android](#in-android-21-dec)). Screen off gives the always-on display: SystemUI's clock in the panel's low-power mode, which draws **~58 mA less than the same doze in normal mode** (A/B in one boot). **Since 22 Dec the panel stays lit through a system suspend in the mode** (patch 0046, [Through a suspend](#through-a-suspend-patch-0046-22-dec)), tested in the Linux shell; Android's kernel does not have it yet, and a suspend in Android's doze is still untried.
+**Since 21 Dec evening LineageOS uses it** (see [In Android](#in-android-21-dec)). Screen off gives the always-on display: SystemUI's clock in the panel's low-power mode, which draws **~58 mA less than the same doze in normal mode** (A/B in one boot). **Since 22 Dec the panel stays lit through a system suspend in the mode** (patch 0046, [Through a suspend](#through-a-suspend-patch-0046-22-dec)), verified live in both the Linux shell and Android's `DOZE_SUSPEND` (kernel `#33`).
 
 ## What Android needs (from the Lumia 830)
 
@@ -217,7 +217,13 @@ Live, build `e2c5a051…` (21 Dec, 21:29–21:41; on the PC, so the `cityman-usb
 - Before patch 0004 (kernel #24 + build `4fc31cb5…`, 20:48): the same doze and AOD picture in full colour at −99 mA, with `lpm` 0 throughout.
 - State check, as root: `bash tools/android/root.sh tools/android/root/aod-state.sh` (`lpm`, the display state, the three supply registers; read-only).
 
-Not tried yet: a system suspend in doze (never without the owner at the phone). With 0045 alone msm's suspend turns the panel off, and resume lights it again in the low-power mode (the switch keeps the request), so unplugged the AOD would be dark between wake-ups. Patch 0046 (below) keeps it lit.
+Live `DOZE_SUSPEND` + real `s2idle` suspend (22 Dec, Android kernel `#33`, `super` `ebe5c437…`, patch 0046 built in):
+
+- With the phone in `DOZE_SUSPEND` (`lpm=1`, only the `cityman-usb-host` wakelock active), armed a +20 s PMIC RTC wakealarm and released `cityman-usb-host` over ADB.
+- `PM: suspend entry (s2idle)` → `susp_ok=1` → `PM: suspend exit` (2 s later).
+- **Zero** `"the panel did not stay lit, starting it again"` warnings from `panel-microsoft-cityman`: the panel stayed lit through `s2idle`.
+- After resume (still in `DOZE_SUSPEND`): `lpm=1`, LAB/IBB still in Glance state (`dc46: 00`, `dc60: 01`, `de60: 01`), and `cityman-usb-heal` automatically re-enumerated USB/ADB.
+- Full post-`s2idle` lifecycle verified: `KEYCODE_WAKEUP` → `lpm=0`, `mState=ON`, LAB/IBB restored to normal (`dc46: 40`, `dc60: 00`, `de60: 00`); `KEYCODE_POWER` → `lpm=1`, `mState=DOZE_SUSPEND`, LAB/IBB back to Glance (`00`, `01`, `01`).
 
 ## Through a suspend (patch 0046, 22 Dec)
 
@@ -236,7 +242,7 @@ Live, shell #137 (the module from `out/aod/panel/hold/`, the panel in the mode, 
 | 30 s s2idle (`suspend-test.sh`, RTC wake), fbcon bound | Black during the suspend, the console back after it, no warning. The cause is the console, not the panel: `pm_prepare_console()` switches to the empty suspend VT at suspend entry (the 68 ms gap after the sync, gone with fbcon unbound), fbcon draws it, and that black frame is the last one before the CRTC goes off. |
 | 30 s s2idle, fbcon unbound (`vtcon1/bind` 0) | **The panel showed the picture through the whole suspend** and resume found it lit. The held picture looks somewhat dimmer than a driven one (the same in both tests). |
 
-Android has no VT switch on the screen: SurfaceFlinger is the DRM master, so fbcon cannot put its frame on the panel. The panel should keep the last doze frame. That is still to be tried there (Android kernel with 0046, a suspend in doze, the owner at the phone).
+Android has no VT switch on the screen: SurfaceFlinger is the DRM master, so fbcon cannot put its frame on the panel. Verified live in Android `#33` on 22 Dec (see [In Android](#in-android-21-dec)): `s2idle` in `DOZE_SUSPEND` holds the panel lit with zero re-init warnings and preserves the LAB/IBB Glance state across suspend and resume.
 
 **What a suspend saves (shell, measured with the fuel gauge's coulomb counter):** SRAM word `0x570` (qpnp-fg's `CC_CHARGE`) counts ~22 per mA·s (2^28 per ~3.4 Ah, the battery's nominal 3340 mAh), so it gives the mean battery current over any interval, a suspend included. It is read by a test build of the FG module (`sram_cc`, `out/fgcc/`), around the suspend by `suspend-test.sh`'s hook. With USB at 500 mA the battery charges, and less drawn by the phone shows as more charging:
 
@@ -254,4 +260,4 @@ So s2idle takes only ~45–80 mA off the shell's idle. Most of the idle draw sta
 3. ~~Windows' supply state.~~ Done 21 Dec: the low-power mode runs with LAB/IBB off.
 4. ~~Android AOD base: the 830's configuration plus a doze brightness around Windows' 10 %.~~ Done 21 Dec (doze brightness 0.1).
 5. ~~The panel's low-power mode in Android's DOZE.~~ Done 21 Dec: drm_hwcomposer 0003 + 0004 drive patch 0045's `lpm`; ~58 mA saved in doze. Partial mode is not used: it saves nothing.
-6. **DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.** Done in the shell 22 Dec: patch 0046 holds the panel through a system suspend in the mode, and resume finds it lit ([Through a suspend](#through-a-suspend-patch-0046-22-dec)). The saving is smaller than hoped: s2idle takes only ~45–80 mA off the shell's idle. Left: Android's kernel with 0046, then a suspend in doze with the owner at the phone.
+6. ~~DOZE_SUSPEND: the SoC asleep while the panel keeps showing the picture.~~ Done 22 Dec: patch 0046 holds the panel through `s2idle` in both the Linux shell and Android `#33` (`DOZE_SUSPEND`, zero re-init warnings, LAB/IBB `00/01/01` preserved across suspend, wake/doze lifecycle verified). In the shell, s2idle takes ~45–80 mA off idle on top of the mode's ~40–58 mA saving.

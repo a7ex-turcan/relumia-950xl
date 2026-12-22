@@ -3185,3 +3185,18 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - Observed that idle Android on USB plateaus around `40.2–40.5 °C`, so a `40.0 °C` cool-release threshold kept `HOT=1` latched after a `46 °C` boot. Updated hysteresis release from `40.0 °C` → **`43.0 °C`** (matching UEFI's `BattTempHysteresis = 2`).
   - Fast rebuild (`SWAP_GB=0`, 1m31s, skipping Soong): **`super` `ebe5c4377085fdec44dd24bfef46be64a2bb8affc06161a00aefae6c87814f52`**, 66 MiB delta written (`12:49`), full 6 GiB readback OK, `super-written.sh` updated `~/super-live.img`.
   - **End-to-end warm-reboot verification (12:50–12:55, *Live*):** rebooted warm at `44.7 °C` (`55%`) directly into Android `#33` (`boot_completed` `12:52:20`): booted at `47.5–47.7 °C` in `500 mA (hot), jeita t4` (`950 mA / 4240 mV`, `Good`), cooled to `43.0 °C` at `12:55:01` (**2m40s**) and **automatically transitioned** to `1200 mA (target), jeita t3` (`2000 mA / 4350 mV`, `icl=1200 mA`). With screen woken and keyguard dismissed: **`+619 mA` charging** (`54%`, `4.059 V`, `43.0 °C`, `health=Good`, `status=Charging`).
+
+### 22 Dec 2026, 14:30–14:52: Final Verification & Closure of `#42` (Venus Screen Record UI) and `#49` (Android AOD `DOZE_SUSPEND` + `s2idle`)
+
+- **`#42` (Hardware Video Decode/Encode — Qualcomm Venus, Android `#33`, *Live*):**
+  - Live-verified the final remaining item: Android's Quick Settings **Screen record** UI tile (`Screen record` → `Start`, scrolled Settings, stopped via tile).
+  - Encoded cleanly via `c2.v4l2.avc.encoder` (`1214×2160`, ~15.7 Mbps, 6.2 MB MP4) with zero Venus firmware errors; MediaProvider automatically generated its thumbnail via `c2.v4l2.avc.decoder` (`1216×2176`, clean).
+  - Verified all 207/207 decoded frames non-black with clear scroll motion (`max_frame_diff=46.98`), then deleted temporary files from phone and host. Closed `#42`.
+- **`#49` (Always-on Display — Glance / `DOZE_SUSPEND` + `s2idle`, Android `#33`, *Live*):**
+  - Confirmed Android `#33` (`super` `ebe5c437…`) already carries panel patches `0045` + `0046`, `microsoft,lab-ibb` in EFIESP DTB, `drm_hwcomposer` `0003`/`0004`, and doze overlays (`doze_always_on=1`).
+  - Verified only `cityman-usb-host` held a wakelock in `DOZE_SUSPEND` (all Android native/kernel wakelocks inactive; `mem_sleep=[s2idle]`).
+  - Armed a +20 s PMIC RTC wakealarm and released `cityman-usb-host` over ADB without unplugging USB:
+    - `PM: suspend entry (s2idle)` → `susp_ok=1` → `PM: suspend exit` (~2 s suspend).
+    - **Zero** `"the panel did not stay lit, starting it again"` warnings from `panel-microsoft-cityman`: the panel stayed lit across `s2idle`.
+    - After resume (still in `DOZE_SUSPEND`): `lpm=1`, LAB/IBB stayed in Glance state (`dc46: 00`, `dc60: 01`, `de60: 01`), and `cityman-usb-heal` detected the suspend resume and re-enumerated USB/ADB automatically.
+  - Verified full post-`s2idle` wake/doze cycle: `KEYCODE_WAKEUP` → `lpm=0`, `mState=ON`, LAB/IBB normal (`40`, `00`, `00`); `KEYCODE_POWER` → `lpm=1`, `mState=DOZE_SUSPEND`, LAB/IBB Glance (`00`, `01`, `01`). Updated `docs/aod.md`, `CLAUDE.md`, and closed `#49`.
