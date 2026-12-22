@@ -13,6 +13,8 @@
 #include <android-base/properties.h>
 #include <android-base/strings.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cerrno>
 #include <cinttypes>
@@ -40,6 +42,9 @@ constexpr int kBoostMsDefault = 600;
 constexpr auto kLaunchAtMost = 3000ms;
 // After the first frame of a started app there are more, and they are its heaviest.
 constexpr auto kAfterLaunch = 250ms;
+// Tap to wake (kernel patch 0204): Synaptics S3708AR F12 wake_gesture ("off", "single", "double").
+constexpr char kTapWakeFile[] = "/sys/bus/rmi4/devices/rmi4-00.fn12/wake_gesture";
+constexpr char kTapWakeProperty[] = "persist.vendor.cityman.tap_to_wake";
 
 int readInt(const std::string& file) {
     std::string text;
@@ -86,8 +91,34 @@ Power::Power()
         LOG(INFO) << knob.name << ": " << knob.file << ", lifted by " << knob.boostProperty
                   << ", at rest " << knob.restProperty << " or " << knob.restDefault;
     }
+    mTapWakeSupported = access(kTapWakeFile, F_OK) == 0;
+    LOG(INFO) << "tap to wake (" << kTapWakeFile
+              << "): " << (mTapWakeSupported ? "supported" : "not found");
     mSince = Clock::now();
     mLowering = std::thread([this] { lowerWhenDue(); });
+}
+
+void Power::updateTapWakeLocked() {
+    if (!mTapWakeSupported) return;
+    std::string want = "off";
+    if (mTapWake && !mInteractive) {
+        const std::string pref = ::android::base::GetProperty(kTapWakeProperty, "single");
+        if (pref == "double") {
+            want = "double";
+        } else if (pref == "off") {
+            want = "off";
+        } else {
+            want = "single";
+        }
+    }
+    if (want == mTapWakeWritten) return;
+    if (::android::base::WriteStringToFile(want, kTapWakeFile)) {
+        if (want != "off") mTapWakeArms++;
+        mTapWakeWritten = want;
+    } else {
+        mTapWakeFailedWrites++;
+        PLOG(ERROR) << "cannot write " << want << " to " << kTapWakeFile;
+    }
 }
 
 bool Power::writeLocked(Knob& knob, int value) {
@@ -184,16 +215,21 @@ ScopedAStatus Power::setMode(Mode type, bool enabled) {
         case Mode::INTERACTIVE:
             mInteractive = enabled;
             break;
+        case Mode::DOUBLE_TAP_TO_WAKE:
+            mTapWake = enabled;
+            break;
         default:
             return ScopedAStatus::ok();
     }
+    updateTapWakeLocked();
     updateLocked();
     mWake.notify_one();
     return ScopedAStatus::ok();
 }
 
 ScopedAStatus Power::isModeSupported(Mode type, bool* _aidl_return) {
-    *_aidl_return = type == Mode::LAUNCH || type == Mode::LOW_POWER || type == Mode::INTERACTIVE;
+    *_aidl_return = type == Mode::LAUNCH || type == Mode::LOW_POWER || type == Mode::INTERACTIVE ||
+                    (mTapWakeSupported && type == Mode::DOUBLE_TAP_TO_WAKE);
     return ScopedAStatus::ok();
 }
 
@@ -201,6 +237,7 @@ ScopedAStatus Power::getSupportInfo(SupportInfo* _aidl_return) {
     SupportInfo info;
     info.usesSessions = false;
     info.modes = bit(Mode::LAUNCH) | bit(Mode::LOW_POWER) | bit(Mode::INTERACTIVE);
+    if (mTapWakeSupported) info.modes |= bit(Mode::DOUBLE_TAP_TO_WAKE);
     info.boosts = bit(Boost::INTERACTION);
     *_aidl_return = info;
     return ScopedAStatus::ok();
@@ -271,6 +308,15 @@ binder_status_t Power::dump(int fd, const char**, uint32_t) {
             "  touches told (at most one every 100 ms): %" PRId64 ", app starts: %" PRId64
             "; lifted %" PRId64 " times, %" PRId64 " ms in all\n",
             mInteractions, mLaunches, mLifts, static_cast<int64_t>(liftedFor.count()));
+    std::string inFile;
+    ::android::base::ReadFileToString(kTapWakeFile, &inFile);
+    dprintf(fd,
+            "Tap to wake (%s): %s; %s (pref %s); in file: %s; armed %" PRId64
+            " times, failed writes: %" PRId64 "\n",
+            kTapWakeFile, mTapWakeSupported ? "supported" : "NOT SUPPORTED",
+            mTapWake ? "on in Settings" : "off in Settings",
+            ::android::base::GetProperty(kTapWakeProperty, "single").c_str(),
+            ::android::base::Trim(inFile).c_str(), mTapWakeArms, mTapWakeFailedWrites);
     return STATUS_OK;
 }
 

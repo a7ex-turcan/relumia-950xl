@@ -3129,3 +3129,32 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - **Display truly off (`doze_always_on=0`, `KEYCODE_SLEEP`):** `display-subsystem`, `gpu`, and `video-codec` all `suspended`; `mmss_mmssnoc_axi_clk` dropped `466.8 → 75 MHz`; `ocmemgx_clk` `1000 Hz`; all `mas_*`/`slv_ebi` votes `0 kB/s`; battery current flipped to **`+40` to `+54 mA` (charging on a 500 mA USB port, ~125–135 mA saved vs pre-`#41`!)**.
   - **Note on AOD:** with `doze_always_on=1`, DRM CRTC stays enabled so `fd900000.display-subsystem` remains `active` (`6400 MB/s` / `466.8 MHz`) during AOD and static screen-on until MDP5 gains command-mode idle runtime PM.
   - **UI + GPU + Venus hardware encode check:** 3 s `screenrecord` (720×1280 @ 8 Mbit/s) with shade swipes produced clean 1.0 MB MP4; desk camera confirmed crisp display (temp captures deleted). Left in doze, 59 %, adb up, phone lock released.
+
+### 22 Dec 2026, 10:25–11:31: Single-Tap to Wake + Proximity Pocket Guard (shell #149 RAM-test, Android #33, `super` `f9fb1244…`)
+
+- **Implementation (`vendor/wt-tapwake`, branch `tap-to-wake`):**
+  - **Kernel patch `0204-input-synaptics-rmi4-f12-wake-gestures.patch`:** adds Synaptics RMI4 F12 wake gestures to mainline 6.12 (`rmi_driver.c`, `rmi_f12.c`, `rmi_i2c.c`, `include/linux/rmi.h`), modeled on Lumia 830's RMI4 wake work but defaulting to single-tap. Exposes `/sys/bus/rmi4/devices/rmi4-00.fn12/wake_gesture` (`off`, `single`, `double`) and `wake_count`. In `single` mode, suppresses touch coordinates while armed, emits `KEY_WAKEUP` (143) + 1 s `pm_wakeup_event` on touch attention while `!wake_touching` (catching quick taps that finish before `s2idle` resume read), keeps touch supplies powered (`kept_powered = true`) and GPIO 77 IRQ wake-enabled during `s2idle`, and discards the waking touch until lift (`skip_until_lift`).
+  - **Android Power HAL (`android/device/microsoft/cityman/power/`):** `.rc` chowns `wake_gesture` to `system:system` (`0664`); `Power.{h,cpp}` implements `Mode::DOUBLE_TAP_TO_WAKE` (`setMode`, `isModeSupported`, `getSupportInfo`, `dump`), arming `persist.vendor.cityman.tap_to_wake` (default `"single"`, supports `"double"`/`"off"`) whenever `mTapWake && !mInteractive` and writing `"off"` on wake.
+  - **Key layout & overlays:**
+    - `android/device/microsoft/cityman/keylayout/Synaptics_S3708AR.kl` → `/vendor/usr/keylayout/Synaptics_S3708AR.kl` mapping `key 143 WAKEUP`.
+    - `CitymanFrameworksOverlay`: `<bool name="config_supportDoubleTapWake">true</bool>` (exposes Settings → Display → **Tap to wake**).
+    - `CitymanLineageOverlay` (`targetPackage="lineageos.platform"`, added to `device.mk`): `<bool name="config_proximityCheckOnWake">true</bool>`, `<bool name="config_proximityCheckOnWakeEnabledByDefault">true</bool>`, `<integer name="config_proximityCheckTimeout">400</integer>`. LineageOS's `PhoneWindowManager` passes `withProximityCheck=true` for `KEYCODE_WAKEUP` to `PowerManagerService.runWithProximityCheck()`, querying the live `apds9930` proximity sensor (`android.sensor.proximity`, wakeUp).
+- **Builds (reusing isolated Docker volumes + `relumia-build`):**
+  - Shell kernel **#149** (`Image` `69a10b14…`, `vmlinuz.efi` `60b44cf2…`, `cityman.dtb` `b510056e…` unchanged).
+  - Android kernel **#33** (`Image` `5f0af673…`, `vmlinuz.efi` `b6e9c9db…`, `cityman.dtb` `b510056e…` unchanged; `EFIESP` needed no write).
+  - LineageOS `super.img`: `f9fb1244d9a8a08223072117f5afc4372323d5509765796366a6d92e21f0ef99`.
+- **RAM-only kexec test on shell `#149` (10:42–10:50, *Live*):**
+  - `rmi4_f12 rmi4-00.fn12: wake gestures: single + double (ctrl20 0x1c flags 2, ctrl27 0x22, data4 +81)`.
+  - `wake_gesture` switched cleanly `single → double → off` with zero I2C errors.
+  - Note: pushing large kexec files while `chg-watch` ramped AICL `500 → 1200 mA` correlated with SuperSpeed USB reconnect flapping; holding `CHG_TARGET=500` during `push.py` eliminated the flap cleanly.
+- **Deployment (11:02–11:10, shell `#147`):**
+  - `write_block.py super` (`f9fb1244…` over `0b34a792…`): 68 MiB delta written, full 6 GiB readback matched `f9fb1244…`; `super-written.sh` updated `~/super-live.img`.
+  - `xbootldr-sync.sh`: synced Android `#33` 5 files (`Image` `5f0af673…`, `vmlinuz.efi` `b6e9c9db…`, `cityman.dtb` `b510056e…`, `ramdisk.img`, `cmdline.txt`), all 5 read back OK.
+- **Live verification on cold-booted Android `#33` (11:11–11:31, *Live*):**
+  - All three overlays active (`[x] android.overlay.cityman`, `[x] lineageos.platform.overlay.cityman`, `[x] android.overlay.cityman.systemui`); `cmd overlay lookup android lineageos.platform:bool/config_proximityCheckOnWake` → `true`; `Synaptics_S3708AR.kl` loaded by EventHub for `/dev/input/event0`.
+  - Enabled `double_tap_to_wake=1`; `KEYCODE_SLEEP` armed `wake_gesture=single` (`armed 1 times, failed writes: 0`). Owner unplugged phone and verified single-tap to wake physically ("worked pretty good").
+  - Battery fell out briefly while unplugged, causing a hot warm-boot back into Android `#33` (`46.5 °C`, triggering `#47`: `constant_charge_current_max=300 mA`).
+  - First covered-proximity tap woke the screen because existing userdata still had `proximity_on_wake=0` in `content://lineagesettings/system` from before `CitymanLineageOverlay` existed (while `apds9930 Proximity` already reported `0.00 cm` covered / `5.00 cm` uncovered).
+  - After inserting `proximity_on_wake=1` into `content://lineagesettings/system` (matching Settings → Display → **Prevent accidental wake-up**):
+    - **4 consecutive covered single-taps blocked** in 23–26 ms each: `rmi4_f12: wake mode single: an object down: wake` → `PowerManagerService: Not waking up. Proximity sensor is blocked.` (screen stayed off).
+    - **Uncovered single-tap woke immediately** in 28 ms: `rmi4_f12: wake mode single: an object down: wake` → `PowerManagerService: Waking up from Dozing (reason=WAKE_REASON_WAKE_KEY, details=android.policy:KEY)` (`wake_count=6`). Owner confirmed "worked like a charm".

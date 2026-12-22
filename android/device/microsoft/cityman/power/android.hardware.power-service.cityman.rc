@@ -12,6 +12,9 @@ on boot
     chmod 0664 /dev/cpuctl/foreground/cpu.uclamp.min
     chown system system /sys/class/devfreq/fdb00000.gpu/min_freq
     chmod 0664 /sys/class/devfreq/fdb00000.gpu/min_freq
+    # Tap to wake (kernel patch 0204): Synaptics S3708AR F12 wake gesture mode, armed with screen off
+    chown system system /sys/bus/rmi4/devices/rmi4-00.fn12/wake_gesture
+    chmod 0664 /sys/bus/rmi4/devices/rmi4-00.fn12/wake_gesture
 
 service vendor.power-cityman /vendor/bin/hw/android.hardware.power-service.cityman
     class hal

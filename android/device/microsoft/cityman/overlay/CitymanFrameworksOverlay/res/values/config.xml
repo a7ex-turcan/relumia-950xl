@@ -49,4 +49,10 @@
         <item>240</item>
         <item>255</item>
     </integer-array>
+
+    <!-- Tap to wake (kernel patch 0204): Settings -> Display -> Tap to wake. PowerManager calls
+         our Power HAL (Mode::DOUBLE_TAP_TO_WAKE), which arms /sys/bus/rmi4/devices/rmi4-00.fn12/wake_gesture
+         when the screen goes off (single tap by default; persist.vendor.cityman.tap_to_wake=double
+         for firmware double tap). Pocket guard is enabled in CitymanLineageOverlay. -->
+    <bool name="config_supportDoubleTapWake">true</bool>
 </resources>

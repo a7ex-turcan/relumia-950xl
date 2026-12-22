@@ -35,12 +35,15 @@ TARGET_SCREEN_HEIGHT := 2560
 TARGET_SCREEN_WIDTH := 1440
 $(call inherit-product, frameworks/native/build/phone-xhdpi-2048-dalvik-heap.mk)
 
-# Always-on display (#49, docs/aod.md): SystemUI's doze (the two overlays), and the AMOLED's own
-# low-power mode in doze, Windows' Glance screen: drm_hwcomposer patch 0003 writes the panel
-# driver's switch (kernel patch 0045) named by vendor.hwc.drm.panel_lpm_path (vendor.prop)
+# Always-on display (#49, docs/aod.md), tap-to-wake, and proximity pocket guard:
 PRODUCT_PACKAGES += \
     CitymanFrameworksOverlay \
+    CitymanLineageOverlay \
     CitymanSystemUIOverlay
+
+# Touch key layout (tap-to-wake KEY_WAKEUP -> WAKEUP, kernel patch 0204)
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/keylayout/Synaptics_S3708AR.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/Synaptics_S3708AR.kl
 
 # Pre-forked Zygote app pool for faster cold app launches (overrides runtime_libart.mk ?=false)
 PRODUCT_SYSTEM_PROPERTIES += \

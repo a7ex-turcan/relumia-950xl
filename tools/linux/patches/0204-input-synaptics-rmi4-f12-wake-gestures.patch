@@ -1,0 +1,541 @@
+From: relumia-950xl
+Subject: [PATCH] input: synaptics-rmi4: F12 tap-to-wake gestures (single and double)
+
+Port the Lumia 830's Synaptics RMI4 F12 tap-to-wake support (relumia
+patches 0220-0222) to the Lumia 950 XL (Synaptics S3708AR, I2C1 0x4b).
+
+Exposes two sysfs attributes on /sys/bus/rmi4/devices/rmi4-00.fn12/:
+  wake_gesture   "off", "single", or "double"
+  wake_count     wakes reported since boot
+
+In "single" mode the sensor stays in normal reporting (with its own
+dozing), suppresses normal touch events while armed, reports KEY_WAKEUP
+(plus a 1 s wakeup event) on any attention while no wake-triggering
+object is already down (handling quick taps that finish before an
+s2idle resume read), and holds off reporting until finger lift once
+disarmed so the waking tap never clicks the newly woken screen.
+
+In "double" mode (when F12 exposes control 20, control 27 and data 4)
+the controller enters its firmware wake gesture mode (control 20 flags
+0x02, control 27 bit 0) and reports KEY_WAKEUP on data 4 == 0x03.
+
+While armed, system suspend leaves the touch controller powered and
+marks its IRQ as a wakeup source so tapping also wakes from s2idle.
+
+diff --git a/drivers/input/rmi4/rmi_driver.c b/drivers/input/rmi4/rmi_driver.c
+--- a/drivers/input/rmi4/rmi_driver.c
++++ b/drivers/input/rmi4/rmi_driver.c
+@@ -944,6 +944,7 @@
+ 
+ int rmi_driver_suspend(struct rmi_device *rmi_dev, bool enable_wake)
+ {
++	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+ 	int retval;
+ 
+ 	/*
+@@ -952,9 +953,27 @@
+ 	 * (I2C, SPI) is fully registered and operational. Exit early if
+ 	 * there is no driver data attached to the RMI device.
+ 	 */
+-	if (!dev_get_drvdata(&rmi_dev->dev))
++	if (!data)
+ 		return 0;
+ 
++	/*
++	 * In a wake gesture mode the sensor is left scanning and its
++	 * interrupt wakes the system: none of the functions is suspended.
++	 */
++	if (enable_wake && data->wake_armed) {
++		struct rmi_device_platform_data *pdata =
++			rmi_get_platform_data(rmi_dev);
++
++		rmi_disable_irq(rmi_dev, false);
++		retval = enable_irq_wake(pdata->irq);
++		if (retval)
++			dev_warn(&rmi_dev->dev,
++				 "Failed to enable irq for wake: %d\n", retval);
++		data->wake_irq_set = !retval;
++		data->wake_kept = true;
++		return 0;
++	}
++
+ 	retval = rmi_suspend_functions(rmi_dev);
+ 	if (retval)
+ 		dev_warn(&rmi_dev->dev, "Failed to suspend functions: %d\n",
+@@ -967,12 +986,26 @@
+ 
+ int rmi_driver_resume(struct rmi_device *rmi_dev, bool clear_wake)
+ {
++	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
+ 	int retval;
+ 
+ 	/* Skip if not fully bound to RMI driver */
+-	if (!dev_get_drvdata(&rmi_dev->dev))
++	if (!data)
+ 		return 0;
+ 
++	if (data->wake_kept) {
++		struct rmi_device_platform_data *pdata =
++			rmi_get_platform_data(rmi_dev);
++
++		if (data->wake_irq_set)
++			disable_irq_wake(pdata->irq);
++		data->wake_irq_set = false;
++		data->wake_kept = false;
++		/* Edge-triggered line: re-enabling also reads what woke us */
++		rmi_enable_irq(rmi_dev, false);
++		return 0;
++	}
++
+ 	rmi_enable_irq(rmi_dev, clear_wake);
+ 
+ 	retval = rmi_resume_functions(rmi_dev);
+diff --git a/drivers/input/rmi4/rmi_f12.c b/drivers/input/rmi4/rmi_f12.c
+--- a/drivers/input/rmi4/rmi_f12.c
++++ b/drivers/input/rmi4/rmi_f12.c
+@@ -4,7 +4,9 @@
+  */
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
++#include <linux/pm_wakeup.h>
+ #include <linux/rmi.h>
++#include <linux/sysfs.h>
+ #include "rmi_driver.h"
+ #include "rmi_2d_sensor.h"
+ 
+@@ -26,6 +28,29 @@
+ #define F12_DATA1_BYTES_PER_OBJ			8
+ #define RMI_F12_QUERY_RESOLUTION		29
+ 
++/*
++ * Wake gestures. Control 20's report flags (its third byte when subpacket 0 is
++ * present) select wake-gesture-only reporting (0x02) for firmware double-tap
++ * (control 27 bit 0, data 4 == 0x03). Single tap keeps normal reporting (with
++ * the controller's own dozing) and turns the first touch attention into
++ * KEY_WAKEUP without passing touch coordinates to userspace.
++ */
++#define F12_REPORT_WAKE_GESTURE			0x02
++#define F12_WAKE_ENABLE_DOUBLE_TAP		BIT(0)
++#define F12_GESTURE_DOUBLE_TAP			0x03
++
++enum rmi_f12_wake_mode {
++	RMI_F12_WAKE_OFF,
++	RMI_F12_WAKE_DOUBLE,	/* firmware double tap in wake gesture mode */
++	RMI_F12_WAKE_SINGLE,	/* first touch attention in normal reporting */
++};
++
++static const char * const rmi_f12_wake_names[] = {
++	[RMI_F12_WAKE_OFF] = "off",
++	[RMI_F12_WAKE_DOUBLE] = "double",
++	[RMI_F12_WAKE_SINGLE] = "single",
++};
++
+ struct f12_data {
+ 	struct rmi_2d_sensor sensor;
+ 	struct rmi_2d_sensor_platform_data sensor_pdata;
+@@ -57,8 +80,29 @@
+ 	const struct rmi_register_desc_item *data15;
+ 	u16 data15_offset;
+ 
++	/* F12 Data4 is the wake gesture seen */
++	const struct rmi_register_desc_item *data4;
++	u16 data4_offset;
++
+ 	unsigned long *abs_mask;
+ 	unsigned long *rel_mask;
++
++	/* Wake gestures */
++	bool has_wake_gesture;
++	bool has_hw_double;
++	u16 ctrl20_addr;
++	u8 ctrl20_size;
++	u8 ctrl20_flags;
++	u8 ctrl20_saved[3];
++	u16 ctrl27_addr;
++	u8 ctrl27_saved;
++	enum rmi_f12_wake_mode wake_mode;
++	bool in_gesture_mode;
++	bool wake_touching;
++	bool skip_until_lift;
++	struct mutex wake_mutex;
++	struct wakeup_source *wake_ws;
++	unsigned int wake_count;
+ };
+ 
+ static int rmi_f12_read_sensor_tuning(struct f12_data *f12)
+@@ -218,6 +262,234 @@
+ 		rmi_2d_sensor_abs_report(sensor, &sensor->objs[i], i);
+ }
+ 
++static void rmi_f12_wake_report(struct f12_data *f12)
++{
++	struct input_dev *input = f12->sensor.input;
++
++	f12->wake_count++;
++	if (f12->wake_ws)
++		__pm_wakeup_event(f12->wake_ws, 1000);
++	input_report_key(input, KEY_WAKEUP, 1);
++	input_sync(input);
++	input_report_key(input, KEY_WAKEUP, 0);
++	input_sync(input);
++}
++
++static bool rmi_f12_any_object(struct f12_data *f12, int valid_bytes)
++{
++	u8 *data1 = &f12->sensor.data_pkt[f12->data1_offset];
++	int objects, i;
++
++	if (!f12->data1)
++		return false;
++	objects = min_t(int, f12->data1->num_subpackets,
++			(valid_bytes - f12->data1_offset) / F12_DATA1_BYTES_PER_OBJ);
++	for (i = 0; i < objects; i++)
++		if (data1[i * F12_DATA1_BYTES_PER_OBJ] != RMI_F12_OBJECT_NONE)
++			return true;
++	return false;
++}
++
++static void rmi_f12_wake_attention(struct rmi_function *fn, struct f12_data *f12,
++				   int valid_bytes)
++{
++	enum rmi_f12_wake_mode mode = READ_ONCE(f12->wake_mode);
++	u8 *pkt = f12->sensor.data_pkt;
++	u8 gesture = 0, objects = 0;
++	bool down;
++
++	/*
++	 * In normal reporting an attention means a touch. From a system suspend
++	 * the first read may arrive after a quick tap is already over, so any
++	 * attention wakes unless a wake-triggering object is already down.
++	 */
++	if (mode == RMI_F12_WAKE_SINGLE) {
++		down = rmi_f12_any_object(f12, valid_bytes);
++		if (!f12->wake_touching) {
++			dev_info_ratelimited(&fn->dev, "wake mode single: %s: wake\n",
++					     down ? "an object down" : "a touch, over when read");
++			rmi_f12_wake_report(f12);
++		}
++		f12->wake_touching = down;
++		return;
++	}
++
++	if (f12->data4 && f12->data4_offset < valid_bytes)
++		gesture = pkt[f12->data4_offset];
++	if (f12->data15 && f12->data15_offset < valid_bytes)
++		objects = pkt[f12->data15_offset];
++
++	dev_info_ratelimited(&fn->dev, "wake gesture mode double: gesture %02x, objects %02x%s\n",
++			     gesture, objects,
++			     gesture == F12_GESTURE_DOUBLE_TAP ? ": wake" : "");
++	if (gesture == F12_GESTURE_DOUBLE_TAP)
++		rmi_f12_wake_report(f12);
++}
++
++static int rmi_f12_wake_write(struct rmi_function *fn, struct f12_data *f12)
++{
++	struct rmi_device *rmi_dev = fn->rmi_dev;
++	u8 buf[3];
++	int ret;
++
++	ret = rmi_write(rmi_dev, f12->ctrl27_addr,
++			f12->ctrl27_saved | F12_WAKE_ENABLE_DOUBLE_TAP);
++	if (ret)
++		return ret;
++
++	memcpy(buf, f12->ctrl20_saved, sizeof(buf));
++	buf[f12->ctrl20_flags] = F12_REPORT_WAKE_GESTURE;
++	return rmi_write_block(rmi_dev, f12->ctrl20_addr, buf, f12->ctrl20_size);
++}
++
++static int rmi_f12_wake_set(struct rmi_function *fn, struct f12_data *f12,
++			    enum rmi_f12_wake_mode mode)
++{
++	struct rmi_device *rmi_dev = fn->rmi_dev;
++	struct rmi_driver_data *drvdata = dev_get_drvdata(&rmi_dev->dev);
++	bool want_gesture_mode = mode == RMI_F12_WAKE_DOUBLE;
++	int ret = 0, ret2;
++
++	if (want_gesture_mode && !f12->has_hw_double)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&f12->wake_mutex);
++
++	if (want_gesture_mode && !f12->in_gesture_mode) {
++		ret = rmi_read_block(rmi_dev, f12->ctrl20_addr, f12->ctrl20_saved,
++				     f12->ctrl20_size);
++		if (!ret)
++			ret = rmi_read(rmi_dev, f12->ctrl27_addr, &f12->ctrl27_saved);
++		if (!ret)
++			ret = rmi_f12_wake_write(fn, f12);
++		if (ret) {
++			rmi_write(rmi_dev, f12->ctrl27_addr, f12->ctrl27_saved);
++			goto out;
++		}
++		f12->in_gesture_mode = true;
++	} else if (!want_gesture_mode && f12->in_gesture_mode) {
++		f12->in_gesture_mode = false;
++		ret = rmi_write_block(rmi_dev, f12->ctrl20_addr, f12->ctrl20_saved,
++				      f12->ctrl20_size);
++		ret2 = rmi_write(rmi_dev, f12->ctrl27_addr, f12->ctrl27_saved);
++		if (!ret)
++			ret = ret2;
++	}
++
++	/*
++	 * Single: the object that woke may still be down when disarmed; ignore
++	 * it until all objects lift so it never taps the newly woken UI.
++	 */
++	if (f12->wake_mode == RMI_F12_WAKE_SINGLE && mode != RMI_F12_WAKE_SINGLE)
++		f12->skip_until_lift = f12->wake_touching;
++	if (mode == RMI_F12_WAKE_SINGLE && f12->wake_mode != RMI_F12_WAKE_SINGLE)
++		f12->wake_touching = false;
++
++	WRITE_ONCE(f12->wake_mode, mode);
++	drvdata->wake_armed = mode != RMI_F12_WAKE_OFF;
++
++out:
++	mutex_unlock(&f12->wake_mutex);
++	if (ret)
++		dev_err(&fn->dev, "Failed to set wake gesture mode %s: %d\n",
++			rmi_f12_wake_names[mode], ret);
++	return ret;
++}
++
++static ssize_t wake_gesture_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct f12_data *f12 = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", rmi_f12_wake_names[READ_ONCE(f12->wake_mode)]);
++}
++
++static ssize_t wake_gesture_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct f12_data *f12 = dev_get_drvdata(dev);
++	int mode, ret;
++
++	mode = sysfs_match_string(rmi_f12_wake_names, buf);
++	if (mode < 0)
++		return mode;
++
++	ret = rmi_f12_wake_set(to_rmi_function(dev), f12, mode);
++	return ret ?: count;
++}
++static DEVICE_ATTR_RW(wake_gesture);
++
++static ssize_t wake_count_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct f12_data *f12 = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(f12->wake_count));
++}
++static DEVICE_ATTR_RO(wake_count);
++
++static struct attribute *rmi_f12_wake_attrs[] = {
++	&dev_attr_wake_gesture.attr,
++	&dev_attr_wake_count.attr,
++	NULL
++};
++
++static const struct attribute_group rmi_f12_wake_group = {
++	.attrs = rmi_f12_wake_attrs,
++};
++
++static void rmi_f12_wake_ws_release(void *ws)
++{
++	wakeup_source_unregister(ws);
++}
++
++static int rmi_f12_wake_probe(struct rmi_function *fn, struct f12_data *f12)
++{
++	const struct rmi_register_desc_item *ctrl20, *ctrl27;
++	int ret;
++
++	mutex_init(&f12->wake_mutex);
++
++	ctrl20 = rmi_get_register_desc_item(&f12->control_reg_desc, 20);
++	ctrl27 = rmi_get_register_desc_item(&f12->control_reg_desc, 27);
++	if (ctrl20 && ctrl27 && f12->data4 && f12->data4->reg_size) {
++		f12->ctrl20_size = min(ctrl20->reg_size, 3UL);
++		f12->ctrl20_flags = rmi_register_desc_has_subpacket(ctrl20, 0) ? 2 : 0;
++		if (f12->ctrl20_flags < f12->ctrl20_size) {
++			f12->ctrl20_addr = fn->fd.control_base_addr +
++				rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 20);
++			f12->ctrl27_addr = fn->fd.control_base_addr +
++				rmi_register_desc_calc_reg_offset(&f12->control_reg_desc, 27);
++			f12->has_hw_double = true;
++		}
++	}
++
++	f12->wake_ws = wakeup_source_register(&fn->dev, "rmi4-wake-gesture");
++	if (f12->wake_ws) {
++		ret = devm_add_action_or_reset(&fn->dev, rmi_f12_wake_ws_release,
++					       f12->wake_ws);
++		if (ret)
++			return ret;
++	}
++
++	input_set_capability(f12->sensor.input, EV_KEY, KEY_WAKEUP);
++	f12->has_wake_gesture = true;
++
++	ret = devm_device_add_group(&fn->dev, &rmi_f12_wake_group);
++	if (ret)
++		return ret;
++
++	if (f12->has_hw_double)
++		dev_info(&fn->dev,
++			 "wake gestures: single + double (ctrl20 %#x flags %u, ctrl27 %#x, data4 +%u)\n",
++			 f12->ctrl20_addr, f12->ctrl20_flags, f12->ctrl27_addr,
++			 f12->data4_offset);
++	else
++		dev_info(&fn->dev, "wake gestures: single only (no F12 ctrl20/ctrl27/data4)\n");
++	return 0;
++}
++
+ static irqreturn_t rmi_f12_attention(int irq, void *ctx)
+ {
+ 	int retval;
+@@ -247,6 +528,19 @@
+ 		}
+ 	}
+ 
++	if (f12->has_wake_gesture &&
++	    READ_ONCE(f12->wake_mode) != RMI_F12_WAKE_OFF) {
++		rmi_f12_wake_attention(fn, f12, valid_bytes);
++		return IRQ_HANDLED;
++	}
++
++	/* the object that woke (single) is still down: not reported */
++	if (f12->skip_until_lift) {
++		if (rmi_f12_any_object(f12, valid_bytes))
++			return IRQ_HANDLED;
++		f12->skip_until_lift = false;
++	}
++
+ 	if (f12->data1)
+ 		rmi_f12_process_objects(f12,
+ 			&sensor->data_pkt[f12->data1_offset], valid_bytes);
+@@ -335,6 +629,14 @@
+ 		dev_warn(&fn->dev,
+ 			"Failed to write F12 control registers: %d\n", ret);
+ 
++	/* restore firmware wake gesture mode after a controller reset */
++	if (f12->has_wake_gesture && f12->in_gesture_mode) {
++		ret = rmi_f12_wake_write(fn, f12);
++		if (ret)
++			dev_warn(&fn->dev,
++				 "Failed to restore the wake gesture mode: %d\n", ret);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -481,8 +783,11 @@
+ 		data_offset += item->reg_size;
+ 
+ 	item = rmi_get_register_desc_item(&f12->data_reg_desc, 4);
+-	if (item && !drvdata->attn_data.data)
++	if (item && !drvdata->attn_data.data) {
++		f12->data4 = item;
++		f12->data4_offset = data_offset;
+ 		data_offset += item->reg_size;
++	}
+ 
+ 	item = rmi_get_register_desc_item(&f12->data_reg_desc, 5);
+ 	if (item) {
+@@ -560,6 +865,10 @@
+ 	if (ret)
+ 		return ret;
+ 
++	ret = rmi_f12_wake_probe(fn, f12);
++	if (ret)
++		return ret;
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -27,6 +27,7 @@
+  *
+  * @supplies: Array of voltage regulators
+  * @startup_delay: Milliseconds to pause after powering up the regulators
++ * @kept_powered: The last system suspend left the regulators on (a wake gesture mode)
+  */
+ struct rmi_i2c_xport {
+ 	struct rmi_transport_dev xport;
+@@ -40,6 +41,7 @@
+ 
+ 	struct regulator_bulk_data supplies[2];
+ 	u32 startup_delay;
++	bool kept_powered;
+ };
+ 
+ #define RMI_PAGE_SELECT_REGISTER 0xff
+@@ -291,14 +293,19 @@
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
++	struct rmi_driver_data *drvdata;
+ 	int ret;
+ 
+ 	ret = rmi_driver_suspend(rmi_i2c->xport.rmi_dev, true);
+ 	if (ret)
+ 		dev_warn(dev, "Failed to resume device: %d\n", ret);
+ 
+-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+-			       rmi_i2c->supplies);
++	/* a sensor left scanning for a wake gesture keeps its supplies */
++	drvdata = dev_get_drvdata(&rmi_i2c->xport.rmi_dev->dev);
++	rmi_i2c->kept_powered = drvdata && drvdata->wake_kept;
++	if (!rmi_i2c->kept_powered)
++		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
++				       rmi_i2c->supplies);
+ 
+ 	return ret;
+ }
+@@ -309,13 +316,16 @@
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+-				    rmi_i2c->supplies);
+-	if (ret)
+-		return ret;
++	if (!rmi_i2c->kept_powered) {
++		ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
++					    rmi_i2c->supplies);
++		if (ret)
++			return ret;
+ 
+-	msleep(rmi_i2c->startup_delay);
++		msleep(rmi_i2c->startup_delay);
++	}
++	rmi_i2c->kept_powered = false;
+ 
+ 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, true);
+ 	if (ret)
+diff --git a/include/linux/rmi.h b/include/linux/rmi.h
+--- a/include/linux/rmi.h
++++ b/include/linux/rmi.h
+@@ -362,6 +362,15 @@
+ 	bool enabled;
+ 	struct mutex enabled_mutex;
+ 
++	/*
++	 * wake_armed: F12 has armed tap-to-wake, so system suspend leaves the
++	 * controller running and its interrupt a wakeup source. wake_kept: the
++	 * last suspend kept it running; wake_irq_set: enable_irq_wake succeeded.
++	 */
++	bool wake_armed;
++	bool wake_kept;
++	bool wake_irq_set;
++
+ 	struct rmi4_attn_data attn_data;
+ 	DECLARE_KFIFO(attn_fifo, struct rmi4_attn_data, 16);
+ };

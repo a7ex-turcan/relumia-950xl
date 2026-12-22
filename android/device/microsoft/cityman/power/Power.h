@@ -109,6 +109,8 @@ class Power : public BnPower {
     bool writeLocked(Knob& knob, int value);
     // The thread that ends a lift when its time is up.
     void lowerWhenDue();
+    // Tap to wake (kernel patch 0204): arms wake_gesture with screen off when enabled.
+    void updateTapWakeLocked();
 
     Knob mKnobs[5];
 
@@ -121,6 +123,13 @@ class Power : public BnPower {
     bool mInteractive = true;
     bool mLifted = false;
     Clock::time_point mSince{};
+
+    // Tap to wake state
+    bool mTapWakeSupported = false;
+    bool mTapWake = false;
+    std::string mTapWakeWritten;
+    int64_t mTapWakeArms = 0;
+    int64_t mTapWakeFailedWrites = 0;
 
     // For dump().
     int64_t mInteractions = 0;

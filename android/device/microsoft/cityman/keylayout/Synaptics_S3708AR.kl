@@ -1,0 +1,6 @@
+# Synaptics S3708AR touchscreen on Lumia 950 XL (cityman).
+# Tap to wake (kernel patch 0204): when armed with the screen off, a single tap
+# (or double tap if persist.vendor.cityman.tap_to_wake=double) emits KEY_WAKEUP (143).
+# PhoneWindowManager checks the proximity sensor before waking on KEYCODE_WAKEUP
+# (CitymanLineageOverlay: config_proximityCheckOnWake).
+key 143   WAKEUP

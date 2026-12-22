@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: relumia-950xl contributors
+    SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <!-- Pocket guard for tap-to-wake and wake keys: PowerManagerService checks the APDS-9930
+         proximity sensor (sensors.conf: proximity_near_level=400) before waking the screen on
+         KEYCODE_WAKEUP, suppressing accidental wakes while covered or in a pocket. Enabled by
+         default (Settings -> Display -> Prevent accidental wake-up). -->
+    <bool name="config_proximityCheckOnWake">true</bool>
+    <bool name="config_proximityCheckOnWakeEnabledByDefault">true</bool>
+    <integer name="config_proximityCheckTimeout">400</integer>
+</resources>
