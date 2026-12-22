@@ -26,7 +26,10 @@ BOARD_RAMDISK_USE_LZ4 := true
 # initramfs does a few seconds into the boot. Armed from this command line instead, the PHY
 # started at ~0.9 s and the phone hung (17 Dec, #32). The Type-C lane switch's orientation (POL)
 # is set by the DT. tools/lineage/make-boot-files.sh
-# writes this command line into the systemd-boot entry.
+# writes this command line into the systemd-boot entry. watchdog.open_timeout (#46): the kernel feeds
+# a watchdog it finds running (the PMIC one, armed by the Linux shell's initramfs before the jump;
+# the APSS one) for at most 180 s unless userspace opens it first (cityman-wdfeed at post-fs,
+# watchdogd), so a boot that hangs before then resets the phone.
 BOARD_KERNEL_CMDLINE := \
     $(MAINLINE_COMMON_ANDROIDBOOT_PARAMS) \
     $(MAINLINE_COMMON_KERNEL_PARAMS) \
@@ -39,6 +42,7 @@ BOARD_KERNEL_CMDLINE := \
     acpi=off \
     audit=0 \
     panic=5 \
+    watchdog.open_timeout=180 \
     console=tty0 \
     fbcon=font:TER16x32
 

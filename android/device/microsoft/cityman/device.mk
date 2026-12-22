@@ -60,6 +60,7 @@ PRODUCT_PACKAGES += \
     cityman-usb-heal.sh \
     cityman-wlan.sh \
     cityman-btaddr \
+    cityman-wdfeed \
     fstab.cityman \
     fstab.cityman.ramdisk \
     init.cityman.rc \

@@ -14,9 +14,11 @@
 #   sh kexec-android.sh go     load, then hand over: the charger back to the firmware's 500 mA, the
 #                              PMIC watchdog re-armed at its 127 s maximum, sync, kexec -e
 #   OPEN_TIMEOUT=<s>           (default 300) the dead man's switch: Android's kernel feeds a running
-#                              watchdog for <s> seconds unless userspace opens it. Android's
-#                              watchdogd opens one of the two, so the other one resets the phone
-#                              <s> seconds into the boot, whatever Android does. 0: no switch.
+#                              watchdog for <s> seconds unless userspace opens it. watchdogd opens
+#                              the APSS one; with a system image that has cityman-wdfeed (#46) the
+#                              PMIC one is opened at post-fs too, so the switch only fires for a boot
+#                              that never gets there (reboot out of Android by hand after a test).
+#                              Older images: it resets the phone <s> s into the boot. 0: no switch.
 # After the jump the old kernel is gone. Android's kernel (#95 on) has pm8916_wdt and qcom_wdt built
 # in: both find their watchdog running and feed it from their probe on, and a panic bites the PMIC
 # one (patch 0014), so a hang or a panic resets the phone into the Linux shell. The command line

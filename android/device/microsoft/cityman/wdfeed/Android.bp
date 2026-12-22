@@ -1,0 +1,12 @@
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+
+cc_binary {
+    name: "cityman-wdfeed",
+    srcs: ["cityman-wdfeed.c"],
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+}

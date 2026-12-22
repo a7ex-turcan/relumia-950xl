@@ -102,10 +102,29 @@ boot_android() {
         [ -s $A/$f ] || { umount $X; ANDROID_MSG="no $f in /cityman/android"; return 1; }
     done
     CMD="$(cat $A/cmdline.txt) oops=panic"
-    echo "LineageOS: kexec from $XD (poff ${R:-?}, battery ${BATT:-?} %)"
-    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, battery ${BATT:-?} %, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
+    # The PMIC watchdog across the jump (#46, 20 Dec: a LineageOS boot hung after this point, dark
+    # and off USB, for 1.5 h, and nothing reset it): this kernel's pm8916_wdt.ko and a feeder at
+    # the 127 s maximum. kexec leaves the PMIC counting; Android's kernel (pm8916_wdt built in)
+    # finds it running and feeds it itself until cityman-wdfeed opens it at post-fs, for at most
+    # watchdog.open_timeout s (its command line). So a boot that stalls before then, or a kernel
+    # that dies, ends in a PMIC bite (POFF1 0x04), and the next boot stays in the shell (above).
+    # The device is found by its driver, never by number: opening another one would start it.
+    WDP=""; WD=""
+    if [ -f /lib/modules/pm8916_wdt.ko ] && insmod /lib/modules/pm8916_wdt.ko 2>/dev/null; then
+        for w in /sys/class/watchdog/watchdog*; do
+            case "$(readlink $w/device/driver)" in */pm8916-wdt) WD=/dev/${w##*/};; esac
+        done
+        [ -n "$WD" ] && [ -c "$WD" ] && { watchdog -F -T 127 -t 5 $WD & WDP=$!; }
+    fi
+    WDS="not armed"; [ -n "$WDP" ] && WDS="armed ($WD, 127 s)"
+    echo "LineageOS: kexec from $XD (poff ${R:-?}, battery ${BATT:-?} %, PMIC watchdog $WDS)"
+    echo "relumia: LineageOS kexec from $XD, poff ${R:-?}, battery ${BATT:-?} %, PMIC watchdog $WDS, up $(cut -d' ' -f1 /proc/uptime)" > /dev/kmsg
     cityman-kexec $A/Image $A/ramdisk.img "$CMD"
     umount $X
+    # still here, so no jump: disarm it (SIGTERM is the feeder's magic close) and unload it, so
+    # that session-up arms its own
+    if [ -n "$WDP" ]; then kill $WDP; sleep 1; fi
+    rmmod pm8916_wdt 2>/dev/null
     ANDROID_MSG="cityman-kexec failed"; return 1
 }
 # Every boot appends the PM8994's reset registers to XBOOTLDR's /cityman/resets.log (#9, 17 Dec:

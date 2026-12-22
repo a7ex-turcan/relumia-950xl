@@ -156,8 +156,9 @@ if grep -q '^CONFIG_MODULES=y' "$BUILD/kbuild/.config"; then
 	done
 	ls -l "$OUT/modules"
 	# Modules the shell's initramfs loads itself (init): the fuel gauge, for the battery check before
-	# LineageOS (#45). The cpio again with this build's modules, and the kernel linked again around it
-	INITRAMFS_MODULES="qcom_pmi8994_fg.ko"
+	# LineageOS (#45), and the PMIC watchdog, armed across the jump into it (#46). The cpio again
+	# with this build's modules, and the kernel linked again around it
+	INITRAMFS_MODULES="qcom_pmi8994_fg.ko pm8916_wdt.ko"
 	if [ "${ANDROID:-0}" != 1 ]; then
 		echo "=== 3b2. $INITRAMFS_MODULES into the initramfs, kernel linked again ==="
 		mkdir -p "$INITRAMFS_DIR/lib/modules"

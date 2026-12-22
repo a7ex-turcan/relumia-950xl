@@ -58,6 +58,10 @@ on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
     # the list and its order come from the kernel build (modules.load)
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
+    # The PMIC watchdog from here on (#46, cityman-wdfeed.c): until now the kernel fed it, for at
+    # most watchdog.open_timeout s (the command line), so a boot stuck before this line (the module
+    # load above included) resets the phone into the Linux shell
+    start cityman_wdfeed
     # Wi-Fi (#12): the PCIe PHY is not in modules.load; cityman-wlan.sh loads it at 30 s of uptime,
     # once the QCA6174 has been off long enough to come up (see the script)
     start cityman_wlan
@@ -235,6 +239,14 @@ on boot
     start cityman_usb_heal
 
 service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
+    user root
+    group root
+    disabled
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Feeds the PMIC watchdog (pm8916_wdt, #46): started at post-fs, above. Not oneshot: init restarts
+# it within seconds if it dies, inside the watchdog's 60 s
+service cityman_wdfeed /vendor/bin/cityman-wdfeed
     user root
     group root
     disabled
