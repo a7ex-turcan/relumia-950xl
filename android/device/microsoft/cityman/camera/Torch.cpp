@@ -83,13 +83,16 @@ std::vector<uint8_t> characteristics() {
 
     const int32_t out = ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT;
     const int32_t streams[] = {
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1920, 1080, out,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 960,  out,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  out,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          640,  480,  out,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1920, 1080, out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  out,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, out,
+            HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, out,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  out,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 720,  out,
             HAL_PIXEL_FORMAT_BLOB,                   640,  480,  out,
@@ -98,13 +101,16 @@ std::vector<uint8_t> characteristics() {
 
     const int64_t frame = 33333333LL;
     const int64_t durations[] = {
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1920, 1080, frame,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 960,  frame,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  frame,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          640,  480,  frame,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1920, 1080, frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  frame,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, 66666666LL,
+            HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, 50000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 960,  frame,
             HAL_PIXEL_FORMAT_BLOB,                   1280, 720,  frame,
             HAL_PIXEL_FORMAT_BLOB,                   640,  480,  frame,
@@ -113,6 +119,7 @@ std::vector<uint8_t> characteristics() {
 
     const int64_t stalls[] = {
             HAL_PIXEL_FORMAT_BLOB, 2560, 1920, 200000000LL,
+            HAL_PIXEL_FORMAT_BLOB, 1920, 1080, 150000000LL,
             HAL_PIXEL_FORMAT_BLOB, 1280, 960,  100000000LL,
             HAL_PIXEL_FORMAT_BLOB, 1280, 720,  100000000LL,
             HAL_PIXEL_FORMAT_BLOB, 640,  480,  50000000LL,
@@ -144,7 +151,7 @@ std::vector<uint8_t> characteristics() {
     const uint8_t antibanding[] = {ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF,
                                    ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO};
     add(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding, std::size(antibanding));
-    const int32_t fpsRanges[] = {10, 30, 15, 30};
+    const int32_t fpsRanges[] = {10, 30, 15, 30, 15, 15, 30, 30};
     add(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fpsRanges, std::size(fpsRanges));
     const int32_t aeCompRange[] = {0, 0};
     add(ANDROID_CONTROL_AE_COMPENSATION_RANGE, aeCompRange, 2);

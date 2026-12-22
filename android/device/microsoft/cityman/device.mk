@@ -96,13 +96,17 @@ PRODUCT_PACKAGES += \
     libnfc-nci.conf.cityman \
     libnfc-nxp.conf.cityman
 
-# The loudspeaker (#14): cityman-audio.sh boots the ADSP and the card and routes PCM device 0
-# (MultiMedia1, the mainline audio HAL's hw:0,0) to the amp with tinymix. The HAL must not touch
-# the mixer: with no UCM profile for the card, its mixer init turns every switch on and every
-# volume to 100 %, which set the amp to +24 dB (no speaker protection runs yet) and routed
-# MultiMedia1 to ports this ADSP lacks, so no stream could start (19 Dec)
+# Audio (#14): cityman-audio.sh boots the ADSP, loads SLIMbus + WCD9330 + TAS2553 + snd-soc-msm8994,
+# and sets safe mixer defaults. The UCM2 profile below gives the mainline audio HAL native routing
+# for Speaker (TAS2553 on hw:0,0), Earpiece and 3.5 mm Headphones (WCD9330 on hw:0,1), and internal
+# HAAC DMICs / 3.5 mm Headset Mic (WCD9330 on hw:0,0 capture), while keeping TAS2553 gain capped at 8.
+# mixer.init stays false as a safety net so generic mixer init can never raise TAS2553 gain to +24 dB.
 PRODUCT_PACKAGES += \
     tinymix.vendor
+
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/ucm2/Lumia_950_XL.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/Lumia_950_XL.conf \
+    $(DEVICE_PATH)/ucm2/HiFi.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/HiFi.conf
 
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.audio.mainline.mixer.init=false

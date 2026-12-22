@@ -62,7 +62,7 @@ loudspeaker amplifier's PLL (TAS2553, BCLK as its PLL source).
  obj-$(CONFIG_SND_SOC_SC8280XP) += snd-soc-sc8280xp.o
 --- a/sound/soc/qcom/msm8994.c	1970-01-01 00:00:00.000000000 +0000
 +++ b/sound/soc/qcom/msm8994.c	2026-12-19 16:02:35.989955222 +0000
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,280 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Sound card for MSM8994 boards whose audio goes through the ADSP (QDSP6 over APR).
@@ -88,6 +88,9 @@ loudspeaker amplifier's PLL (TAS2553, BCLK as its PLL source).
 +
 +#define MSM8994_MI2S_COUNT	4
 +#define MSM8994_MI2S_BCLK_RATE	1536000
++#define MSM8994_SLIM_MAX_RX	13
++#define MSM8994_SLIM_MAX_TX	16
++#define MSM8994_WCD_MCLK_RATE	9600000
 +
 +struct msm8994_snd_data {
 +	struct snd_soc_card card;
@@ -114,11 +117,34 @@ loudspeaker amplifier's PLL (TAS2553, BCLK as its PLL source).
 +	}
 +}
 +
++static bool msm8994_is_slim(struct snd_soc_dai *cpu_dai)
++{
++	return cpu_dai->id >= SLIMBUS_0_RX && cpu_dai->id <= SLIMBUS_6_TX;
++}
++
 +static int msm8994_be_init(struct snd_soc_pcm_runtime *rtd)
 +{
 +	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 +	struct snd_soc_dai *codec_dai;
 +	int i, ret;
++
++	if (msm8994_is_slim(cpu_dai)) {
++		unsigned int rx_ch[MSM8994_SLIM_MAX_RX] = {
++			144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156
++		};
++		unsigned int tx_ch[MSM8994_SLIM_MAX_TX] = {
++			128, 129, 130, 131, 132, 133, 134, 135,
++			136, 137, 138, 139, 140, 141, 142, 143
++		};
++
++		for_each_rtd_codec_dais(rtd, i, codec_dai) {
++			snd_soc_dai_set_channel_map(codec_dai, ARRAY_SIZE(tx_ch), tx_ch,
++						    ARRAY_SIZE(rx_ch), rx_ch);
++			snd_soc_dai_set_sysclk(codec_dai, 0, MSM8994_WCD_MCLK_RATE,
++					       SNDRV_PCM_STREAM_PLAYBACK);
++		}
++		return 0;
++	}
 +
 +	if (msm8994_mi2s_index(cpu_dai) < 0)
 +		return 0;
@@ -187,20 +213,64 @@ loudspeaker amplifier's PLL (TAS2553, BCLK as its PLL source).
 +		dev_err(rtd->card->dev, "MI2S %d: bit clock off: %d\n", mi2s, ret);
 +}
 +
++static int msm8994_be_hw_params(struct snd_pcm_substream *substream,
++				struct snd_pcm_hw_params *params)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
++	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
++	unsigned int rx_ch[MSM8994_SLIM_MAX_RX], tx_ch[MSM8994_SLIM_MAX_TX];
++	unsigned int rx_cnt = 0, tx_cnt = 0;
++	int ret;
++
++	if (!msm8994_is_slim(cpu_dai))
++		return 0;
++
++	ret = snd_soc_dai_get_channel_map(codec_dai, &tx_cnt, tx_ch, &rx_cnt, rx_ch);
++	if (ret && ret != -ENOTSUPP)
++		return ret;
++	if (ret == -ENOTSUPP)
++		return 0;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		ret = snd_soc_dai_set_channel_map(cpu_dai, 0, NULL, rx_cnt, rx_ch);
++	} else {
++		unsigned int ch = params_channels(params);
++
++		if (ch && ch < tx_cnt)
++			tx_cnt = ch;
++		ret = snd_soc_dai_set_channel_map(cpu_dai, tx_cnt, tx_ch, 0, NULL);
++	}
++	return (ret == -ENOTSUPP) ? 0 : ret;
++}
++
 +static const struct snd_soc_ops msm8994_be_ops = {
 +	.startup = msm8994_be_startup,
 +	.shutdown = msm8994_be_shutdown,
++	.hw_params = msm8994_be_hw_params,
 +};
 +
 +static int msm8994_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 +				      struct snd_pcm_hw_params *params)
 +{
++	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 +	struct snd_interval *rate = hw_param_interval(params, SNDRV_PCM_HW_PARAM_RATE);
 +	struct snd_interval *channels = hw_param_interval(params, SNDRV_PCM_HW_PARAM_CHANNELS);
 +	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 +
 +	rate->min = rate->max = 48000;
-+	channels->min = channels->max = 2;
++	if (msm8994_is_slim(cpu_dai)) {
++		if (cpu_dai->id == SLIMBUS_0_TX) {
++			if (channels->min < 1)
++				channels->min = 1;
++			if (channels->max > 4)
++				channels->max = 4;
++		} else {
++			channels->min = channels->max = 2;
++		}
++	} else {
++		channels->min = channels->max = 2;
++	}
 +	snd_mask_none(fmt);
 +	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 +

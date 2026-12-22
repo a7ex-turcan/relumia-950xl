@@ -196,7 +196,10 @@ ndk::ScopedAStatus CameraSession::constructDefaultRequestSettings(RequestTemplat
     const uint8_t aeAntibanding = ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO;
     const int32_t aeComp = 0;
     const uint8_t aeLock = ANDROID_CONTROL_AE_LOCK_OFF;
-    const int32_t fpsRange[] = {10, 30};
+    const int32_t fpsRange[] = {
+            (type == RequestTemplate::VIDEO_RECORD || type == RequestTemplate::VIDEO_SNAPSHOT) ? 15 : 10,
+            30,
+    };
     const uint8_t aePrecap = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
     const uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
     const uint8_t afTrigger = ANDROID_CONTROL_AF_TRIGGER_IDLE;
@@ -515,7 +518,16 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const float aperture = 1.9f;
     const int64_t expNs = mCamera.exposureNs();
     const int32_t iso = mCamera.iso();
-    const int32_t fpsRange[] = {10, 30};
+    int32_t fpsRange[2] = {10, 30};
+    if (!reqSettings.empty()) {
+        const camera_metadata_t* rm = reinterpret_cast<const camera_metadata_t*>(reqSettings.data());
+        camera_metadata_ro_entry_t fe {};
+        if (find_camera_metadata_ro_entry(rm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
+            fe.count >= 2) {
+            fpsRange[0] = fe.data.i32[0];
+            fpsRange[1] = fe.data.i32[1];
+        }
+    }
     const int32_t cropRegion[] = {0, 0, Imx230Camera::kRawW, Imx230Camera::kRawH};
     const uint8_t jpegQuality = getU8Setting(reqSettings, ANDROID_JPEG_QUALITY, 92);
     const int32_t jpegOrient = getI32Setting(reqSettings, ANDROID_JPEG_ORIENTATION, 0);

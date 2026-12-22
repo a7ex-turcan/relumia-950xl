@@ -1,0 +1,49 @@
+clk: qcom: spmi-pmic-div: avoid clock name collision with clk-smd-rpm (#14)
+
+On MSM8994 (Lumia 950 XL), clk-smd-rpm already registers "div_clk1..3"
+for RPM XO buffers, so clk-spmi-pmic-div's devm_clk_hw_register("div_clk1")
+fails with -EEXIST. Prefix the PMIC SPMI divider clocks with "pmic_" so
+PM8994's DIV_CLK1 (0x5b00) can be enabled and set to 9.6 MHz for WCD9330 MCLK.
+
+Also fall back to finding the SPMI parent regmap via a sibling platform
+device when clock-controller@5b00 is applied via a DT overlay.
+
+--- a/drivers/clk/qcom/clk-spmi-pmic-div.c
++++ b/drivers/clk/qcom/clk-spmi-pmic-div.c
+@@ -10,6 +10,7 @@
+ #include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+@@ -216,6 +217,19 @@ static int spmi_pmic_clkdiv_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap && of_node->parent) {
++		struct device_node *sib;
++
++		for_each_available_child_of_node(of_node->parent, sib) {
++			struct platform_device *sp = of_find_device_by_node(sib);
++
++			if (sp && sp->dev.parent)
++				regmap = dev_get_regmap(sp->dev.parent, NULL);
++			put_device(sp ? &sp->dev : NULL);
++			if (regmap)
++				break;
++		}
++	}
+ 	if (!regmap) {
+ 		dev_err(dev, "Couldn't get parent's regmap\n");
+ 		return -EINVAL;
+@@ -248,7 +262,7 @@ static int spmi_pmic_clkdiv_probe(struct platform_device *pdev)
+ 	init.ops = &clk_spmi_pmic_div_ops;
+ 
+ 	for (i = 0, clkdiv = cc->clks; i < nclks; i++) {
+-		snprintf(name, sizeof(name), "div_clk%d", i + 1);
++		snprintf(name, sizeof(name), "pmic_div_clk%d", i + 1);
+ 
+ 		spin_lock_init(&clkdiv[i].lock);
+ 		clkdiv[i].base = start + i * 0x100;

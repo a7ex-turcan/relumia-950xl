@@ -39,12 +39,14 @@ echo trying > $G
 sync
 
 # The ADSP boots as soon as qcom_q6v5_pas binds; APR binds to its channel when the ADSP opens it,
-# the q6 drivers to APR's services, and the card waits (probe deferral) for all of them. QRTR first:
-# without it qcom_q6v5_pas's probe fails ("failed to initialize qmi handle", sysmon), and twice in
-# Android the retry that booted the ADSP afterwards reset the phone (19 Dec); with qrtr loaded first
-# the ADSP boots on the first probe, as it always has in the Linux shell
+# the q6 drivers to APR's services, SLIMbus NGD + WCD9330 codec to the LPASS SLIMbus controller,
+# and the card waits (probe deferral) for all of them. QRTR first: without it qcom_q6v5_pas's
+# probe fails ("failed to initialize qmi handle", sysmon), and twice in Android the retry that
+# booted the ADSP afterwards reset the phone (19 Dec); with qrtr loaded first the ADSP boots on
+# the first probe, as it always has in the Linux shell.
 for m in qrtr qrtr-smd qcom_q6v5_pas apr q6core q6afe q6afe-dai q6asm q6asm-dai q6adm q6routing \
-	snd-soc-tas2552 snd-soc-msm8994; do
+	clk-spmi-pmic-div slimbus regmap-slimbus slim-qcom-ngd-ctrl \
+	snd-soc-wcd9330 snd-soc-tas2552 snd-soc-msm8994; do
 	/vendor/bin/modprobe -d /vendor/lib/modules $m || log "modprobe $m failed: $?"
 done
 
@@ -60,8 +62,24 @@ if ! grep -q "Lumia" /proc/asound/cards 2>/dev/null; then
 fi
 C=$(grep -m1 "Lumia" /proc/asound/cards | cut -c1-3 | tr -d ' ')
 for n in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/snd/controlC$C ] && break; sleep 0.2; done
-/vendor/bin/tinymix -D $C "QUAT_MI2S_RX Audio Mixer MultiMedia1" 1 || log "route failed"
-/vendor/bin/tinymix -D $C "Speaker Driver Playback Volume" 8 || log "gain failed"
+# Safe defaults before the audio HAL opens the UCM2 profile (also usable directly with tinyplay/tinycap)
+/vendor/bin/tinymix -D $C "QUAT_MI2S_RX Audio Mixer MultiMedia1" 1 || log "spk route failed"
+/vendor/bin/tinymix -D $C "Speaker Driver Playback Volume" 8 || log "spk gain failed"
+/vendor/bin/tinymix -D $C "SLIMBUS_0_RX Audio Mixer MultiMedia2" 1 || log "wcd rx route failed"
+/vendor/bin/tinymix -D $C "MultiMedia3 Mixer SLIMBUS_0_TX" 1 || log "wcd tx route failed"
+/vendor/bin/tinymix -D $C "RX1 Digital Volume" 84 || true
+/vendor/bin/tinymix -D $C "RX2 Digital Volume" 84 || true
+/vendor/bin/tinymix -D $C "EAR PA Gain" 5 || true
+/vendor/bin/tinymix -D $C "HPHL Volume" 14 || true
+/vendor/bin/tinymix -D $C "HPHR Volume" 14 || true
+/vendor/bin/tinymix -D $C "DEC1 MUX" DMIC1 || true
+/vendor/bin/tinymix -D $C "DEC3 MUX" DMIC3 || true
+/vendor/bin/tinymix -D $C "DEC1 Volume" 104 || true
+/vendor/bin/tinymix -D $C "DEC3 Volume" 104 || true
+/vendor/bin/tinymix -D $C "SLIM TX1 MUX" DEC1 || true
+/vendor/bin/tinymix -D $C "SLIM TX3 MUX" DEC3 || true
+/vendor/bin/tinymix -D $C "AIF1_CAP Mixer SLIM TX1" 1 || true
+/vendor/bin/tinymix -D $C "AIF1_CAP Mixer SLIM TX3" 1 || true
 log "card $C up at $(cut -d' ' -f1 /proc/uptime) s; audio HAL $(getprop init.svc.vendor.audio-hal-aidl)"
 
 # The HAL looks for its cards when it starts and waits 30 s for them: when it started more than

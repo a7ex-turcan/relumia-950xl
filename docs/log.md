@@ -3242,3 +3242,37 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - Launched LineageOS **Aperture** (`org.lineageos.aperture`): opened IMX230 on first try (`configured stream 0: 1280x960 fmt=0x23`, `stream 1: 2560x1920 fmt=0x21`, `IMX230 streaming started (2672x2008 pRCC)`).
   - Long-pressed Aperture's flash button to enable Torch mode → live viewfinder illuminated cleanly with neutral Gray-World AWB + AE; tapped shutter → captured real portrait-rotated `1920×2560` JPEG (`1.64 MB`, `captured JPEG 2560x1920 (1642278 B, orient=90)`), visually verified clean and artifact-free, then deleted test photos/screenshots.
   - Closed Aperture → `camera session closed`, `torch=0`, `Torch status changed for cameraId=0, newStatus=1` (Quick Settings Flashlight restored).
+
+### 22 Dec 2026, 18:10–20:35: WCD9330 SLIMbus Audio Codec (`#14`), Native Android UCM2 Audio, `0203` USB Metadata, & Cold-Start Camera Video Recording (`#16`, Android `#35`, `super` `dd3f8095…`)
+
+- **WCD9330 (TomTom) SLIMbus codec bring-up (shell `#151`, *Live*):**
+  - Audited and rebased `vendor/wt-wcd9330` (`0407-asoc-codecs-add-wcd9330-driver.patch`, `0408-clk-qcom-spmi-pmic-div-avoid-rpm-div-clk-name-collision.patch`, `0401` SLIMbus DAI channel-map/MCLK support, `cityman-audio.dtsi`, and `0203` `usb/current_max` + `voltage_max` properties).
+  - Parsed Microsoft's W10M ACDB calibration files (`{Codec,Handset,Speaker,Headset}_cal_8994.acdb`) confirming exact 950 XL topology: `EAR` (`RX1`), `HPHL`/`HPHR` (`RX1`/`RX2`), 3.5 mm headset mic on `ADC2` (2.7 V `MICBIAS2`), and 4 built-in HAAC digital MEMS microphones (`DMIC1..4`, plus `DMIC5` in quad mode, 1.8 V `MICBIAS1/3/4`).
+  - Isolated and fixed 6 driver/DT bugs on live hardware (`#151`):
+    1. `cityman-audio.dtsi`: switched `wcd9330_mclk_pin` (PM8994 GPIO15) from `output-low;` to `input-disable; output-enable;` (matching Windows ACPI `0x14` digital output).
+    2. `0407` `wcd9330_mclk_enable()`: set `TOMTOM_CDC_CLK_OTHR_CTL` (`0x30C`) bit 2 (`CDC_CONN` routing clock) alongside bit 0.
+    3. `0407` `wcd9330_snd_controls[]`: changed `SOC_SINGLE_SX_TLV` `min` from `-84` to `0xAC` (`172`) so Linux 6.12 `soc-ops.c` computes 8-bit mask `0xFF` (`0..124` → `-84..+40 dB`, `84 = 0 dB`).
+    4. `0407` `wcd9330_clsh_cfg_ear()` / `wcd9330_clsh_cfg_hph()`: populated the 8-byte Class-H buck voltage lookup tables (`TOMTOM_CDC_CLSH_K_ADDR`/`K_DATA`).
+    5. `0407` `wcd9330_hw_params()`: fixed mono `EAR` RX0 stall by writing per-port `BIT(idx)` into `TOMTOM_PGD_RX_MULTI_CH_0` when `RX2` is unrouted (`TOMTOM_CDC_CONN_RX2_B1_CTL & 0x0F == 0`), and clamped capture channels in `0407` + `0401` to `min(enabled, params_channels)` so both mono (`DMIC1`) and stereo (`DMIC1`+`DMIC3`) capture work seamlessly.
+    6. `0407` DAPM: added `DMIC1_IN..DMIC6_IN` `SND_SOC_DAPM_INPUT` endpoints routed to `DMIC1..6`.
+  - **Live acoustic verification (shell `#151`, *Live*):**
+    - Mono `EAR` + `RMIX1` digital loopback: bit-perfect full-scale sine (`peak = 27,978`), `EAR_STATUS = 0x88`, Class-H buck/NCP active.
+    - Earpiece (`EAR`, `SLIMBUS_0_RX`) playing `1 kHz` into phone's own HAAC mics: `DMIC4` (top-front) **`-18.2 dBFS`, `SNR = +73.2 dB`**; `DMIC3` `+55.0 dB SNR`.
+    - Loudspeaker (`TAS2553`, `QUAT_MI2S_RX`, safe gain 8) playing `1 kHz` into HAAC mics: `DMIC3` (rear-top) **`SNR = +75.8 dB`**, `DMIC1` `+63.1 dB SNR`, `DMIC4` `+60.2 dB SNR`.
+    - Simultaneous 2-ch stereo capture (`DMIC3`+`DMIC4` @ `+18 dB`) + speaker playback: both channels **`+75.3 dB SNR`**, zero SLIMbus xruns (`stat rx=0x00 tx=0x00`).
+    - Headphones (`HPHL`/`HPHR`, stereo `SLIMBUS_0_RX`): streams cleanly with zero SLIMbus errors (`mbhc_status=0x2e` unplugged).
+- **Android UCM2 audio routing, camera video polish (`#16`), and live verification (`#35`, `super` `dd3f8095…`, *Live*):**
+  - Added native ALSA UCM2 profile (`android/device/microsoft/cityman/ucm2/{Lumia_950_XL,HiFi}.conf`) for LineageOS' mainline AIDL Audio HAL (`com.android.hardware.audio.mainline`), updated `cityman-audio.sh` and `device.mk` (keeping `vendor.audio.mainline.mixer.init=false` and TAS2553 gain capped at 8).
+  - First Android boot (`b78d1714…`) verified live HAAC stereo mic capture (6.31 s stereo WAV in LineageOS Recorder, 0 xruns; 30-frame H.264+audio MP4 in Aperture) and caught two real bugs immediately fixed in `#35`:
+    1. Mainline `q6routing` indexes `sessions[MultiMediaN - 1]` across both playback and capture, so sharing `MultiMedia1` between Speaker playback and Mic capture caused `q6adm` `-EINVAL` on Speaker playback. Added `MultiMedia3` (`dai@2`, `hw:0,2`) in `cityman-audio.dtsi` so Speaker (`hw:XL,0`), Earpiece/Headphones (`hw:XL,1`), and Mic/Headset Mic (`hw:XL,2`) each own a dedicated Q6ASM session.
+    2. First cold-start camera open overflowed `VFE0 RDI0` at `600 MHz` MIPI DDR (exceeding `CSID0`'s `266.67 MHz` 16-bit bus clock) and wrapped the 8 MiB buffer past `0xfffad000`. Updated `Imx230Camera.cpp` to switch `SRGGB12` on scaler source first and prefer `336 MHz` DDR (`menu[3]`), and added `1920×1080` stream configs, fixed FPS ranges (`{15,15}`, `{30,30}`), and requested FPS-range echoing in `Torch.cpp` / `CameraSession.cpp`. Confirmed via W10M `qccamrearsensor_primarySMIApp8994.sys` that CCI1 `0x3e` is a proprietary DCC firmware-loaded OIS/AF controller.
+  - **Closed GitHub issues `#10`** (touch, keys, single-tap-to-wake + proximity pocket guard, PMI8994 haptics verified live) and **`#17`** (Hill rear flash/torch + Quick Settings Flashlight + Aperture flash verified live).
+  - **Final deployment (`20:22–20:32`, *Live*):**
+    - `EFIESP`: `efiesp-cityman-k160-wcd9330.bin` (`2b92f9ef53fbde83f5c58cabb5e218aa8058f0b55dbcfb3afaf156727491a9e7`, `vmlinuz.efi` `198ccd4f…`, `cityman.dtb` `f48effab…`, 156 other entries byte-identical, `SbcpFlightPolicy.p7b` intact, readback OK).
+    - `XBOOTLDR`: Android `#35` (`Image` `16d218ca…`, `vmlinuz.efi` `031951a6…`, `cityman.dtb` `f48effab…`, all 5 files readback OK).
+    - `super`: `dd3f8095238be9f886dd052c75a42969ce432a134d2409c15c47a79c53326fa1` (66 MiB delta written over `b78d1714…`, full 6 GiB readback OK, `~/super-live.img` updated).
+  - **Cold-boot verification on LineageOS `#35` (`20:32`, *Live*):**
+    - `0203`: `usb/online=1`, `usb/type=USB`, `usb/current_max=500000`, `usb/voltage_max=5000000`.
+    - `MainlineAudio` UCM2: all 6 endpoints active across 3 PCMs (`Speaker` `hw:XL,0`, `Earpiece`/`Headphones`/`Headset` `hw:XL,1`, `Built-In Mic`/`Headset Mic` `hw:XL,2`). Simultaneous Speaker playback (`hw:XL,0`) + HAAC stereo mic capture (`hw:XL,2`) succeeded with **zero `q6adm` errors**.
+    - Cold-start Aperture **VIDEO** recording on the very first camera open after boot: captured clean H.264 + HAAC audio MP4 (`777,430 B`) with **zero `fda44000.iommu` SMMU faults, zero `VFE0 rdi0 overflow`, and zero `acquireFrame` timeouts**.
+    - Adaptive Brightness (`screen_brightness_mode=1`): verified live (`AutomaticBrightnessStrategy` reading `apds9930 Light`, `mAmbientLuxValid=true`, adjusting panel DCS brightness from `0.0 lux` curve floor). Temporary test captures/recordings deleted.

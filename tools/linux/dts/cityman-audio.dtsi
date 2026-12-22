@@ -35,6 +35,8 @@
 #include <dt-bindings/soc/qcom,apr.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 
 &cnss_mem {
 	compatible = "shared-dma-pool";
@@ -109,6 +111,14 @@
 							reg = <QUATERNARY_MI2S_TX>;
 							qcom,sd-lines = <0>;
 						};
+
+						dai@16 {
+							reg = <SLIMBUS_0_RX>;
+						};
+
+						dai@17 {
+							reg = <SLIMBUS_0_TX>;
+						};
 					};
 				};
 
@@ -131,6 +141,10 @@
 						dai@1 {
 							reg = <1>;
 						};
+
+						dai@2 {
+							reg = <2>;
+						};
 					};
 				};
 
@@ -145,6 +159,69 @@
 				};
 			};
 		};
+	};
+
+	/*
+	 * SLIMbus controller (ACPI SLM1 at 0xfe12f000, SPI 163) in register access mode (patch
+	 * 0400, no BAM pipes: the BAM at 0xfe104000 is ADSP-owned and resets the phone if read).
+	 * WCD9330 (TomTom) codec: interface at (0,0) (laddr 0xcc), codec at (1,0) (laddr 0xcd),
+	 * reset on TLMM gpio68, 9.6 MHz MCLK on PM8994 DIV_CLK1 (gpio15 func1), supplies from
+	 * ACPI AUDD PEP (S5 2.15 V, S4 1.8 V, L11 1.2 V).
+	 */
+	slim@fe12f000 {
+		compatible = "qcom,slim-ngd-v1.5.0";
+		reg = <0xfe12f000 0x2c000>;
+		interrupts = <GIC_SPI 163 IRQ_TYPE_LEVEL_HIGH>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ngd@1 {
+			reg = <1>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			wcd9330_ifd: codec-interface@0,0 {
+				compatible = "slim217,130";
+				reg = <0 0>;
+			};
+
+			wcd9330: codec@1,0 {
+				compatible = "slim217,130";
+				reg = <1 0>;
+				reset-gpios = <&tlmm 68 GPIO_ACTIVE_LOW>;
+				clocks = <&pm8994_clkdiv 1>;
+				clock-names = "mclk";
+				pinctrl-names = "default";
+				pinctrl-0 = <&wcd9330_mclk_pin>;
+				vdd-buck-supply = <&vreg_s5a_2p15>;
+				vdd-io-supply = <&vreg_s4a_1p8>;
+				vdd-px-supply = <&vreg_l11a_1p2>;
+				#sound-dai-cells = <1>;
+			};
+		};
+	};
+};
+
+&{/soc@0/spmi@fc4cf000/pmic@0} {
+	pm8994_clkdiv: clock-controller@5b00 {
+		compatible = "qcom,spmi-clkdiv";
+		reg = <0x5b00>;
+		#clock-cells = <1>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+		clock-names = "xo";
+		qcom,num-clkdivs = <3>;
+	};
+};
+
+&pm8994_gpios {
+	wcd9330_mclk_pin: wcd9330-mclk-state {
+		pins = "gpio15";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		bias-disable;
+		input-disable;
+		output-enable;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_HIGH>;
 	};
 };
 
@@ -201,6 +278,13 @@
 			};
 		};
 
+		mm3-dai-link {
+			link-name = "MultiMedia3";
+			cpu {
+				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+			};
+		};
+
 		speaker-dai-link {
 			link-name = "Speaker";
 			cpu {
@@ -224,6 +308,32 @@
 			};
 			codec {
 				sound-dai = <&tas2553>;
+			};
+		};
+
+		wcd-playback-dai-link {
+			link-name = "WCD9330 Playback";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_RX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9330 0>;
+			};
+		};
+
+		wcd-capture-dai-link {
+			link-name = "WCD9330 Capture";
+			cpu {
+				sound-dai = <&q6afedai SLIMBUS_0_TX>;
+			};
+			platform {
+				sound-dai = <&q6routing>;
+			};
+			codec {
+				sound-dai = <&wcd9330 1>;
 			};
 		};
 	};

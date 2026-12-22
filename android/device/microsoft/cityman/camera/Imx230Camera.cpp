@@ -246,8 +246,10 @@ bool Imx230Camera::setupMediaPipeline() {
     close(mfd);
     if (!ok) return false;
 
-    // Configure 2x2 binned 2672x2008 SRGGB12_1X12 along the sensor + CAMSS pipeline.
-    if (!setSubdevFmt(devScaler, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
+    // Configure 2672x2008 SRGGB12_1X12 along the sensor + CAMSS pipeline.
+    // Set scaler source format first so ccs switches from 10-bit to 12-bit before locking sink crop.
+    if (!setSubdevFmt(devScaler, 1, kRawW, kRawH, kMediaBusFmtSrggb12) ||
+        !setSubdevFmt(devScaler, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
         !setSubdevFmt(devScaler, 1, kRawW, kRawH, kMediaBusFmtSrggb12) ||
         !setSubdevFmt(devPhy, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
         !setSubdevFmt(devCsid, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
@@ -256,9 +258,10 @@ bool Imx230Camera::setupMediaPipeline() {
         return false;
     }
 
-    // Prefer 600 MHz DDR (menu[8]) for ~15-20 fps preview; fallback to 336 MHz (3) or 240 MHz (1).
-    if (!setCtrlPath(devScaler, kCtrlLinkFreq, 8) && !setCtrlPath(devScaler, kCtrlLinkFreq, 3)) {
-        setCtrlPath(devScaler, kCtrlLinkFreq, 1);
+    // Prefer 336 MHz DDR (menu[3]): 336 MB/s stays well within CSID0's 266.67 MHz 16-bit bus clock
+    // (600 MHz can overflow RDI0 on first cold start) while still delivering >30 fps at 2672x2008.
+    if (!setCtrlPath(devScaler, kCtrlLinkFreq, 3) && !setCtrlPath(devScaler, kCtrlLinkFreq, 1)) {
+        setCtrlPath(devScaler, kCtrlLinkFreq, 8);
     }
 
     mPixelArrayFd = open(devPixelArray.c_str(), O_RDWR);
