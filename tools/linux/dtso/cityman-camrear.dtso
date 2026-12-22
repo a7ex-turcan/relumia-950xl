@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The rear camera module powered up for its identification (#16), RAM-only test overlay: the
+ * test driver tools/phone/kmod/cam_power follows Windows' PEP sequence for ACPI \_SB.CAMS (D0):
+ * LDO23 2.85 V, LDO29 2.85 V, LDO25 1.15 V, LVS1 1.8 V, then camss_mclk0 at 9.6 MHz on GPIO 13
+ * (function 1, cam_mclk0), then 25 ms. Windows has no reset GPIO for it. Needs the CCI
+ * (cityman-cci.dtsi, shell #143+) for the sensor's I2C, on CCI master 0 (the rear flash's bus).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+
+&tlmm {
+	cityman_cam_mclk0_default: cityman-cam-mclk0-default-state {
+		pins = "gpio13";
+		function = "cam_mclk0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&{/} {
+	cityman-cam-rear {
+		compatible = "cityman,cam-power";
+		supply-names = "l23", "l29", "l25", "lvs1";
+		l23-supply = <&vreg_l23a_2p8>;
+		l29-supply = <&vreg_l29a_2p8>;
+		l25-supply = <&vreg_l25a_1p1>;
+		lvs1-supply = <&vreg_lvs1a_1p8>;
+		power-domains = <&mmcc CAMSS_TOP_GDSC>;
+		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
+			 <&mmcc CAMSS_AHB_CLK>,
+			 <&mmcc CAMSS_MCLK0_CLK>;
+		clock-names = "camss_top_ahb", "camss_ahb", "mclk";
+		assigned-clocks = <&mmcc MCLK0_CLK_SRC>;
+		assigned-clock-rates = <9600000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_cam_mclk0_default>;
+		settle-ms = <25>;
+	};
+};
