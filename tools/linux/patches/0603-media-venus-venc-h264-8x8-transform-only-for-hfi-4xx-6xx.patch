@@ -1,0 +1,46 @@
+From: relumia-950xl
+Subject: [PATCH 0603] media: venus: venc: send the H.264 8x8 transform property only to HFI 4xx/6xx
+
+venc_set_properties() sets HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8 for
+every H.264 session, but only pkt_session_set_property_4xx() packs it: the
+1xx packetizer (and the 3xx one, which falls back to it) returns -EINVAL for
+it. venc_init_session() then fails, silently, and so does every REQBUFS on
+the encoder (Live, MSM8994 HFI 1xx: EINVAL for MMAP and DMABUF, any size or
+rate control), so Android's v4l2_codec2 H.264 encoder could never start
+("Failed to create V4L2 input buffers", screenrecord: "unable to start
+codec"). Send it only to 4xx/6xx firmware.
+---
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -723,15 +723,23 @@
+ 		if (ret)
+ 			return ret;
+ 
+-		ptype = HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8;
+-		h264_transform.enable_type = 0;
+-		if (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
+-		    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
+-			h264_transform.enable_type = ctr->h264_8x8_transform;
++		/*
++		 * Only the 4xx and 6xx packetizers know this property: on
++		 * 1xx and 3xx firmware hfi_session_set_property() fails with
++		 * -EINVAL, the session init with it, and so every encoder
++		 * REQBUFS.
++		 */
++		if (IS_V4(inst->core) || IS_V6(inst->core)) {
++			ptype = HFI_PROPERTY_PARAM_VENC_H264_TRANSFORM_8X8;
++			h264_transform.enable_type = 0;
++			if (ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_HIGH ||
++			    ctr->profile.h264 == V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_HIGH)
++				h264_transform.enable_type = ctr->h264_8x8_transform;
+ 
+-		ret = hfi_session_set_property(inst, ptype, &h264_transform);
+-		if (ret)
+-			return ret;
++			ret = hfi_session_set_property(inst, ptype, &h264_transform);
++			if (ret)
++				return ret;
++		}
+ 
+ 	}
+ 

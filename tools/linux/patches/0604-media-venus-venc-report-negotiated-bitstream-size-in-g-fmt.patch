@@ -1,0 +1,29 @@
+From: relumia-950xl
+Subject: [PATCH 0604] media: venus: venc: report the negotiated bitstream size in G_FMT
+
+venc_g_fmt() runs the capture format through venc_try_fmt_common() with
+whatever sizeimage the caller passed (usually 0), so it reports the minimum
+for the frame size (1 MiB at 720p), not the size S_FMT settled on and stored
+in inst->output_buf_size. venc_queue_setup() allocates and requires
+max(minimum, output_buf_size). A client that asked S_FMT for a larger
+bitstream buffer and sizes its DMABUFs from G_FMT, as Android's v4l2_codec2
+does (2 MiB asked), then gets buffers half the plane length, and every
+capture QBUF fails ("__prepare_dmabuf: failed to attach dmabuf", -EFAULT
+from vb2_dc_attach_dmabuf()). Start G_FMT from output_buf_size.
+---
+--- a/drivers/media/platform/qcom/venus/venc.c
++++ b/drivers/media/platform/qcom/venus/venc.c
+@@ -317,6 +317,13 @@
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		pixmp->width = inst->width;
+ 		pixmp->height = inst->height;
++		/*
++		 * Report the bitstream buffer size S_FMT settled on, which is
++		 * what REQBUFS allocates and requires: recomputed from the
++		 * frame size alone it can be smaller, and a client that sizes
++		 * its DMABUFs from G_FMT then has every QBUF refused.
++		 */
++		pixmp->plane_fmt[0].sizeimage = inst->output_buf_size;
+ 		pixmp->colorspace = inst->colorspace;
+ 		pixmp->ycbcr_enc = inst->ycbcr_enc;
+ 		pixmp->quantization = inst->quantization;

@@ -1,0 +1,60 @@
+diff --git a/v4l2/V4L2Encoder.cpp b/v4l2/V4L2Encoder.cpp
+--- a/v4l2/V4L2Encoder.cpp
++++ b/v4l2/V4L2Encoder.cpp
+@@ -8,6 +8,7 @@
+ #include <v4l2_codec2/v4l2/V4L2Encoder.h>
+ 
+ #include <stdint.h>
++#include <cstring>
+ #include <optional>
+ #include <vector>
+ 
+@@ -841,10 +842,9 @@
+ 
+     size_t bufferId = buffer->bufferId();
+ 
+-    std::vector<int> fds;
+-    fds.push_back(bitstreamBuffer->dmabuf->handle()->data[0]);
+-    if (!std::move(*buffer).queueDMABuf(fds)) {
+-        ALOGE("Failed to queue output buffer using QueueDMABuf");
++    // MMAP (see createOutputBuffers()): the block waits in mOutputBuffers for the copy.
++    if (!std::move(*buffer).queueMMap()) {
++        ALOGE("Failed to queue output buffer using QueueMMap");
+         onError();
+         return false;
+     }
+@@ -940,6 +940,17 @@
+     std::unique_ptr<BitstreamBuffer> bitstreamBuffer =
+             std::move(mOutputBuffers[buffer->bufferId()]);
+     if (encodedDataSize > 0) {
++        // Copy the frame out of the driver's MMAP buffer into its block.
++        const uint8_t* src = static_cast<const uint8_t*>(buffer->getPlaneMapping(0));
++        C2WriteView writeView = bitstreamBuffer->dmabuf->map().get();
++        if (!src || writeView.error() != C2_OK || writeView.capacity() < encodedDataSize) {
++            ALOGE("Failed to copy %zu bytes of bitstream into the output block", encodedDataSize);
++            onError();
++            return false;
++        }
++        memcpy(writeView.data(), src + buffer->getPlaneDataOffset(0), encodedDataSize);
++    }
++    if (encodedDataSize > 0) {
+         if (!mInjectParamsBeforeIDR) {
+             // No need to inject SPS or PPS before IDR frames, we can just return the buffer as-is.
+             mOutputBufferDoneCb.Run(encodedDataSize, timestamp.InMicroseconds(),
+@@ -1028,9 +1039,13 @@
+     ALOG_ASSERT(!mOutputQueue->isStreaming());
+     ALOG_ASSERT(mOutputBuffers.empty());
+ 
+-    // No memory is allocated here, we just generate a list of buffers on the output queue, which
+-    // will hold memory handles to the real buffers.
+-    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_DMABUF) <
++    // The driver allocates the bitstream buffers (MMAP), and dequeueOutputBuffer() copies each
++    // encoded frame into the block fetched for it. Venus on HFI 1.x firmware (MSM8994) runs the
++    // encoder's bitstream buffers in static mode: it registers them with the firmware once, at
++    // STREAMON, from the buffers the driver already knows, so a DMABUF first queued after STREAMON
++    // (or a new DMABUF in a known slot) reaches the firmware unregistered and it dies
++    // (Err_Fatal in vbuffer.c). MMAP buffers exist from REQBUFS on and never change.
++    if (mOutputQueue->allocateBuffers(kOutputBufferCount, V4L2_MEMORY_MMAP) <
+         kOutputBufferCount) {
+         ALOGE("Failed to create V4L2 output buffers.");
+         return false;
