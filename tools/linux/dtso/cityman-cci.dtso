@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The camera's I2C controller (CCI) for a first look at what sits on its two buses (#16, #17),
+ * as an overlay applied in the running shell (tools/phone/kmod/dtov), RAM-only.
+ *
+ * From ACPI's CAMP (QCOM245E, Windows' camera platform device): registers 0xfda0c000 (0x4000),
+ * GSI 0x52 (SPI 50). Its PEP power-up: the CAMSS_TOP footswitch, LDO2 at 1.25 V (the CSI PHYs,
+ * already on for the DSI), camss_top_ahb, camss_ahb, cci_ahb, csi0_ahb and cci clocks, LVS1
+ * at 1.8 V (the cameras' IO rail: CAMS, CAMF and CAMT vote it too), GPIOs 17-20 in function 1
+ * (cci_i2c0, cci_i2c1) and 21 (cci_timer0, left alone here).
+ *
+ * Windows' rear flash driver (qcFlash, qccamflash8994.sys, ACPI FLSH with no resources of its
+ * own) looks for its flash IC on this bus at 0x60 and 0x50.
+ *
+ * The CCI timings are msm8974's (19.2 MHz, "qcom,msm8974-cci"), as in downstream's msm8994
+ * camera DT; buses at 100 kHz for a first look. LVS1 is held on by tools/phone/kmod/reg_hold
+ * (a regulator-fixed with it as vin-supply and regulator-always-on left it off, 22 Dec).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&{/} {
+	cityman-cam-vio {
+		compatible = "cityman,reg-hold";
+		vdd-supply = <&vreg_lvs1a_1p8>;
+	};
+};
+
+&tlmm {
+	cityman_cci0_default: cityman-cci0-default-state {
+		pins = "gpio17", "gpio18";
+		function = "cci_i2c0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cityman_cci1_default: cityman-cci1-default-state {
+		pins = "gpio19", "gpio20";
+		function = "cci_i2c1";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&soc {
+	cityman_cci: cci@fda0c000 {
+		compatible = "qcom,msm8974-cci";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		reg = <0xfda0c000 0x4000>;
+		interrupts = <GIC_SPI 50 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&mmcc CAMSS_TOP_GDSC>;
+		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
+			 <&mmcc CAMSS_CCI_CCI_AHB_CLK>,
+			 <&mmcc CAMSS_CCI_CCI_CLK>,
+			 <&mmcc CAMSS_AHB_CLK>;
+		clock-names = "camss_top_ahb", "cci_ahb", "cci", "camss_ahb";
+		assigned-clocks = <&mmcc CCI_CLK_SRC>;
+		assigned-clock-rates = <19200000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_cci0_default &cityman_cci1_default>;
+
+		i2c-bus@0 {
+			reg = <0>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+
+		i2c-bus@1 {
+			reg = <1>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+		};
+	};
+};
