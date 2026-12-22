@@ -1,0 +1,53 @@
+From: relumia-950xl
+Subject: [PATCH] drm/msm/a4xx: defer interconnect bandwidth to OPP table when configured
+
+a4xx_gpu_init() sets gfx-mem and ocmem interconnect bandwidth to
+fast_rate * 8 once at probe and discards the icc_path handles, pinning
+BIMC at high clocks forever even when the GPU is runtime-suspended.
+
+Meanwhile msm_gpu / devfreq already call dev_pm_opp_set_rate() on every
+frequency change and drop to the lowest OPP on suspend. When the GPU's
+operating-points-v2 table provides opp-peak-kBps entries, let the OPP
+core manage interconnect bandwidth dynamically instead of holding a
+permanent maximum vote.
+
+diff --git a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+--- a/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
++++ b/drivers/gpu/drm/msm/adreno/a4xx_gpu.c
+@@ -757,6 +757,26 @@ static const struct adreno_gpu_funcs funcs = {
+ 	.get_timestamp = a4xx_get_timestamp,
+ };
+ 
++static bool a4xx_has_opp_bw(struct device *dev)
++{
++	struct device_node *opp_np, *child;
++	bool found = false;
++
++	opp_np = of_parse_phandle(dev->of_node, "operating-points-v2", 0);
++	if (!opp_np)
++		return false;
++
++	for_each_child_of_node(opp_np, child) {
++		if (of_property_present(child, "opp-peak-kBps")) {
++			found = true;
++			of_node_put(child);
++			break;
++		}
++	}
++	of_node_put(opp_np);
++	return found;
++}
++
+ struct msm_gpu *a4xx_gpu_init(struct drm_device *dev)
+ {
+ 	struct a4xx_gpu *a4xx_gpu = NULL;
+@@ -826,6 +846,9 @@ struct msm_gpu *a4xx_gpu_init(struct drm_device *dev)
+ 		}
+ 	}
+ 
++	if (a4xx_has_opp_bw(&pdev->dev))
++		return gpu;
++
+ 	icc_path = devm_of_icc_get(&pdev->dev, "gfx-mem");
+ 	if (IS_ERR(icc_path)) {
+ 		ret = PTR_ERR(icc_path);

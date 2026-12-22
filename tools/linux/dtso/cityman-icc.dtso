@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): MSM8994 interconnect providers + consumer links (#41).
+ * RAM-only DT overlay for initial shell bring-up before promoting to cityman-icc.dtsi.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interconnect/qcom,msm8994.h>
+#include <dt-bindings/interconnect/qcom,rpm-icc.h>
+
+&soc {
+	bimc: interconnect@fc380000 {
+		compatible = "qcom,msm8994-bimc";
+		reg = <0xfc380000 0x6a000>;
+		#interconnect-cells = <2>;
+	};
+
+	snoc: interconnect@fc460000 {
+		compatible = "qcom,msm8994-snoc";
+		reg = <0xfc460000 0x8000>;
+		#interconnect-cells = <2>;
+	};
+
+	pnoc: interconnect@fc468000 {
+		compatible = "qcom,msm8994-pnoc";
+		reg = <0xfc468000 0x4000>;
+		#interconnect-cells = <2>;
+	};
+
+	ocmemnoc: interconnect@fc470000 {
+		compatible = "qcom,msm8994-ocmemnoc";
+		reg = <0xfc470000 0x4000>;
+		#interconnect-cells = <2>;
+	};
+
+	mnoc: interconnect@fc478000 {
+		compatible = "qcom,msm8994-mnoc";
+		reg = <0xfc478000 0x4000>;
+		clocks = <&mmcc MMSS_MMSSNOC_AXI_CLK>;
+		clock-names = "bus";
+		#interconnect-cells = <2>;
+	};
+
+	cnoc: interconnect@fc480000 {
+		compatible = "qcom,msm8994-cnoc";
+		reg = <0xfc480000 0x4000>;
+		#interconnect-cells = <2>;
+	};
+};
+
+&mdss {
+	interconnects = <&mnoc MASTER_MDP_PORT0 RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>,
+			<&mnoc MASTER_MDP_PORT1 RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>,
+			<&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG &mnoc SLAVE_DISPLAY_CFG RPM_ACTIVE_TAG>;
+	interconnect-names = "mdp0-mem", "mdp1-mem", "cpu-cfg";
+};
+
+&gpu {
+	interconnects = <&bimc MASTER_GRAPHICS_3D RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>;
+	interconnect-names = "gfx-mem";
+};
+
+&gpu_opp_table {
+	opp-628000000 { opp-peak-kBps = <12421600>; };
+	opp-508000000 { opp-peak-kBps = <8274400>; };
+	opp-448000000 { opp-peak-kBps = <6200800>; };
+	opp-388000000 { opp-peak-kBps = <4357600>; };
+	opp-303000000 { opp-peak-kBps = <3666400>; };
+	opp-178000000 { opp-peak-kBps = <2380000>; };
+	opp-148000000 { opp-peak-kBps = <1580000>; };
+	opp-27000000  { opp-peak-kBps = <0>; };
+};
+
+&venus {
+	interconnects = <&mnoc MASTER_VIDEO_P0 RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>,
+			<&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG &mnoc SLAVE_VENUS_CFG RPM_ACTIVE_TAG>;
+	interconnect-names = "video-mem", "cpu-cfg";
+};

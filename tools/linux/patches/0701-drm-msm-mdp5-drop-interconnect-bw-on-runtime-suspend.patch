@@ -1,0 +1,121 @@
+From: relumia-950xl
+Subject: [PATCH] drm/msm/mdp5: drop interconnect bandwidth on runtime suspend
+
+mdp5_setup_interconnect() currently requests 6400 MB/s on mdp0-mem,
+mdp1-mem and rotator-mem once at probe and never releases it, pinning
+BIMC and MMSS-NoC at high clocks even when MDSS/MDP5 is runtime
+suspended (command-mode idle, AOD, screen off, or s2idle).
+
+Store the interconnect paths on struct mdp5_kms, disable them after
+initial setup (since MDP5 starts runtime-suspended), and toggle them
+with icc_enable() / icc_disable() in mdp5_enable() / mdp5_disable().
+
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+@@ -59,6 +59,8 @@ struct mdp5_kms {
+ 	struct clk *tbu_rt_clk;
+ 	struct clk *vsync_clk;
+ 
++	struct icc_path *icc_path[3];
++
+ 	/*
+ 	 * lock to protect access to global resources: ie., following register:
+ 	 *	- REG_MDP5_DISP_INTF_SEL
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -231,6 +231,8 @@ static const struct mdp_kms_funcs kms_funcs = {
+ 
+ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
+ {
++	int i;
++
+ 	DBG("");
+ 
+ 	mdp5_kms->enable_count--;
+@@ -243,14 +245,24 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
+ 	clk_disable_unprepare(mdp5_kms->core_clk);
+ 	clk_disable_unprepare(mdp5_kms->lut_clk);
+ 
++	for (i = 0; i < ARRAY_SIZE(mdp5_kms->icc_path); i++)
++		if (mdp5_kms->icc_path[i])
++			icc_disable(mdp5_kms->icc_path[i]);
++
+ 	return 0;
+ }
+ 
+ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+ {
++	int i;
++
+ 	DBG("");
+ 
+ 	mdp5_kms->enable_count++;
++
++	for (i = 0; i < ARRAY_SIZE(mdp5_kms->icc_path); i++)
++		if (mdp5_kms->icc_path[i])
++			icc_enable(mdp5_kms->icc_path[i]);
+ 
+ 	clk_prepare_enable(mdp5_kms->ahb_clk);
+ 	clk_prepare_enable(mdp5_kms->axi_clk);
+@@ -602,10 +613,18 @@ static int modeset_init(struct mdp5_kms *mdp5_kms)
+ 
+ static void mdp5_destroy(struct mdp5_kms *mdp5_kms)
+ {
++	int i;
++
+ 	if (mdp5_kms->rpm_enabled)
+ 		pm_runtime_disable(&mdp5_kms->pdev->dev);
+ 
+ 	drm_atomic_private_obj_fini(&mdp5_kms->glob_state);
++
++	for (i = 0; i < ARRAY_SIZE(mdp5_kms->icc_path); i++) {
++		if (mdp5_kms->icc_path[i])
++			icc_put(mdp5_kms->icc_path[i]);
++		mdp5_kms->icc_path[i] = NULL;
++	}
+ }
+ 
+ static int construct_pipes(struct mdp5_kms *mdp5_kms, int cnt,
+@@ -814,7 +833,8 @@ fail:
+ 	return ret;
+ }
+ 
+-static int mdp5_setup_interconnect(struct platform_device *pdev)
++static int mdp5_setup_interconnect(struct platform_device *pdev,
++				   struct mdp5_kms *mdp5_kms)
+ {
+ 	struct icc_path *path0 = msm_icc_get(&pdev->dev, "mdp0-mem");
+ 	struct icc_path *path1 = msm_icc_get(&pdev->dev, "mdp1-mem");
+@@ -835,11 +855,19 @@ static int mdp5_setup_interconnect(struct platform_device *pdev)
+ 	}
+ 
+ 	icc_set_bw(path0, 0, MBps_to_icc(6400));
++	icc_disable(path0);
++	mdp5_kms->icc_path[0] = path0;
+ 
+-	if (!IS_ERR_OR_NULL(path1))
++	if (!IS_ERR_OR_NULL(path1)) {
+ 		icc_set_bw(path1, 0, MBps_to_icc(6400));
+-	if (!IS_ERR_OR_NULL(path_rot))
++		icc_disable(path1);
++		mdp5_kms->icc_path[1] = path1;
++	}
++	if (!IS_ERR_OR_NULL(path_rot)) {
+ 		icc_set_bw(path_rot, 0, MBps_to_icc(6400));
++		icc_disable(path_rot);
++		mdp5_kms->icc_path[2] = path_rot;
++	}
+ 
+ 	return 0;
+ }
+@@ -858,7 +888,7 @@ static int mdp5_dev_probe(struct platform_device *pdev)
+ 	if (!mdp5_kms)
+ 		return -ENOMEM;
+ 
+-	ret = mdp5_setup_interconnect(pdev);
++	ret = mdp5_setup_interconnect(pdev, mdp5_kms);
+ 	if (ret)
+ 		return ret;
+ 
