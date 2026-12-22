@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The rear flash IC (Microsoft's "Hill") on the CCI's master 0 (#17), for tools/phone/kmod/hill_led,
+ * RAM-only: applied with dtov after cityman-cci.dtso (without loading reg_hold: the driver holds
+ * LVS1 itself, only while the torch is on).
+ */
+/dts-v1/;
+/plugin/;
+
+&{/soc@0/cci@fda0c000/i2c-bus@0} {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	flash-led@30 {
+		compatible = "microsoft,hill";
+		reg = <0x30>;
+		vio-supply = <&vreg_lvs1a_1p8>;
+	};
+};
