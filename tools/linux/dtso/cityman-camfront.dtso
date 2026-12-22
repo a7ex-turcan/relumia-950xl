@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * The front camera module powered up for its identification (#16), RAM-only test overlay for
+ * tools/phone/kmod/cam_power, after Windows' PEP for ACPI \_SB.CAMF (D0): LDO17 2.8 V, LVS1
+ * 1.8 V, the CSI2 clocks, camss_mclk2 at 9.6 MHz on GPIO 15 (function 1, cam_mclk2), then GPIO
+ * 104 high (a GPIO, output), 3 ms. Off (D3): GPIO 104 low, then GPIO 15. Needs the CCI
+ * (cityman-cci.dtsi, shell #143+).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/gpio/gpio.h>
+
+&tlmm {
+	cityman_cam_mclk2_default: cityman-cam-mclk2-default-state {
+		pins = "gpio15";
+		function = "cam_mclk2";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&{/} {
+	cityman-cam-front {
+		compatible = "cityman,cam-power";
+		supply-names = "l17", "lvs1";
+		l17-supply = <&vreg_l17a_2p7>;
+		lvs1-supply = <&vreg_lvs1a_1p8>;
+		power-domains = <&mmcc CAMSS_TOP_GDSC>;
+		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
+			 <&mmcc CAMSS_AHB_CLK>,
+			 <&mmcc CAMSS_MCLK2_CLK>;
+		clock-names = "camss_top_ahb", "camss_ahb", "mclk";
+		assigned-clocks = <&mmcc MCLK2_CLK_SRC>;
+		assigned-clock-rates = <9600000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_cam_mclk2_default>;
+		enable-gpios = <&tlmm 104 GPIO_ACTIVE_HIGH>;
+		settle-ms = <10>;
+	};
+};

@@ -3,7 +3,9 @@
 # Pushed to /tmp/t: this script; to /tmp/t/mod: dtov.ko, i2c-qcom-cci.ko, cam_power.ko
 # (tools/phone/kmod/cam_power); to /lib/firmware/cityman: cityman-symbols.dtbo and the module's
 # overlay (cityman-camrear.dtbo). Needs a shell kernel with the CCI in its DT (#143+).
-#   sh cam-probe.sh [camrear]   power the module up, scan both CCI masters with pure reads (no
+#   sh cam-probe.sh [camrear [camfront ...]]
+#                               power the modules up (in that order; the front camera's ACPI
+#                               device depends on the rear one's), scan both CCI masters with pure reads (no
 #                               register pointer write), read the SMIA/CCS identification registers
 #                               of every address not known before, power it down, unload everything
 # The CCI's pull-ups are on LVS1, so nothing answers before the module's supplies are up: the
@@ -11,7 +13,7 @@
 # an unknown 0x3e on master 1. Pure reads only for the scan: a 16-bit register pointer written to
 # an 8-bit device (the Hill flash) would write its register 0, so only new addresses get the 16-bit
 # pointer writes of the identification reads.
-OV=${1:-camrear}
+OVS=${*:-camrear}
 M=/tmp/t/mod
 cur() { echo $(( $(cat /sys/class/power_supply/battery/current_now) / 1000 )); }
 scan() {	# scan <bus>: the 7-bit addresses that ACK a one-byte read
@@ -31,7 +33,9 @@ KNOWN="0x30 0x3e"
 echo "current before: $(cur) mA"
 grep -q '^dtov ' /proc/modules || insmod $M/dtov.ko
 echo cityman/cityman-symbols.dtbo > /sys/module/dtov/parameters/apply 2>/dev/null
-echo cityman/cityman-$OV.dtbo > /sys/module/dtov/parameters/apply || exit 1
+for OV in $OVS; do
+	echo cityman/cityman-$OV.dtbo > /sys/module/dtov/parameters/apply || exit 1
+done
 insmod $M/cam_power.ko
 sleep 1
 dmesg | grep cam-power | tail -8
