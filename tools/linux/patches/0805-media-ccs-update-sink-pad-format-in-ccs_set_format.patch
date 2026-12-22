@@ -1,0 +1,51 @@
+From: relumia-950xl
+Subject: [PATCH] media: ccs: update sink pad format in ccs_set_format() and avoid fw fallback stall
+
+In Linux 6.12, ccs_set_format() clamps and propagates the sink pad's crop
+rectangle, but never writes the updated format back into
+v4l2_subdev_state_get_format(sd_state, ssd->sink_pad). Consequently,
+the scaler subdev's sink pad stays permanently at the native sensor size
+set by ccs_init_state() (e.g. 5344x4016 on Sony IMX230), and enabling
+2x2 hardware binning on the binner subdev (2672x2008 source pad) always
+fails v4l2_subdev_link_validate() with -EPIPE (-32) at STREAMON.
+
+Also use request_firmware_direct() for optional CCS static-data firmware
+files so probing an un-quirked sensor does not stall module loading for
+60 seconds waiting on the Android ueventd sysfs firmware fallback.
+
+---
+ drivers/media/i2c/ccs/ccs-core.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/ccs/ccs-core.c b/drivers/media/i2c/ccs/ccs-core.c
+--- a/drivers/media/i2c/ccs/ccs-core.c
++++ b/drivers/media/i2c/ccs/ccs-core.c
+@@ -2222,6 +2222,8 @@ static int ccs_set_format(struct v4l2_subdev *subdev,
+ 		      CCS_LIM(sensor, MIN_Y_OUTPUT_SIZE),
+ 		      CCS_LIM(sensor, MAX_Y_OUTPUT_SIZE));
+ 
++	*v4l2_subdev_state_get_format(sd_state, ssd->sink_pad) = fmt->format;
++
+ 	ccs_get_crop_compose(subdev, sd_state, crops, NULL);
+ 
+ 	crops[ssd->sink_pad]->left = 0;
+@@ -3343,7 +3345,7 @@ static int ccs_probe(struct i2c_client *client)
+ 		goto out_power_off;
+ 	}
+ 
+-	rval = request_firmware(&fw, filename, &client->dev);
++	rval = request_firmware_direct(&fw, filename, &client->dev);
+ 	if (!rval) {
+ 		ccs_data_parse(&sensor->sdata, fw->data, fw->size, &client->dev,
+ 			       true);
+@@ -3359,7 +3361,7 @@ static int ccs_probe(struct i2c_client *client)
+ 			goto out_release_sdata;
+ 		}
+ 
+-		rval = request_firmware(&fw, filename, &client->dev);
++		rval = request_firmware_direct(&fw, filename, &client->dev);
+ 		if (!rval) {
+ 			ccs_data_parse(&sensor->mdata, fw->data, fw->size,
+ 				       &client->dev, true);
+-- 
+2.47.0

@@ -41,7 +41,7 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
  obj-$(CONFIG_SND_SOC_WCD934X)	+= snd-soc-wcd934x.o
 --- /dev/null
 +++ b/sound/soc/codecs/wcd9330.c
-@@ -0,0 +1,1788 @@
+@@ -0,0 +1,1802 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm WCD9330 (TomTom) audio codec driver over SLIMbus (#14).
@@ -66,6 +66,7 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +#include <linux/slab.h>
 +#include <linux/slimbus.h>
 +#include <linux/workqueue.h>
++#include <sound/jack.h>
 +#include <sound/pcm.h>
 +#include <sound/pcm_params.h>
 +#include <sound/soc.h>
@@ -281,6 +282,7 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	struct regmap *ifc_regmap;
 +	struct gpio_desc *reset_gpio;
 +	struct clk *mclk;
++	struct snd_soc_jack *jack;
 +	bool registered;
 +	bool up;
 +	bool ifc_up;
@@ -1561,7 +1563,19 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	},
 +};
 +
++static int wcd9330_set_jack(struct snd_soc_component *comp,
++			    struct snd_soc_jack *jack, void *data)
++{
++	struct wcd9330_priv *wcd = snd_soc_component_get_drvdata(comp);
++
++	wcd->jack = jack;
++	if (jack)
++		snd_soc_jack_report(jack, 0, SND_JACK_HEADSET);
++	return 0;
++}
++
 +static const struct snd_soc_component_driver wcd9330_component_drv = {
++	.set_jack = wcd9330_set_jack,
 +	.controls = wcd9330_snd_controls,
 +	.num_controls = ARRAY_SIZE(wcd9330_snd_controls),
 +	.dapm_widgets = wcd9330_dapm_widgets,

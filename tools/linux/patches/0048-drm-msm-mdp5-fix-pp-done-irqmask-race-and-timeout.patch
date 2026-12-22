@@ -1,0 +1,36 @@
+From: relumia-950xl
+Subject: [PATCH 0048] drm/msm/mdp5: set pp_done irqmask before enable and raise timeout (#35)
+
+In mdp5_crtc_atomic_enable(), mdp_irq_register() is called for err and
+pp_done before atomic_flush() updates mdp5_crtc->{err,pp_done,vblank}.irqmask
+from mdp5_cstate. On the first enable (or if the layer mixer changes),
+pp_done is registered with a stale/zero irqmask until the next flush.
+
+In addition, 50 ms (~3 frames) in mdp5_crtc_wait_for_pp_done() is tight
+for bonded command-mode DSI when DCS backlight/control transfers or
+atomic modesets briefly delay the tear-check TE window. Match DPU1's
+200 ms kickoff timeout so transient command-mode waits do not log
+spurious "pp done time out, lm=2" warnings.
+---
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+@@ -570,6 +570,10 @@
+ 
+ 	mdp5_crtc_mode_set_nofb(crtc);
+ 
++	mdp5_crtc->vblank.irqmask = mdp5_cstate->vblank_irqmask;
++	mdp5_crtc->err.irqmask = mdp5_cstate->err_irqmask;
++	mdp5_crtc->pp_done.irqmask = mdp5_cstate->pp_done_irqmask;
++
+ 	mdp_irq_register(&mdp5_kms->base, &mdp5_crtc->err);
+ 
+ 	if (mdp5_cstate->cmd_mode)
+@@ -1225,7 +1229,7 @@
+ 	int ret;
+ 
+ 	ret = wait_for_completion_timeout(&mdp5_crtc->pp_completion,
+-						msecs_to_jiffies(50));
++						msecs_to_jiffies(200));
+ 	if (ret == 0)
+ 		dev_warn_ratelimited(dev->dev, "pp done time out, lm=%d\n",
+ 				     mdp5_cstate->pipeline.mixer->lm);

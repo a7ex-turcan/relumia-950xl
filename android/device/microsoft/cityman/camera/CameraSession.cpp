@@ -506,11 +506,18 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     };
 
     const uint8_t aeMode = getU8Setting(reqSettings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
-    const uint8_t aeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
+    const uint8_t aeLock = getU8Setting(reqSettings, ANDROID_CONTROL_AE_LOCK, ANDROID_CONTROL_AE_LOCK_OFF);
+    const int32_t aeComp = getI32Setting(reqSettings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
+    const uint8_t aeState = (aeLock == ANDROID_CONTROL_AE_LOCK_ON)
+                                    ? ANDROID_CONTROL_AE_STATE_LOCKED
+                                    : ANDROID_CONTROL_AE_STATE_CONVERGED;
     const uint8_t afMode = ANDROID_CONTROL_AF_MODE_OFF;
     const uint8_t afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
     const uint8_t awbMode = getU8Setting(reqSettings, ANDROID_CONTROL_AWB_MODE, ANDROID_CONTROL_AWB_MODE_AUTO);
-    const uint8_t awbState = ANDROID_CONTROL_AWB_STATE_CONVERGED;
+    const uint8_t awbLock = getU8Setting(reqSettings, ANDROID_CONTROL_AWB_LOCK, ANDROID_CONTROL_AWB_LOCK_OFF);
+    const uint8_t awbState = (awbLock == ANDROID_CONTROL_AWB_LOCK_ON)
+                                     ? ANDROID_CONTROL_AWB_STATE_LOCKED
+                                     : ANDROID_CONTROL_AWB_STATE_CONVERGED;
     const uint8_t ctrlMode = ANDROID_CONTROL_MODE_AUTO;
     const uint8_t flashMode = getU8Setting(reqSettings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
     const uint8_t lensState = ANDROID_LENS_STATE_STATIONARY;
@@ -538,11 +545,14 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_SENSOR_EXPOSURE_TIME, &expNs, 1);
     add(ANDROID_SENSOR_SENSITIVITY, &iso, 1);
     add(ANDROID_CONTROL_MODE, &ctrlMode, 1);
+    add(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
+    add(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
     add(ANDROID_CONTROL_AE_MODE, &aeMode, 1);
     add(ANDROID_CONTROL_AE_STATE, &aeState, 1);
     add(ANDROID_CONTROL_AE_TARGET_FPS_RANGE, fpsRange, 2);
     add(ANDROID_CONTROL_AF_MODE, &afMode, 1);
     add(ANDROID_CONTROL_AF_STATE, &afState, 1);
+    add(ANDROID_CONTROL_AWB_LOCK, &awbLock, 1);
     add(ANDROID_CONTROL_AWB_MODE, &awbMode, 1);
     add(ANDROID_CONTROL_AWB_STATE, &awbState, 1);
     add(ANDROID_FLASH_MODE, &flashMode, 1);
@@ -560,10 +570,15 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
 }
 
 void CameraSession::processOne(PendingRequest& req) {
-    // Handle flash/torch requested by the capture request.
+    // Handle flash/torch requested by the capture request (including precapture flash).
     const uint8_t flashMode = getU8Setting(req.settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
+    const uint8_t aeMode = getU8Setting(req.settings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
+    const uint8_t precap = getU8Setting(req.settings, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+                                        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
     const bool wantTorch =
-            (flashMode == ANDROID_FLASH_MODE_TORCH || flashMode == ANDROID_FLASH_MODE_SINGLE);
+            (flashMode == ANDROID_FLASH_MODE_TORCH || flashMode == ANDROID_FLASH_MODE_SINGLE ||
+             (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH &&
+              precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START));
     if (wantTorch != mTorchActive) {
         mProvider->setFlashHardware(wantTorch);
         mTorchActive = wantTorch;
@@ -579,8 +594,13 @@ void CameraSession::processOne(PendingRequest& req) {
         return;
     }
 
-    // Update AE & AWB smoothly from the live raw frame.
-    mCamera.update3A(raw, rawBytes);
+    // Update AE & AWB smoothly from the live raw frame, honoring EV comp and AE/AWB locks.
+    const int32_t aeComp = getI32Setting(req.settings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
+    const bool aeLock = (getU8Setting(req.settings, ANDROID_CONTROL_AE_LOCK,
+                                      ANDROID_CONTROL_AE_LOCK_OFF) == ANDROID_CONTROL_AE_LOCK_ON);
+    const bool awbLock = (getU8Setting(req.settings, ANDROID_CONTROL_AWB_LOCK,
+                                       ANDROID_CONTROL_AWB_LOCK_OFF) == ANDROID_CONTROL_AWB_LOCK_ON);
+    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock);
 
     // Send SHUTTER notify first (required by Camera3 spec).
     NotifyMsg shutterMsg;

@@ -109,7 +109,8 @@ PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/ucm2/HiFi.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/HiFi.conf
 
 PRODUCT_VENDOR_PROPERTIES += \
-    vendor.audio.mainline.mixer.init=false
+    vendor.audio.mainline.mixer.init=false \
+    vendor.audio.mainline.latency_ms=40
 
 # Sensors on IIO (Live, #13): accelerometer and gyroscope (ICM-20x4x), magnetometer,
 # barometer, light and proximity

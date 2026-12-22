@@ -153,18 +153,18 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding, std::size(antibanding));
     const int32_t fpsRanges[] = {10, 30, 15, 30, 15, 15, 30, 30};
     add(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fpsRanges, std::size(fpsRanges));
-    const int32_t aeCompRange[] = {0, 0};
+    const int32_t aeCompRange[] = {-6, 6};
     add(ANDROID_CONTROL_AE_COMPENSATION_RANGE, aeCompRange, 2);
-    const camera_metadata_rational_t aeCompStep = {1, 1};
+    const camera_metadata_rational_t aeCompStep = {1, 3};
     add(ANDROID_CONTROL_AE_COMPENSATION_STEP, &aeCompStep, 1);
-    const uint8_t aeLockAvail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_FALSE;
+    const uint8_t aeLockAvail = ANDROID_CONTROL_AE_LOCK_AVAILABLE_TRUE;
     add(ANDROID_CONTROL_AE_LOCK_AVAILABLE, &aeLockAvail, 1);
 
     const uint8_t afModes[] = {ANDROID_CONTROL_AF_MODE_OFF};
     add(ANDROID_CONTROL_AF_AVAILABLE_MODES, afModes, 1);
     const uint8_t awbModes[] = {ANDROID_CONTROL_AWB_MODE_OFF, ANDROID_CONTROL_AWB_MODE_AUTO};
     add(ANDROID_CONTROL_AWB_AVAILABLE_MODES, awbModes, std::size(awbModes));
-    const uint8_t awbLockAvail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_FALSE;
+    const uint8_t awbLockAvail = ANDROID_CONTROL_AWB_LOCK_AVAILABLE_TRUE;
     add(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvail, 1);
     const uint8_t effects[] = {ANDROID_CONTROL_EFFECT_MODE_OFF};
     add(ANDROID_CONTROL_AVAILABLE_EFFECTS, effects, 1);
@@ -216,11 +216,14 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_REQUEST_AVAILABLE_REQUEST_KEYS, reqKeys, std::size(reqKeys));
 
     const int32_t resKeys[] = {
+            ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION,
+            ANDROID_CONTROL_AE_LOCK,
             ANDROID_CONTROL_AE_MODE,
             ANDROID_CONTROL_AE_STATE,
             ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
             ANDROID_CONTROL_AF_MODE,
             ANDROID_CONTROL_AF_STATE,
+            ANDROID_CONTROL_AWB_LOCK,
             ANDROID_CONTROL_AWB_MODE,
             ANDROID_CONTROL_AWB_STATE,
             ANDROID_CONTROL_MODE,

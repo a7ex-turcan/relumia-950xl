@@ -55,4 +55,7 @@
          when the screen goes off (single tap by default; persist.vendor.cityman.tap_to_wake=double
          for firmware double tap). Pocket guard is enabled in CitymanLineageOverlay. -->
     <bool name="config_supportDoubleTapWake">true</bool>
+
+    <!-- 3.5 mm audio jack detection via Linux input SW_HEADPHONE_INSERT / SW_MICROPHONE_INSERT (#14) -->
+    <bool name="config_useDevInputEventForAudioJack">true</bool>
 </resources>

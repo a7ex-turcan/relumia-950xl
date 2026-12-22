@@ -17,12 +17,23 @@ values back and reconnecting the gadget brought it back at once.
 
 Do what gcc-sm8250 and others do for their USB GDSCs: PWRSTS_RET_ON, which
 gdsc_disable() leaves on (the hardware enters retention only when its parent
-domain goes to a low-power state).
+domain goes to a low-power state). Also mark gcc_usb30_master_clk with
+BRANCH_HALT_SKIP (#26): with the GDSC retained and the dead HS-PHY preventing
+L2 entry, the USB controller keeps its AXI branch clocked in suspend, which
+otherwise triggers a 40-line clk_branch_toggle WARN on every suspend.
 
 diff -ur a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
 --- a/drivers/clk/qcom/gcc-msm8994.c
 +++ b/drivers/clk/qcom/gcc-msm8994.c
-@@ -2442,7 +2442,7 @@
+@@ -2201,6 +2201,7 @@
+ 
+ static struct clk_branch gcc_usb30_master_clk = {
+ 	.halt_reg = 0x03c8,
++	.halt_check = BRANCH_HALT_SKIP,
+ 	.clkr = {
+ 		.enable_reg = 0x03c8,
+ 		.enable_mask = BIT(0),
+@@ -2442,7 +2443,7 @@
  		.pd = {
  			.name = "usb30",
  		},
