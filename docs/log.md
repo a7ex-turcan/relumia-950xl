@@ -3107,3 +3107,25 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
   - **GPU (`0702`):** Adreno 430 `gltest` rendered cleanly (`DRAWN CORRECTLY`), with `mas_oxili` dynamically tracking OPP bandwidth: `148 MHz` → `1,580,000 kB/s` (`118.4 fps`), `303 MHz` → `3,666,400 kB/s` (`234.6 fps`), `628 MHz` → `12,421,600 kB/s` (`450.1 fps`), idle (`27 MHz`, suspended) → `0 kB/s`.
   - **Venus (`qcom-venus`):** loaded cleanly (`video0` dec / `video1` enc) and runtime-suspended with `0 kB/s` votes.
   - **s2idle (`09:07`):** resumed from 15 s `s2idle` and re-armed the PMIC watchdog, but SuperSpeed USB flapped (`configured`/`default`, same cable/port bounce also seen on stock `#143` at 09:04); hard-reset via Power+VolDown cleanly returned to stock Android `#31` (`adb` up at 09:15:58, `boot_completed=1`, 64 %, charge limits 2000 mA / 500 mA).
+
+### 22 Dec 2026, 09:20–09:56: MSM8994 interconnect scaling (#41) promoted to EFIESP #147 + Android #32 (`super` `0b34a792…`)
+
+- **Promotion (`vendor/wt-icc`, branch `icc-msm8994`):**
+  - Promoted `cityman-icc.dtso` → `tools/linux/dts/cityman-icc.dtsi` (6 NoC providers + `&mdss` + `&gpu` / `&gpu_opp_table` `opp-peak-kBps`) and added `&venus` `interconnects` in `tools/linux/dts/cityman-venus.dtsi` (clean alphabetical include order).
+  - Added `icc-smd-rpm` and `qnoc-msm8994` at the top of `android/device/microsoft/cityman/modules.load` (before `ocmem`, `msm`, `venus-core`) so all 6 providers register before their consumers.
+  - Added `tools/android/root/icc-state.sh` to inspect `state_synced`, consumer `runtime_status`, `mmss_mmssnoc_axi_clk`, `interconnect_summary`, and battery current as root.
+- **Builds (isolated Docker volumes + `relumia-build`):**
+  - Shell kernel **#147** (`Image` `304a0dcd…`, `vmlinuz.efi` `f27edf44…`, `cityman.dtb` `b510056e…`).
+  - Android kernel **#32** (`Image` `11b0fbf8…`, `vmlinuz.efi` `82a37ac9…`, `cityman.dtb` `b510056e…`, byte-identical DTB).
+  - LineageOS `super.img`: `0b34a792e4d3bd4c92ab04367d82d18dbd02995eee61f0f4ee3cf063043fb400` (14m25s incremental build).
+- **Pre-`#41` Android `#31` baseline (09:20, 500 mA USB input, 64 %, ~39 °C):** screen-off (doze/AOD) `−76` to `−80 mA`; screen-on idle `−130` to `−172 mA`.
+- **Deployment (09:39–09:47, shell `#143`, 64 %, 38.0 °C):**
+  - `write_block.py super` (`0b34a792…` over `51dace2f…`): 44 changed ranges, 91 MiB sent in 3 s, full 6 GiB readback matched `0b34a792…`; `super-written.sh` updated `~/super-live.img`.
+  - `xbootldr-sync.sh`: synced Android `#32` 5 files (`Image` `11b0fbf8…`, `vmlinuz.efi` `82a37ac9…`, `cityman.dtb` `b510056e…`, `ramdisk.img`, `cmdline.txt`), all 5 read back OK.
+  - Fresh live EFIESP pulled (`052397be…` = `efiesp-cityman-k143-cci.bin`), repacked via `repack-efiesp.sh --kernel` → `efiesp-cityman-k147-icc.bin` (`cd90386f62bca21717b54b6342002b81c45223eb924008755d8123c0e47e1752`; 156 other entries byte-identical, `SbcpFlightPolicy.p7b` present), written via `write_efiesp.py --expect-current 052397be…`, readback OK.
+- **Cold-boot verification of Android `#32` (09:50–09:55, *Live*):**
+  - Cooled battery from `43.2 → 40.7 °C` (`#47` guard), then `reboot.sh`: `adb` up at `09:51:35` (+89 s), `sys.boot_completed=1` at `09:52:00` (+114 s), charge limit `2000 mA` (no `#47`).
+  - `icc_smd_rpm` + `qnoc_msm8994` loaded at `post-fs`, **all 6 NoCs auto-synced (`state_synced=1`)**, zero RPM `-ENXIO` errors, zero IOMMU faults; `msm`, `ocmem`, `venus`, Wi-Fi, audio, `cityman_wdfeed`, `camera-provider-cityman` all running cleanly.
+  - **Display truly off (`doze_always_on=0`, `KEYCODE_SLEEP`):** `display-subsystem`, `gpu`, and `video-codec` all `suspended`; `mmss_mmssnoc_axi_clk` dropped `466.8 → 75 MHz`; `ocmemgx_clk` `1000 Hz`; all `mas_*`/`slv_ebi` votes `0 kB/s`; battery current flipped to **`+40` to `+54 mA` (charging on a 500 mA USB port, ~125–135 mA saved vs pre-`#41`!)**.
+  - **Note on AOD:** with `doze_always_on=1`, DRM CRTC stays enabled so `fd900000.display-subsystem` remains `active` (`6400 MB/s` / `466.8 MHz`) during AOD and static screen-on until MDP5 gains command-mode idle runtime PM.
+  - **UI + GPU + Venus hardware encode check:** 3 s `screenrecord` (720×1280 @ 8 Mbit/s) with shade swipes produced clean 1.0 MB MP4; desk camera confirmed crisp display (temp captures deleted). Left in doze, 59 %, adb up, phone lock released.

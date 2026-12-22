@@ -19,6 +19,8 @@
  */
 
 #include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/interconnect/qcom,msm8994.h>
+#include <dt-bindings/interconnect/qcom,rpm-icc.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/power/qcom-rpmpd.h>
 
@@ -75,6 +77,9 @@
 
 		iommus = <&venus_iommu 0>;
 		memory-region = <&venus_mem>;
+		interconnects = <&mnoc MASTER_VIDEO_P0 RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>,
+				<&bimc MASTER_AMPSS_M0 RPM_ACTIVE_TAG &mnoc SLAVE_VENUS_CFG RPM_ACTIVE_TAG>;
+		interconnect-names = "video-mem", "cpu-cfg";
 		operating-points-v2 = <&venus_opp_table>;
 
 		venus_opp_table: opp-table {
