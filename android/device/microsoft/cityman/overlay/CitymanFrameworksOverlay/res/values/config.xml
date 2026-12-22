@@ -15,9 +15,38 @@
     <item name="config_screenBrightnessDozeFloat" format="float" type="dimen">0.1</item>
     <!-- As on Pixels and the 830: in doze the power HAL hears "not interactive", and the system
          suspends when no suspend blocker is held. On the PC's USB it holds one (the heal script's
-         wakelock). Elsewhere a suspend turns the display off until the next wake, because msm
-         turns the panel off in suspend (the panel driver puts it back in the low-power mode at
-         resume); keeping it lit through suspend is still to do (docs/aod.md, plan step 6). -->
+         wakelock). Elsewhere the panel stays lit through the suspend in its low-power mode
+         (kernel patch 0046, docs/aod.md step 6; tried in the shell, not yet in Android's doze). -->
     <bool name="config_powerDecoupleInteractiveModeFromDisplay">true</bool>
     <bool name="config_powerDecoupleAutoSuspendModeFromDisplay">true</bool>
+
+    <!-- Adaptive brightness from the APDS-9930's lux (#13, the mainline Sensors HAL), the simple
+         lux -> backlight mapping (0-255, the panel's DCS brightness). The levels are in the
+         sensor's own lux: behind this phone's cover glass it reads far below a lux meter (Live,
+         16 Dec: 23 in the lit office, 0 in the dark, ~2000 with a flashlight on it), so the
+         office is mid-scale. The slider still moves the curve (the short-term model). -->
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer-array name="config_autoBrightnessLevels">
+        <item>1</item>
+        <item>3</item>
+        <item>8</item>
+        <item>20</item>
+        <item>50</item>
+        <item>120</item>
+        <item>300</item>
+        <item>800</item>
+        <item>2000</item>
+    </integer-array>
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>10</item>
+        <item>20</item>
+        <item>35</item>
+        <item>60</item>
+        <item>95</item>
+        <item>130</item>
+        <item>170</item>
+        <item>210</item>
+        <item>240</item>
+        <item>255</item>
+    </integer-array>
 </resources>

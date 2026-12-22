@@ -105,6 +105,17 @@ PRODUCT_PACKAGES += \
     android.hardware.sensor.light.prebuilt.xml \
     android.hardware.sensor.proximity.prebuilt.xml
 
+# The mainline Sensors HAL (TARGET_SENSORS_HAL ?= mainline) finds them through IIO; its settings:
+# IIO backend only, the proximity near level (sensors/sensors.conf). It waits for all six at
+# start (qcom-common asks for 1, up to 30 s): a sensor missing from the framework's first list
+# stays missing until a restart.
+PRODUCT_COPY_FILES += \
+    $(DEVICE_PATH)/sensors/sensors.conf:$(TARGET_COPY_OUT_VENDOR)/etc/sensors/sensors.conf
+
+PRODUCT_VENDOR_PROPERTIES += \
+    vendor.sensors.wait_for_sensors=6 \
+    vendor.sensors.wait_for_sensors_timeout_ms=10000
+
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml
 
