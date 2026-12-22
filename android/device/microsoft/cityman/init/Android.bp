@@ -48,6 +48,12 @@ sh_binary {
 }
 
 sh_binary {
+    name: "cityman-chg-watch.sh",
+    src: "cityman-chg-watch.sh",
+    vendor: true,
+}
+
+sh_binary {
     name: "cityman-audio.sh",
     src: "cityman-audio.sh",
     vendor: true,

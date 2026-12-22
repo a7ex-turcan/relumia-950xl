@@ -62,6 +62,9 @@ on post-fs
     # most watchdog.open_timeout s (the command line), so a boot stuck before this line (the module
     # load above included) resets the phone into the Linux shell
     start cityman_wdfeed
+    # The charger's USB input limit (#51, cityman-chg-watch.sh): 1200 mA on the PC's port, backed
+    # off on heat; the firmware's 500 mA is less than the phone draws with the screen on
+    start cityman_chg_watch
     # Wi-Fi (#12): the PCIe PHY is not in modules.load; cityman-wlan.sh loads it at 30 s of uptime,
     # once the QCA6174 has been off long enough to come up (see the script)
     start cityman_wlan
@@ -247,6 +250,15 @@ service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
 # Feeds the PMIC watchdog (pm8916_wdt, #46): started at post-fs, above. Not oneshot: init restarts
 # it within seconds if it dies, inside the watchdog's 60 s
 service cityman_wdfeed /vendor/bin/cityman-wdfeed
+    user root
+    group root
+    disabled
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Raises the charger's USB input limit and watches the battery (#51): started at post-fs, above.
+# Not oneshot: a restart after a stop stays stopped (debug.cityman.chg_state); at the shutdown
+# init's SIGTERM puts 500 mA back
+service cityman_chg_watch /vendor/bin/cityman-chg-watch.sh
     user root
     group root
     disabled

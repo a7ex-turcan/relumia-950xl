@@ -73,8 +73,9 @@ mkdir -p "$D/modules"
 cp "$K/Image" "$K/vmlinuz.efi" "$K/cityman.dtb" "$K/kernel.config" "$D/"
 for ko in "$K"/modules/*.ko; do
 	case "$(basename "$ko" .ko)" in
-	# our test and probe modules (tools/phone/kmod), never on Android; chg_icl writes the charger
-	chg_icl|pll_relock|gpu_probe|mdp_ats|mdss_probe|ocmem_lock|ocmem_regs|rpm_probe|smmu_probe|socver) continue ;;
+	# our test and probe modules (tools/phone/kmod), never on Android (chg_icl is: the charger's
+	# input limit, loaded by cityman-chg-watch.sh, #51)
+	pll_relock|gpu_probe|mdp_ats|mdss_probe|ocmem_lock|ocmem_regs|rpm_probe|smmu_probe|socver) continue ;;
 	# audio and modem bring-up tools: DT overlays, raw TrustZone calls, MI2S clocks, APR pings
 	dtov|lpass_share|dma_carve|mi2s_clk|q6_ping|slim_id) continue ;;
 	# the ADSP reset hunt (#44): kprobes, IMEM reads, a held CX vote
