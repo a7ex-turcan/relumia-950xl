@@ -310,6 +310,8 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
     mLastSettings.clear();
 
     out->resize(cfg.streams.size());
+    int bestYuvW = 0, bestYuvH = 0;
+    bool hasVideoEncoder = false;
     for (size_t i = 0; i < cfg.streams.size(); i++) {
         const Stream& s = cfg.streams[i];
         HalStream& hs = (*out)[i];
@@ -336,11 +338,21 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
                 LOG(ERROR) << "unsupported stream format " << static_cast<int32_t>(s.format);
                 return errStatus(Status::ILLEGAL_ARGUMENT);
         }
+        if (saved.format != PixelFormat::BLOB &&
+            static_cast<int64_t>(saved.width) * saved.height >
+                    static_cast<int64_t>(bestYuvW) * bestYuvH) {
+            bestYuvW = saved.width;
+            bestYuvH = saved.height;
+        }
+        if ((static_cast<int64_t>(s.usage) & static_cast<int64_t>(BufferUsage::VIDEO_ENCODER)) != 0) {
+            hasVideoEncoder = true;
+        }
         mStreams[s.id] = saved;
         LOG(INFO) << "configured stream " << s.id << ": " << s.width << "x" << s.height
                   << " fmt=0x" << std::hex << static_cast<int32_t>(hs.overrideFormat) << std::dec;
     }
 
+    mCamera.setPreferredPixSize(bestYuvW, bestYuvH, hasVideoEncoder);
     if (!mCamera.start()) {
         LOG(ERROR) << "failed to start IMX230 V4L2 pipeline";
         return errStatus(Status::INTERNAL_ERROR);
@@ -700,8 +712,8 @@ void CameraSession::processOne(PendingRequest& req) {
     const CropRect activeCrop = getCropRegion(req.settings);
 
     // Check whether any requested BLOB stream needs native 20 MP (5344x4016) capture.
-    const int previewSrcW = mCamera.isHwIsp() ? Imx230Camera::kPixW : Imx230Camera::kRawW;
-    const int previewSrcH = mCamera.isHwIsp() ? Imx230Camera::kPixH : Imx230Camera::kRawH;
+    const int previewSrcW = mCamera.isHwIsp() ? mCamera.pixWidth() : Imx230Camera::kRawW;
+    const int previewSrcH = mCamera.isHwIsp() ? mCamera.pixHeight() : Imx230Camera::kRawH;
     bool needFull20MP = false;
     {
         std::lock_guard<std::mutex> l(mLock);

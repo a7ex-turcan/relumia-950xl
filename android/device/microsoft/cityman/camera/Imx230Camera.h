@@ -57,6 +57,11 @@ class Imx230Camera {
     Imx230Camera();
     ~Imx230Camera();
 
+    // Selects preferred VFE 4.6 HW PIX output size & OIS mode (Photo 4:3 vs Video 16:9).
+    void setPreferredPixSize(int w, int h, bool videoMode);
+    int pixWidth() const { return mPixW; }
+    int pixHeight() const { return mPixH; }
+
     // Opens /dev/media0 + subdevs + BU242xx lens + VFE 4.6 PIX (NV12) or RDI0 (pRCC fallback)
     // and starts streaming 2x2 binned preview at 31.71 fps.
     bool start();
@@ -158,6 +163,12 @@ class Imx230Camera {
     bool mStreaming = false;
     int mStreamW = kRawW;
     int mStreamH = kRawH;
+    int mPixW = kPixW;
+    int mPixH = kPixH;
+    int mPixComposeW = kPixW;
+    int mPixComposeH = kPixH;
+    int mPixCropTop = 0;
+    bool mVideoOisMode = false;
     int64_t mLineNs = 15058LL;
     MmapBuf mBufs[kNumBufs];
 
@@ -174,6 +185,7 @@ class Imx230Camera {
     int mCcmQ8[9] = {540, -212, -72, -100, 463, -107, -8, -282, 546};
     int mLastHwWbR = -1, mLastHwWbB = -1;
     int mLastHwCcm[9] = {0};
+    int mLastHwLsc = -1;
     int mFrameCount = 0;
     int64_t mFpsWindowStartNs = 0;
     int mFpsWindowFrames = 0;

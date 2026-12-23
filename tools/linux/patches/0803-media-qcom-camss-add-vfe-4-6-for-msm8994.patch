@@ -39,7 +39,7 @@ bit-shift.
  extern const struct vfe_hw_ops vfe_ops_170;
 --- /dev/null
 +++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
-@@ -0,0 +1,1766 @@
+@@ -0,0 +1,2279 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * camss-vfe-4-6.c
@@ -88,6 +88,7 @@ bit-shift.
 +#define VFE_0_MODULE_LENS_EN_LINEARIZATION	BIT(1)
 +#define VFE_0_MODULE_LENS_EN_DEMUX		BIT(2)
 +#define VFE_0_MODULE_LENS_EN_CHROMA_UPSAMPLE	BIT(3)
++#define VFE_0_MODULE_LENS_EN_MESH_ROLLOFF	BIT(8)
 +#define VFE_0_MODULE_LENS_EN_DEMOSAIC		BIT(10)
 +
 +#define VFE_0_MODULE_COLOR_EN		0x048
@@ -254,6 +255,24 @@ bit-shift.
 +#define VFE_0_DEMUX_ODD_CFG_PATTERN_UYVY	0xc9ca
 +#define VFE_0_DEMUX_ODD_CFG_PATTERN_VYUY	0xcac9
 +
++/* VFE 4.6 LINEARIZATION (0x408..0x448 + DMI 0x01/0x02, BLC before DEMUX/LSC) */
++#define VFE_0_LINEARIZATION_CFG			0x408
++#define VFE_0_LINEARIZATION_KNEE_BASE		0x40c
++#define VFE_0_DMI_BANK_LINEAR_B0		0x01
++#define VFE_0_DMI_BANK_LINEAR_B1		0x02
++
++/* VFE 4.6 MESH_ROLLOFF (0x5a0..0x5c8 + DMI 0x1d/0x1e & 0x21/0x22, 17x13 Q10) */
++#define VFE_0_ROLLOFF_CFG			0x5a0
++#define VFE_0_ROLLOFF_GRID_CFG_0		0x5a4
++#define VFE_0_ROLLOFF_GRID_CFG_1		0x5a8
++#define VFE_0_ROLLOFF_GRID_CFG_2		0x5ac
++#define VFE_0_ROLLOFF_INIT_CFG_0		0x5bc
++#define VFE_0_ROLLOFF_INIT_CFG_1		0x5c0
++#define VFE_0_DMI_BANK_ROLLOFF_T0_B0		0x1d
++#define VFE_0_DMI_BANK_ROLLOFF_T1_B0		0x1e
++#define VFE_0_DMI_BANK_ROLLOFF_T0_B1		0x21
++#define VFE_0_DMI_BANK_ROLLOFF_T1_B1		0x22
++
 +/* VFE 4.6 DEMOSAICV4 (0x5dc..0x634) */
 +#define VFE_0_DEMOSAICV4_CFG			0x5dc
 +#define VFE_0_DEMOSAICV4_PARAM_0		0x5e0
@@ -391,6 +410,12 @@ bit-shift.
 +	 */
 +	u8 gamma_in_shift;
 +	u16 gamma_blc;
++	u16 active_pix_w;
++	u16 active_pix_h;
++	bool lsc_bank;
++	bool lin_bank;
++	/* 0=off, 1=D65, 2=TL84 (4000K default), 3=CIE A (2856K) */
++	u8 lsc_mode;
 +};
 +
 +static struct vfe46_isp_state vfe46_isp = {
@@ -409,66 +434,293 @@ bit-shift.
 +	},
 +	.gamma_in_shift = 2, /* IMX230 SRGGB12 (10-bit << 2 = 12-bit, 0..4095) */
 +	.gamma_blc = 256,    /* 0AEACA05.dcc BLC pedestal 64 << 2 = 256 */
++	.active_pix_w = 0,
++	.active_pix_h = 0,
++	.lsc_bank = false,
++	.lin_bank = false,
++	.lsc_mode = 2,       /* TL84 4000K 0AEACA05.dcc x 75% Carl Zeiss RI */
 +};
 +
-+/* Exact 65-point sRGB 2.2 transfer curve in 14-bit [0..16383] */
-+static const u16 vfe46_srgb_knots[65] = {
-+	    0,  2233,  3431,  4281,  4969,  5560,  6084,  6559,
-+	 6996,  7403,  7785,  8145,  8488,  8815,  9128,  9430,
-+	 9720, 10001, 10272, 10536, 10792, 11040, 11283, 11520,
-+	11751, 11977, 12198, 12415, 12627, 12835, 13039, 13240,
-+	13437, 13631, 13821, 14009, 14193, 14375, 14554, 14731,
-+	14905, 15077, 15246, 15413, 15578, 15741, 15902, 16061,
-+	16218, 16373, 16383, 16383, 16383, 16383, 16383, 16383,
-+	16383, 16383, 16383, 16383, 16383, 16383, 16383, 16383,
++/*
++ * Microsoft Lumia 950 XL (0AEACA05.dcc) IEC-sRGB tone curve with linear toe
++ * (eliminates dark-shadow slope amplification) and subtle iMidtones=135/128
++ * midtone lift, plus 17x13 Q10 MESH_ROLLOFF tables (D65, TL84, CIE A).
++ */
++static const u16 vfe46_w10m_tone_knots[65] = {
++	    0,  2333,  3416,  4202,  4840,  5386,  5868,  6304,
++	 6702,  7071,  7415,  7739,  8044,  8335,  8611,  8876,
++	 9130,  9374,  9610,  9837, 10057, 10270, 10477, 10679,
++	10875, 11065, 11252, 11433, 11611, 11785, 11954, 12121,
++	12284, 12444, 12601, 12755, 12907, 13056, 13202, 13346,
++	13488, 13627, 13765, 13900, 14034, 14165, 14295, 14423,
++	14550, 14674, 14798, 14919, 15039, 15158, 15276, 15392,
++	15507, 15620, 15733, 15844, 15954, 16063, 16171, 16277,
 +	16383,
 +};
 +
-+/* Standard sRGB curve mapped to full 0..64 -> 0..16383 (no highlight clip) */
++static const u32 vfe46_lsc_tbl[3][2][221] = {
++	/* D65 (0AEACA05.dcc color-shading x Carl Zeiss 75% RI radial) */
++	{
++		{
++			0x094a4e0, 0x09084bd, 0x08fe4bb, 0x08f84b8, 0x08ee4b3, 0x08f84b7,
++			0x090a4c0, 0x09184c7, 0x092c4d0, 0x093c4d9, 0x09584e7, 0x097e4f4,
++			0x09a050c, 0x09d8529, 0x0a08543, 0x0a2c550, 0x0a92584, 0x09524e9,
++			0x09044c0, 0x08fc4c1, 0x08f64b9, 0x08f04b2, 0x08ec4ad, 0x08e24a6,
++			0x08de49b, 0x08d8499, 0x08e649e, 0x08fc4ab, 0x09224c2, 0x094e4db,
++			0x097c4f8, 0x09ae514, 0x09d4523, 0x0a3a557, 0x09564f1, 0x09164c9,
++			0x090c4c5, 0x08f04b2, 0x08d049c, 0x08b8489, 0x08a447b, 0x089a472,
++			0x089846f, 0x089a470, 0x08ac479, 0x08ca48c, 0x08f84a8, 0x092c4c8,
++			0x09604ea, 0x0996504, 0x09f8539, 0x09604f6, 0x09224d0, 0x09004ba,
++			0x08ce49c, 0x089e47b, 0x0884469, 0x0874456, 0x085e448, 0x0854441,
++			0x0858442, 0x086e44f, 0x088a464, 0x08b247f, 0x08ea4a3, 0x09284c8,
++			0x09644ec, 0x09b4517, 0x09584f2, 0x091c4cd, 0x08e44a9, 0x08a8487,
++			0x0876464, 0x086244e, 0x084a438, 0x0832426, 0x082641e, 0x082a41f,
++			0x084042d, 0x085c446, 0x0886460, 0x08bc485, 0x08fc4af, 0x093a4d6,
++			0x09844fd, 0x09444e8, 0x090c4c3, 0x08d049e, 0x089647a, 0x0862458,
++			0x084043c, 0x082a423, 0x081240e, 0x0808406, 0x0808405, 0x0820415,
++			0x084042d, 0x086e44f, 0x08a2474, 0x08e249f, 0x09224c9, 0x09664ee,
++			0x093c4e4, 0x09044bf, 0x08c849a, 0x0890476, 0x0862453, 0x0838432,
++			0x0820419, 0x080a409, 0x0800400, 0x0800400, 0x081640f, 0x0838427,
++			0x0866449, 0x089a46d, 0x08da497, 0x091a4c4, 0x095e4ea, 0x09504e9,
++			0x090a4c3, 0x08c849e, 0x0896477, 0x0862453, 0x0840437, 0x082641f,
++			0x0808409, 0x0802402, 0x0806405, 0x0816414, 0x083842c, 0x086844f,
++			0x089c474, 0x08dc49c, 0x091e4c8, 0x09664ee, 0x09644f9, 0x091e4cf,
++			0x08dc4ab, 0x08a6487, 0x0876464, 0x085844a, 0x0840436, 0x0826420,
++			0x081a417, 0x081e41a, 0x0836429, 0x0858440, 0x087a45f, 0x08b2485,
++			0x08f04ab, 0x092e4d3, 0x097c4fb, 0x098450a, 0x093c4df, 0x09064c4,
++			0x08ce4a0, 0x089e47c, 0x0880469, 0x0868454, 0x0854444, 0x084843c,
++			0x084c43c, 0x0864449, 0x0882461, 0x08a647a, 0x08dc49e, 0x09144c1,
++			0x09504e3, 0x099e50d, 0x09c6528, 0x09684f6, 0x09364df, 0x09024bd,
++			0x08d249f, 0x08b848c, 0x089c47a, 0x089246e, 0x0886468, 0x088a467,
++			0x08a0473, 0x08ba487, 0x08e24a0, 0x09124c0, 0x094c4e0, 0x097e4fc,
++			0x09d652c, 0x0a1254e, 0x09a2516, 0x097e502, 0x094e4e7, 0x09204ce,
++			0x09004b9, 0x08e84a6, 0x08d249a, 0x08ce495, 0x08d2498, 0x08e84a5,
++			0x090c4b8, 0x09364d0, 0x095e4ed, 0x0992508, 0x09ba51b, 0x0a20550,
++			0x0a7a57d, 0x0a10549, 0x09de535, 0x09a651a, 0x0978500, 0x09584e9,
++			0x09424dc, 0x092a4d5, 0x09244d2, 0x09324d5, 0x09424e1, 0x09644ee,
++			0x0984500, 0x09b451d, 0x09ec537, 0x0a1c549, 0x0a7a57d,
++		},
++		{
++			0x09564a5, 0x0908485, 0x08fe486, 0x08f8481, 0x08f647d, 0x0904482,
++			0x091648b, 0x0926493, 0x093649e, 0x09484a6, 0x095a4b2, 0x09704bf,
++			0x09904cf, 0x09be4e6, 0x09fa4ff, 0x0a1e50b, 0x0a86536, 0x09544a9,
++			0x0904487, 0x0902488, 0x08f6481, 0x08f047d, 0x08f647b, 0x08ec475,
++			0x08e846f, 0x08e446c, 0x08e8473, 0x08fc47e, 0x0916495, 0x093e4a6,
++			0x09644be, 0x09984d3, 0x09c44e4, 0x0a2050a, 0x09624ab, 0x091848c,
++			0x090c488, 0x08f0479, 0x08d446a, 0x08bc45c, 0x08b0453, 0x08a444f,
++			0x08a444c, 0x089e44d, 0x08a8454, 0x08c0465, 0x08e247a, 0x0916494,
++			0x094a4ae, 0x097e4c7, 0x09e24ec, 0x096c4b0, 0x0928491, 0x0900480,
++			0x08ce469, 0x089e44e, 0x088a440, 0x087e43a, 0x086a42f, 0x086042a,
++			0x085a42c, 0x0868434, 0x087c442, 0x089c457, 0x08d4475, 0x090c494,
++			0x094a4b2, 0x09a24d4, 0x09644ac, 0x091c48b, 0x08e0470, 0x08a8454,
++			0x0876438, 0x086242c, 0x084e422, 0x0834416, 0x082a411, 0x0826411,
++			0x083a41d, 0x084e42c, 0x086e443, 0x089e45e, 0x08de47e, 0x092249d,
++			0x09744bb, 0x09504a7, 0x090c485, 0x08ce467, 0x089644b, 0x0862430,
++			0x084041c, 0x0832410, 0x0812404, 0x0808402, 0x0802403, 0x081440f,
++			0x082c41c, 0x0856437, 0x0882451, 0x08c2471, 0x090a491, 0x095c4b2,
++			0x09484a4, 0x0902482, 0x08c0464, 0x0890448, 0x086242d, 0x0838417,
++			0x082040b, 0x080a400, 0x0800400, 0x0800401, 0x080c40b, 0x0822417,
++			0x084e433, 0x087a44d, 0x08b846d, 0x090248d, 0x09544af, 0x095c4a8,
++			0x090c486, 0x08d0468, 0x089844c, 0x0868431, 0x084a420, 0x082a410,
++			0x080e403, 0x0804401, 0x0802403, 0x080c40b, 0x082a41c, 0x0856437,
++			0x0882451, 0x08c0471, 0x090a491, 0x095c4b2, 0x097c4b4, 0x0924490,
++			0x08e8474, 0x08b0458, 0x087a43d, 0x086242d, 0x084a41f, 0x082c411,
++			0x082240f, 0x0820411, 0x083041d, 0x084642c, 0x086e443, 0x089c45e,
++			0x08da47d, 0x092249b, 0x09744ba, 0x099e4c5, 0x094849f, 0x0916489,
++			0x08da46d, 0x08a6451, 0x088a445, 0x0878437, 0x085e42e, 0x0854429,
++			0x085442c, 0x0864437, 0x087c442, 0x089a457, 0x08ca474, 0x0906491,
++			0x09444ac, 0x099e4cf, 0x09de4e3, 0x09744b5, 0x094c4a1, 0x0912487,
++			0x08e2470, 0x08ca462, 0x08b0456, 0x089e44f, 0x089844b, 0x089a44d,
++			0x08a2456, 0x08c0465, 0x08de476, 0x090a491, 0x09444ab, 0x097a4c2,
++			0x09d64eb, 0x0a20509, 0x09ba4d2, 0x09984c5, 0x09624af, 0x093649b,
++			0x091848b, 0x08fc47e, 0x08e8474, 0x08e2471, 0x08e8474, 0x08f247e,
++			0x0916491, 0x09364a1, 0x095e4b7, 0x09904cd, 0x09ba4de, 0x0a2050a,
++			0x0a92536, 0x0a1e503, 0x09fa4ef, 0x09be4d6, 0x09904c6, 0x09704b8,
++			0x095a4ad, 0x094c4a6, 0x09484a4, 0x094c4a6, 0x095a4b2, 0x09704bf,
++			0x09904cf, 0x09be4e3, 0x09f04f8, 0x0a1c509, 0x0a7a536,
++		},
++	},
++	/* TL84 (0AEACA05.dcc color-shading x Carl Zeiss 75% RI radial) */
++	{
++		{
++			0x092245d, 0x08e2430, 0x08dc42c, 0x08d2429, 0x08d242d, 0x08e0435,
++			0x08fe446, 0x090e452, 0x092445b, 0x0934464, 0x094e46c, 0x0966471,
++			0x098647a, 0x09b248d, 0x09e44a1, 0x0a064b5, 0x0a604e7, 0x092e45e,
++			0x08ea436, 0x08e0430, 0x08da432, 0x08da439, 0x08e043f, 0x08de446,
++			0x08d4445, 0x08d6443, 0x08e0447, 0x08f444f, 0x0916459, 0x0936460,
++			0x096046a, 0x098c47a, 0x09ae488, 0x0a0a4be, 0x093a465, 0x08f443d,
++			0x08ec43a, 0x08d8436, 0x08c2434, 0x08b0433, 0x08a0436, 0x089c435,
++			0x089c435, 0x089c434, 0x08ac435, 0x08c443c, 0x08e4440, 0x091244d,
++			0x094645d, 0x097446f, 0x09ca49f, 0x093e465, 0x0900445, 0x08e2439,
++			0x08bc42d, 0x0894427, 0x0880425, 0x087442a, 0x0862422, 0x085a420,
++			0x085841f, 0x086e422, 0x088a427, 0x08a642a, 0x08d8436, 0x090e448,
++			0x094245b, 0x098c47d, 0x093445c, 0x08f4441, 0x08c842e, 0x0898422,
++			0x086c41c, 0x085e41d, 0x084c41b, 0x0832413, 0x082640f, 0x082a40c,
++			0x0842415, 0x085c416, 0x088041d, 0x08ae427, 0x08de437, 0x091a44c,
++			0x095e467, 0x0920450, 0x08e0438, 0x08b4429, 0x088241b, 0x085c416,
++			0x0842415, 0x082a40f, 0x0810408, 0x0804402, 0x080a400, 0x0820406,
++			0x084240b, 0x086c413, 0x089441c, 0x08cc42e, 0x0904442, 0x094645c,
++			0x0918452, 0x08e2433, 0x08ac423, 0x088041b, 0x0858414, 0x0838411,
++			0x082240b, 0x080a405, 0x0800400, 0x0800400, 0x0816401, 0x083a407,
++			0x0864414, 0x088c41b, 0x08be42a, 0x08fa43e, 0x0930458, 0x0922456,
++			0x08ea437, 0x08b4426, 0x088841b, 0x0860416, 0x0840414, 0x082840f,
++			0x080a404, 0x0802401, 0x0808400, 0x081e405, 0x083840b, 0x0860413,
++			0x088e41c, 0x08c642a, 0x0900440, 0x093845c, 0x0944461, 0x0902442,
++			0x08cc42e, 0x089a424, 0x087241d, 0x085841b, 0x084241a, 0x082840e,
++			0x081c40a, 0x082240a, 0x083a40f, 0x0858416, 0x087841d, 0x08a6427,
++			0x08da436, 0x090e448, 0x0950467, 0x096c474, 0x0920450, 0x08f0440,
++			0x08c0433, 0x089442a, 0x088042a, 0x086a425, 0x085641e, 0x085041c,
++			0x085441b, 0x086a420, 0x0880425, 0x08a042a, 0x08ce436, 0x0900446,
++			0x0930458, 0x097847a, 0x09ac497, 0x0946465, 0x0922453, 0x08f2442,
++			0x08ca43a, 0x08b8439, 0x08a2435, 0x0894433, 0x0890431, 0x089442f,
++			0x08a2434, 0x08b8437, 0x08d843c, 0x0902449, 0x0930458, 0x095a46c,
++			0x09b0499, 0x09f84bd, 0x0988486, 0x0968471, 0x093845e, 0x0912454,
++			0x090044f, 0x08ea44a, 0x08d2444, 0x08ce442, 0x08d2444, 0x08ea449,
++			0x0902453, 0x0928459, 0x0948465, 0x097a477, 0x09a0488, 0x09f84b8,
++			0x0a604ed, 0x09f64b5, 0x09c649d, 0x0994481, 0x096c472, 0x094c46b,
++			0x0936466, 0x0928462, 0x0924463, 0x0932466, 0x094246c, 0x0958471,
++			0x0978478, 0x09a0487, 0x09d249f, 0x09fa4b5, 0x0a504e7,
++		},
++		{
++			0x093e491, 0x08e246c, 0x08dc46e, 0x08d2469, 0x08d2465, 0x08d446a,
++			0x08f4474, 0x090247d, 0x091448a, 0x0926493, 0x09364a1, 0x094c4ac,
++			0x096c4bc, 0x099a4d0, 0x09d24e6, 0x09fa4f6, 0x0a60522, 0x0948491,
++			0x08f646e, 0x08e646c, 0x08de468, 0x08da466, 0x08d8465, 0x08d6465,
++			0x08ca45e, 0x08ca460, 0x08d2468, 0x08ea474, 0x0902486, 0x0928499,
++			0x094e4ad, 0x09804c3, 0x09a24d2, 0x0a0a4ff, 0x0958499, 0x090a476,
++			0x08fc472, 0x08dc462, 0x08c2456, 0x08b044e, 0x08a0448, 0x089a443,
++			0x0892442, 0x0894445, 0x08a244b, 0x08b845d, 0x08d8470, 0x0906489,
++			0x093a4a3, 0x096a4b6, 0x09ca4e3, 0x096049f, 0x091647f, 0x08f446d,
++			0x08c6455, 0x089a440, 0x0886435, 0x087442f, 0x0862426, 0x0858424,
++			0x0856426, 0x086a42f, 0x0880440, 0x08a0451, 0x08ce46b, 0x0906489,
++			0x09424a4, 0x09924c6, 0x095a49a, 0x090a47a, 0x08d6461, 0x08a4446,
++			0x087842d, 0x0862421, 0x084c41b, 0x0834410, 0x082a40d, 0x082a410,
++			0x083a41b, 0x085842c, 0x087843c, 0x08a6455, 0x08de475, 0x091a492,
++			0x096a4b5, 0x0946490, 0x0900475, 0x08c4457, 0x089243c, 0x086a424,
++			0x084c416, 0x083240b, 0x0814404, 0x080a401, 0x080a404, 0x081e40f,
++			0x083841c, 0x0860430, 0x088e448, 0x08c6467, 0x090848a, 0x09504a8,
++			0x094848c, 0x08fa471, 0x08c2453, 0x089043b, 0x0864423, 0x0844412,
++			0x082a406, 0x080a400, 0x0800400, 0x0800401, 0x080c40b, 0x0830418,
++			0x0858432, 0x0886446, 0x08be462, 0x0902482, 0x09484a4, 0x0952497,
++			0x0902475, 0x08c6457, 0x089443f, 0x086c426, 0x084c41b, 0x083240f,
++			0x0810404, 0x0804401, 0x0808405, 0x081640f, 0x083841c, 0x0860431,
++			0x088e44c, 0x08c6469, 0x0908486, 0x09504a8, 0x09704a6, 0x091a481,
++			0x08de464, 0x08ae44a, 0x0880432, 0x0866428, 0x084c41b, 0x0832411,
++			0x082240d, 0x0822413, 0x083a41d, 0x085842c, 0x087843d, 0x08a6458,
++			0x08de473, 0x091a490, 0x096a4b5, 0x09984b6, 0x093e491, 0x090e47c,
++			0x08d6461, 0x08a6449, 0x089043d, 0x0874432, 0x0862428, 0x0856424,
++			0x085642a, 0x086a435, 0x0880443, 0x08a0452, 0x08ce46c, 0x0906485,
++			0x094249e, 0x09924c6, 0x09d64d2, 0x096a4a4, 0x0944495, 0x090847b,
++			0x08dc466, 0x08c2457, 0x08a644e, 0x08a0448, 0x089a446, 0x089844a,
++			0x08a2451, 0x08b8461, 0x08d8470, 0x0906488, 0x093a4a0, 0x09724b4,
++			0x09ca4df, 0x0a204f1, 0x09ac4c4, 0x09804b4, 0x094e49e, 0x092848e,
++			0x090e47f, 0x08ec475, 0x08e046d, 0x08dc46a, 0x08de46e, 0x08ea475,
++			0x0902487, 0x0928499, 0x094e4ab, 0x09864c0, 0x09ae4d2, 0x0a144fe,
++			0x0a8651c, 0x0a124f0, 0x09e04e0, 0x09a64ca, 0x09784b6, 0x09584a6,
++			0x094249c, 0x093449a, 0x0930498, 0x093449a, 0x09424a7, 0x09584b3,
++			0x09784c1, 0x09a64d3, 0x09e04ec, 0x0a064fd, 0x0a6c522,
++		},
++	},
++	/* CIE_A (0AEACA05.dcc color-shading x Carl Zeiss 75% RI radial) */
++	{
++		{
++			0x097451c, 0x092e4f9, 0x09264f7, 0x09244f4, 0x09284f0, 0x09344ee,
++			0x09464f5, 0x09584fc, 0x0970505, 0x097c50e, 0x099451d, 0x09ae530,
++			0x09d0549, 0x0a0a566, 0x0a3e582, 0x0a5e591, 0x0aba5c0, 0x097c524,
++			0x0934500, 0x092e4fc, 0x09264f1, 0x09204e7, 0x09244dc, 0x09184d3,
++			0x090a4c6, 0x090c4bf, 0x09144c8, 0x092c4d8, 0x094e4f6, 0x097a513,
++			0x09ac531, 0x09d8551, 0x09fc562, 0x0a60596, 0x098852f, 0x094050c,
++			0x0934502, 0x09184e6, 0x08fa4cb, 0x08e24b2, 0x08ce49f, 0x08c0490,
++			0x08bc489, 0x08be48b, 0x08d449d, 0x08ee4b6, 0x091c4d5, 0x09524fe,
++			0x0988525, 0x09bc546, 0x0a1c573, 0x098c536, 0x094c511, 0x09224f6,
++			0x08f44ce, 0x08c24a6, 0x08a248a, 0x0890474, 0x087a45b, 0x086e452,
++			0x0872458, 0x088a469, 0x08a6485, 0x08d04a7, 0x09084d3, 0x094a500,
++			0x098852c, 0x09d8554, 0x097c52f, 0x093a509, 0x09004e1, 0x08c64b3,
++			0x0894489, 0x087846b, 0x085a44e, 0x083e431, 0x0830426, 0x083242a,
++			0x084e43e, 0x087245d, 0x089c486, 0x08d24b4, 0x09164e5, 0x095c515,
++			0x09a853d, 0x0968523, 0x09224fc, 0x08e64d4, 0x08ae4a5, 0x0878476,
++			0x0858452, 0x0836433, 0x081c416, 0x080a409, 0x080840f, 0x0822424,
++			0x0844443, 0x087a471, 0x08b44a0, 0x08f84d2, 0x0944507, 0x098c52a,
++			0x096051f, 0x091a4f7, 0x08de4c9, 0x08a649f, 0x0870471, 0x084e448,
++			0x082a428, 0x080a40c, 0x0800400, 0x0800403, 0x081641a, 0x083a43d,
++			0x087046c, 0x08aa49b, 0x08f04cd, 0x093c4fd, 0x0976525, 0x096a524,
++			0x09224fb, 0x08e64cf, 0x08ae4a3, 0x0878476, 0x0856451, 0x083442e,
++			0x0810412, 0x0804409, 0x080840c, 0x0820420, 0x0844443, 0x0878471,
++			0x08ae4a0, 0x08f44d2, 0x093a501, 0x097e530, 0x0988535, 0x093c50a,
++			0x09004e1, 0x08c64b5, 0x089048a, 0x0872468, 0x0856447, 0x083642c,
++			0x082a423, 0x082e427, 0x084443d, 0x086845b, 0x0894484, 0x08cc4b4,
++			0x09104e1, 0x094e50f, 0x099853b, 0x09b0547, 0x096051c, 0x092e4fa,
++			0x08f24d2, 0x08bc4ac, 0x08a048a, 0x088446c, 0x086e457, 0x086244e,
++			0x0866450, 0x087e463, 0x089c480, 0x08c44a5, 0x08fe4d2, 0x09364fc,
++			0x0970523, 0x09c054d, 0x09f6566, 0x098e534, 0x096651e, 0x092a4f7,
++			0x08fc4d2, 0x08e24b6, 0x08ca49d, 0x08bc48a, 0x08b4483, 0x08b4488,
++			0x08c2498, 0x08e24b0, 0x09064d1, 0x093e4f7, 0x097251e, 0x09a453d,
++			0x0a0456d, 0x0a4658e, 0x09d4559, 0x09b0545, 0x097c525, 0x0956504,
++			0x093a4ed, 0x09184d3, 0x090a4c5, 0x09064be, 0x09084c1, 0x091e4d2,
++			0x093a4ec, 0x0964509, 0x0990528, 0x09c4548, 0x09ec560, 0x0a48590,
++			0x0aae5c0, 0x0a3a58a, 0x0a12574, 0x09e0558, 0x09b653d, 0x0996524,
++			0x097e510, 0x0970504, 0x096c501, 0x0970508, 0x098a517, 0x09a0524,
++			0x09c053d, 0x09f255e, 0x0a2257d, 0x0a46590, 0x0aae5c0,
++		},
++		{
++			0x098e4db, 0x093c4b2, 0x092e4ab, 0x091c4a6, 0x091a4a2, 0x091c4a0,
++			0x092e4a9, 0x093c4b0, 0x094e4b8, 0x09604c2, 0x097c4d0, 0x09964dd,
++			0x09b84f4, 0x09f2511, 0x0a2c52b, 0x0a5453d, 0x0aba578, 0x09a24dd,
++			0x094e4ae, 0x09424ac, 0x092c4a4, 0x092249c, 0x091a497, 0x090e491,
++			0x08fc489, 0x08f6484, 0x0900488, 0x091649a, 0x09444ad, 0x09704c9,
++			0x099e4e2, 0x09d4500, 0x09fc516, 0x0a6254a, 0x09b24e3, 0x09624b6,
++			0x094e4ad, 0x092849b, 0x0906487, 0x08e6477, 0x08c6468, 0x08b6463,
++			0x08b045e, 0x08b245e, 0x08c246a, 0x08e847b, 0x0916498, 0x094e4b7,
++			0x098a4d8, 0x09c64f5, 0x0a2e527, 0x09ba4e7, 0x096c4bd, 0x09404a6,
++			0x0908487, 0x08d0468, 0x08ac456, 0x089444a, 0x087643d, 0x086c437,
++			0x086c439, 0x0884445, 0x08a6456, 0x08d046e, 0x0910492, 0x09544b6,
++			0x09924da, 0x09f2505, 0x09b44e2, 0x09604b6, 0x0922496, 0x08e2474,
++			0x08a8454, 0x0884442, 0x0862431, 0x083e41f, 0x0834418, 0x083841b,
++			0x084e427, 0x087243b, 0x08a8454, 0x08e2475, 0x092849e, 0x09704c5,
++			0x09c84f0, 0x09a24d2, 0x09504ad, 0x090e489, 0x08ce468, 0x0896447,
++			0x0864432, 0x083e41b, 0x081c40b, 0x0810405, 0x080e405, 0x0828414,
++			0x084e427, 0x0886443, 0x08c6465, 0x090c48c, 0x095a4b7, 0x09b04e3,
++			0x099a4cd, 0x09524a9, 0x090a485, 0x08ca465, 0x0890444, 0x0858428,
++			0x0836415, 0x0812405, 0x0806400, 0x0802400, 0x081e40b, 0x0844422,
++			0x087c43e, 0x08bc461, 0x0902487, 0x09524b3, 0x09a64d9, 0x09b04d9,
++			0x095a4ad, 0x090e488, 0x08d0466, 0x0898447, 0x086a431, 0x083e41a,
++			0x0814408, 0x080a402, 0x0808404, 0x0828411, 0x084e427, 0x0886443,
++			0x08c6466, 0x090c48c, 0x095a4b3, 0x09a44dd, 0x09c84e7, 0x09704ba,
++			0x092a49b, 0x08ea477, 0x08ae456, 0x0886440, 0x085e42d, 0x083641c,
++			0x082a415, 0x082e417, 0x084a427, 0x087243b, 0x08a2455, 0x08e2476,
++			0x092649c, 0x096e4c0, 0x09c84ea, 0x09f24f9, 0x09904cd, 0x095a4b1,
++			0x091648f, 0x08d646e, 0x08b245c, 0x088e448, 0x086e43a, 0x0862434,
++			0x0866436, 0x087a444, 0x08a2459, 0x08d046c, 0x090c48e, 0x094c4b0,
++			0x09904d5, 0x09ec502, 0x0a2e517, 0x09be4e5, 0x09904cd, 0x094e4ac,
++			0x091448e, 0x08ee47c, 0x08cc46b, 0x08b4461, 0x08ae45c, 0x08b245e,
++			0x08c046a, 0x08dc47d, 0x0910492, 0x094a4b0, 0x09864d0, 0x09be4ef,
++			0x0a20523, 0x0a7a53d, 0x0a04503, 0x09d04f1, 0x09964d6, 0x09664bd,
++			0x093c4a8, 0x0916496, 0x090048a, 0x08fc488, 0x090048a, 0x0916496,
++			0x09384a9, 0x09664c3, 0x09964dc, 0x09d04f9, 0x0a0250f, 0x0a6c544,
++			0x0ae2571, 0x0a5e536, 0x0a32522, 0x09f2505, 0x09c04ec, 0x09964d7,
++			0x097c4cb, 0x09644c4, 0x09604c2, 0x09644c4, 0x097c4d0, 0x09964dd,
++			0x09b84f3, 0x09f250b, 0x0a2c529, 0x0a5c53d, 0x0ac8571,
++		},
++	},
++};
++
 +static u16 vfe46_eval_srgb14(u32 num, u32 den)
 +{
-+	/* Piecewise exact sRGB 65-knot table covering 0.0 .. 1.0 -> 0 .. 16383 */
-+	static const u16 srgb65[65] = {
-+		    0,  2032,  3238,  4123,  4851,  5480,  6040,  6549,
-+		 7017,  7453,  7862,  8249,  8617,  8968,  9304,  9627,
-+		 9938, 10239, 10530, 10812, 11086, 11352, 11611, 11863,
-+		12109, 12349, 12584, 12814, 13039, 13260, 13476, 13688,
-+		13896, 14101, 14302, 14499, 14694, 14885, 15073, 15259,
-+		15442, 15622, 15799, 15974, 16147, 16317, 16383, 16383,
-+		16383, 16383, 16383, 16383, 16383, 16383, 16383, 16383,
-+		16383, 16383, 16383, 16383, 16383, 16383, 16383, 16383,
-+		16383,
-+	};
-+	/* Exact 65-point sRGB 0..1 -> 0..16383 (index 64 = 16383) */
-+	static const u16 srgb_exact[65] = {
-+		    0,  1810,  2884,  3673,  4323,  4883,  5382,  5835,
-+		 6252,  6640,  7005,  7350,  7678,  7990,  8290,  8578,
-+		 8855,  9123,  9382,  9633,  9877, 10114, 10345, 10570,
-+		10789, 11003, 11213, 11417, 11618, 11814, 12007, 12196,
-+		12382, 12564, 12743, 12919, 13092, 13263, 13431, 13596,
-+		13759, 13919, 14077, 14233, 14387, 14539, 14689, 14837,
-+		14983, 15127, 15270, 15411, 15550, 15688, 15824, 15958,
-+		16091, 16223, 16353, 16383, 16383, 16383, 16383, 16383,
-+		16383,
-+	};
 +	u32 pos, idx, frac, v0, v1;
-+
-+	(void)vfe46_srgb_knots;
-+	(void)srgb65;
 +
 +	if (den == 0 || num == 0)
 +		return 0;
 +	if (num >= den)
 +		return 16383;
 +
-+	/* Map [0..den] -> [0..58.5] so index 59 hits soft highlight rolloff */
-+	pos = (u32)(((u64)num * (58ULL << 10)) / den);
++	/* Map [0..den] -> [0..64] across the 65-knot W10M tone curve */
++	pos = (u32)(((u64)num * (64ULL << 10)) / den);
 +	idx = pos >> 10;
 +	frac = pos & 0x3ff;
 +	if (idx >= 64)
 +		return 16383;
-+	v0 = srgb_exact[idx];
-+	v1 = srgb_exact[idx + 1];
++	v0 = vfe46_w10m_tone_knots[idx];
++	v1 = vfe46_w10m_tone_knots[idx + 1];
 +	return (u16)(v0 + (((v1 - v0) * frac + 512) >> 10));
 +}
 +
@@ -981,6 +1233,166 @@ bit-shift.
 +	vfe_reg_set(vfe, VFE_0_IRQ_MASK_1, irq_en1);
 +}
 +
++/*
++ * Program VFE 4.6 LINEARIZATION (0x408..0x448 + DMI 0x01/0x02) for front-end
++ * black-level subtraction BEFORE DEMUX and MESH_ROLLOFF so neither WB gains
++ * nor radial LSC lift dark corners. Register & DMI layout verified from W10M
++ * qccamisp8994.sys (0x00420ac8..0x00420f40) & qccamcore8994.sys (Q9 slope=512).
++ */
++static void vfe46_write_linearization(struct vfe_device *vfe, bool bank, u16 blc)
++{
++	u16 x[8], y[9];
++	u32 s[9];
++	u32 dmi_bank = bank ? VFE_0_DMI_BANK_LINEAR_B1 : VFE_0_DMI_BANK_LINEAR_B0;
++	int ch, seg;
++
++	if (blc > 1024)
++		blc = 1024;
++	/* Segment 0: [0..blc] -> 0; Segments 1..8: stretch [blc..4095] -> [0..4095] */
++	{
++		u32 span = 4095U - blc;
++		u32 slope_q9 = (4095U * 512U + span / 2) / span;
++		x[0] = blc;
++		y[0] = 0;
++		s[0] = 0;
++		for (seg = 1; seg < 8; seg++) {
++			x[seg] = (u16)(blc + ((u32)seg * (4096U - blc)) / 8U);
++			y[seg] = (u16)(((u32)(x[seg - 1] - blc) * 4095U) / span);
++			s[seg] = slope_q9;
++		}
++		y[8] = (u16)(((u32)(x[7] - blc) * 4095U) / span);
++		s[8] = slope_q9;
++	}
++
++	/* Write identical 8 knee points (4 regs per channel) for all 4 Bayer channels */
++	for (ch = 0; ch < 4; ch++) {
++		u32 base_reg = VFE_0_LINEARIZATION_KNEE_BASE + ch * 16;
++
++		writel_relaxed(((u32)(x[0] & 0x3fff) << 16) | (x[1] & 0x3fff), vfe->base + base_reg + 0);
++		writel_relaxed(((u32)(x[2] & 0x3fff) << 16) | (x[3] & 0x3fff), vfe->base + base_reg + 4);
++		writel_relaxed(((u32)(x[4] & 0x3fff) << 16) | (x[5] & 0x3fff), vfe->base + base_reg + 8);
++		writel_relaxed(((u32)(x[6] & 0x3fff) << 16) | (x[7] & 0x3fff), vfe->base + base_reg + 12);
++	}
++
++	/* Write 9 segments x 4 channels = 36 DMI entries (LO then HI per entry) */
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT + dmi_bank, vfe->base + VFE_0_DMI_CFG);
++	writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
++	wmb();
++	for (seg = 0; seg < 9; seg++) {
++		u32 lo = ((u32)y[seg] & 0x3fffU) | ((s[seg] & 0x3ffffU) << 14);
++		u32 hi = (s[seg] >> 18) & 0xfU;
++
++		for (ch = 0; ch < 4; ch++) {
++			writel_relaxed(lo, vfe->base + VFE_0_DMI_DATA_LO);
++			writel_relaxed(hi, vfe->base + VFE_0_DMI_DATA_HI);
++		}
++	}
++	wmb();
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT, vfe->base + VFE_0_DMI_CFG);
++	writel_relaxed(bank ? 1U : 0U, vfe->base + VFE_0_LINEARIZATION_CFG);
++}
++
++/*
++ * Program VFE 4.6 17x13 MESH_ROLLOFF (Carl Zeiss Lens Shading Correction)
++ * using W10M qccamcore8994.sys SUB_00519b20 exact geometry solver & Q20 deltas.
++ * Returns true if programmed cleanly, false if frame size is too small.
++ */
++static bool vfe46_write_mesh_rolloff(struct vfe_device *vfe, u32 camif_w,
++				     u32 camif_h, bool bank, u8 mode)
++{
++	const u32 num_h = 16, num_v = 12;
++	u32 half_w = camif_w / 2;
++	u32 half_h = camif_h / 2;
++	u32 sub_w = 0, sub_h = 0, blk_w = 0, blk_h = 0;
++	u32 excess_w = 0, excess_h = 0;
++	u32 init_x, init_y, blk_x, blk_y, sg_x, sg_y, px_x, px_y;
++	u32 dx_q20, dy_q20, y_accum;
++	u32 dmi_t0, dmi_t1;
++	int interp, found = 0, i;
++
++	if (mode < 1 || mode > 3 || half_w < 160 || half_h < 120)
++		return false;
++
++	for (interp = 3; interp >= 0; interp--) {
++		u32 step = 1U << interp;
++		u32 raw_bw = (half_w + num_h - 1) / num_h;
++		u32 raw_bh = (half_h + num_v - 1) / num_v;
++		u32 sw = (raw_bw + step - 1) >> interp;
++		u32 bw = sw << interp;
++		u32 ew = num_h * bw - half_w;
++		u32 sh = (raw_bh + step - 1) >> interp;
++		u32 bh = sh << interp;
++		u32 eh = num_v * bh - half_h;
++		u32 half_ew = (ew + 1) >> 1;
++
++		if (bw < 18 || bh < 9 || sw < 9 || sh < 9)
++			continue;
++		if (ew >= bw || eh >= bh)
++			continue;
++		if (bw - half_ew < 18 || sw - (half_ew % sw) < 9)
++			continue;
++
++		sub_w = sw;
++		sub_h = sh;
++		blk_w = bw;
++		blk_h = bh;
++		excess_w = ew;
++		excess_h = eh;
++		found = 1;
++		break;
++	}
++	if (!found)
++		return false;
++
++	/* Center excess symmetrically across left/right and top/bottom */
++	init_x = (excess_w + 1) >> 1;
++	init_y = (excess_h + 1) >> 1;
++	blk_x = (init_x / blk_w) & (num_h - 1);
++	blk_y = (init_y / blk_h) & (num_v - 1);
++	sg_x = (init_x / sub_w) & ((1U << interp) - 1);
++	sg_y = (init_y / sub_h) & ((1U << interp) - 1);
++	px_x = init_x - sg_x * sub_w;
++	px_y = init_y - sg_y * sub_h;
++
++	dx_q20 = (1U << 20) / sub_w;
++	dy_q20 = (1U << 20) / sub_h;
++	y_accum = px_y * dy_q20;
++
++	dmi_t0 = bank ? VFE_0_DMI_BANK_ROLLOFF_T0_B1 : VFE_0_DMI_BANK_ROLLOFF_T0_B0;
++	dmi_t1 = bank ? VFE_0_DMI_BANK_ROLLOFF_T1_B1 : VFE_0_DMI_BANK_ROLLOFF_T1_B0;
++
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT + dmi_t0, vfe->base + VFE_0_DMI_CFG);
++	writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
++	wmb();
++	for (i = 0; i < 221; i++)
++		writel_relaxed(vfe46_lsc_tbl[mode - 1][0][i], vfe->base + VFE_0_DMI_DATA_LO);
++	wmb();
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT, vfe->base + VFE_0_DMI_CFG);
++
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT + dmi_t1, vfe->base + VFE_0_DMI_CFG);
++	writel_relaxed(0, vfe->base + VFE_0_DMI_ADDR);
++	wmb();
++	for (i = 0; i < 221; i++)
++		writel_relaxed(vfe46_lsc_tbl[mode - 1][1][i], vfe->base + VFE_0_DMI_DATA_LO);
++	wmb();
++	writel_relaxed(VFE_0_DMI_CFG_DEFAULT, vfe->base + VFE_0_DMI_CFG);
++
++	writel_relaxed(((num_v - 1) << 24) | ((num_h - 1) << 18) | (bank ? BIT(16) : 0),
++		       vfe->base + VFE_0_ROLLOFF_CFG);
++	writel_relaxed(((blk_h - 1) << 16) | (blk_w - 1),
++		       vfe->base + VFE_0_ROLLOFF_GRID_CFG_0);
++	writel_relaxed(((u32)interp << 30) | ((dy_q20 & 0x1ffffU) << 12) | (sub_h - 1),
++		       vfe->base + VFE_0_ROLLOFF_GRID_CFG_1);
++	writel_relaxed(((dx_q20 & 0x1ffffU) << 12) | (sub_w - 1),
++		       vfe->base + VFE_0_ROLLOFF_GRID_CFG_2);
++	writel_relaxed(((y_accum & 0xfffffU) << 12) | ((blk_y & 0x3fU) << 6) | (blk_x & 0x3fU),
++		       vfe->base + VFE_0_ROLLOFF_INIT_CFG_0);
++	writel_relaxed(((sg_y & 7U) << 28) | ((sg_x & 7U) << 24) |
++		       ((px_y & 0x3ffU) << 12) | (px_x & 0x7ffU),
++		       vfe->base + VFE_0_ROLLOFF_INIT_CFG_1);
++	return true;
++}
++
 +/* Program DEMUX WB gains (Q7: 128 = 1.0x). Channel order: Ch0=G, Ch1=B, Ch2=R. */
 +static void vfe46_write_wb_gains(struct vfe_device *vfe, u16 r_q7, u16 g_q7, u16 b_q7)
 +{
@@ -1150,7 +1562,11 @@ bit-shift.
 +	if (vfe46_is_bayer_code(code)) {
 +		u16 wb_r, wb_g, wb_b, blc;
 +		s16 ccm[9];
-+		u8 in_shift;
++		u8 in_shift, lsc_mode;
++		u32 camif_w = line->fmt[MSM_VFE_PAD_SINK].width;
++		u32 camif_h = line->fmt[MSM_VFE_PAD_SINK].height;
++		u32 lens_en = VFE_0_MODULE_LENS_EN_DEMUX | VFE_0_MODULE_LENS_EN_DEMOSAIC;
++		bool use_lin, lsc_ok = false;
 +
 +		spin_lock_irqsave(&vfe46_isp.lock, flags);
 +		wb_r = vfe46_isp.wb_r_q7;
@@ -1159,7 +1575,12 @@ bit-shift.
 +		memcpy(ccm, vfe46_isp.ccm_q8, sizeof(ccm));
 +		in_shift = vfe46_isp.gamma_in_shift;
 +		blc = vfe46_isp.gamma_blc;
++		lsc_mode = vfe46_isp.lsc_mode;
 +		vfe46_isp.gamma_bank = false;
++		vfe46_isp.lsc_bank = false;
++		vfe46_isp.lin_bank = false;
++		vfe46_isp.active_pix_w = camif_w;
++		vfe46_isp.active_pix_h = camif_h;
 +		vfe46_isp.active_pix_vfe = vfe;
 +		spin_unlock_irqrestore(&vfe46_isp.lock, flags);
 +
@@ -1198,19 +1619,31 @@ bit-shift.
 +		writel_relaxed(even_cfg, vfe->base + VFE_0_DEMUX_EVEN_CFG);
 +		writel_relaxed(odd_cfg, vfe->base + VFE_0_DEMUX_ODD_CFG);
 +
++		/*
++		 * When MESH_ROLLOFF is enabled, run LINEARIZATION first so BLC is
++		 * subtracted BEFORE DEMUX WB and radial LSC (zero corner shadow lift).
++		 */
++		use_lin = (lsc_mode != 0 && blc > 0);
++		if (use_lin) {
++			vfe46_write_linearization(vfe, false, blc);
++			lens_en |= VFE_0_MODULE_LENS_EN_LINEARIZATION;
++		}
++		if (lsc_mode != 0)
++			lsc_ok = vfe46_write_mesh_rolloff(vfe, camif_w, camif_h, false, lsc_mode);
++		if (lsc_ok)
++			lens_en |= VFE_0_MODULE_LENS_EN_MESH_ROLLOFF;
++
 +		/* Program hardware Bayer ISP blocks: DEMOSAICV4 -> CCM -> RGB_GAMMA -> CHROMA_ENHAN */
 +		vfe46_write_demosaic(vfe);
-+		vfe46_write_ccm(vfe, ccm, wb_r, wb_g, wb_b, blc);
-+		vfe46_write_rgb_gamma(vfe, false, in_shift, blc);
++		vfe46_write_ccm(vfe, ccm, wb_r, wb_g, wb_b, use_lin ? 0 : blc);
++		vfe46_write_rgb_gamma(vfe, false, in_shift, use_lin ? 0 : blc);
 +		vfe46_write_chroma_enhan(vfe);
 +
 +		/*
 +		 * Enable Bayer lens & color stages.
 +		 * CRITICAL: CHROMA_UPSAMPLE (BIT(3)) is YUV-only and MUST be 0 for Bayer!
 +		 */
-+		writel_relaxed(VFE_0_MODULE_LENS_EN_DEMUX |
-+			       VFE_0_MODULE_LENS_EN_DEMOSAIC,
-+			       vfe->base + VFE_0_MODULE_LENS_EN);
++		writel_relaxed(lens_en, vfe->base + VFE_0_MODULE_LENS_EN);
 +		writel_relaxed(VFE_0_MODULE_COLOR_EN_COLOR_CORRECTION |
 +			       VFE_0_MODULE_COLOR_EN_RGB_GAMMA |
 +			       VFE_0_MODULE_COLOR_EN_CHROMA_ENHAN,
@@ -1254,34 +1687,37 @@ bit-shift.
 +static void vfe_set_scale_cfg(struct vfe_device *vfe, struct vfe_line *line)
 +{
 +	u32 p = line->video_out.active_fmt.fmt.pix_mp.pixelformat;
-+	u32 reg;
-+	u16 input, output;
++	u32 reg, in_n, out_m, phase_mult;
 +	u8 interp_reso;
-+	u32 phase_mult;
 +
++	/*
++	 * Exact W10M qccamcore8994.sys (SUB_0051c0a8) scaler math:
++	 * IMAGE_SIZE registers take (out-1)<<16 | (in-1), while interp_reso and
++	 * phase_mult = (in << (14 + interp_reso)) / out use exact N and M.
++	 */
 +	writel_relaxed(0x3, vfe->base + VFE_0_SCALE_ENC_Y_CFG);
 +
-+	input = line->fmt[MSM_VFE_PAD_SINK].width - 1;
-+	output = line->compose.width - 1;
-+	reg = (output << 16) | input;
++	in_n = line->fmt[MSM_VFE_PAD_SINK].width;
++	out_m = line->compose.width;
++	reg = ((out_m - 1) << 16) | (in_n - 1);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_Y_H_IMAGE_SIZE);
 +
-+	interp_reso = vfe_calc_interp_reso(input, output);
-+	phase_mult = input * (1 << (14 + interp_reso)) / output;
-+	reg = (interp_reso << 28) | phase_mult;
++	interp_reso = vfe_calc_interp_reso(in_n, out_m);
++	phase_mult = (u32)(((u64)in_n << (14 + interp_reso)) / out_m);
++	reg = ((u32)interp_reso << 28) | (phase_mult & 0x1fffffU);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_Y_H_PHASE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_Y_H_STRIPE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_Y_H_PAD);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_Y_H_INIT);
 +
-+	input = line->fmt[MSM_VFE_PAD_SINK].height - 1;
-+	output = line->compose.height - 1;
-+	reg = (output << 16) | input;
++	in_n = line->fmt[MSM_VFE_PAD_SINK].height;
++	out_m = line->compose.height;
++	reg = ((out_m - 1) << 16) | (in_n - 1);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_Y_V_IMAGE_SIZE);
 +
-+	interp_reso = vfe_calc_interp_reso(input, output);
-+	phase_mult = input * (1 << (14 + interp_reso)) / output;
-+	reg = (interp_reso << 28) | phase_mult;
++	interp_reso = vfe_calc_interp_reso(in_n, out_m);
++	phase_mult = (u32)(((u64)in_n << (14 + interp_reso)) / out_m);
++	reg = ((u32)interp_reso << 28) | (phase_mult & 0x1fffffU);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_Y_V_PHASE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_Y_V_STRIPE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_Y_V_PAD);
@@ -1289,29 +1725,29 @@ bit-shift.
 +
 +	writel_relaxed(0x3, vfe->base + VFE_0_SCALE_ENC_CBCR_CFG);
 +
-+	input = line->fmt[MSM_VFE_PAD_SINK].width - 1;
-+	output = line->compose.width / 2 - 1;
-+	reg = (output << 16) | input;
++	in_n = line->fmt[MSM_VFE_PAD_SINK].width;
++	out_m = line->compose.width / 2;
++	reg = ((out_m - 1) << 16) | (in_n - 1);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_CBCR_H_IMAGE_SIZE);
 +
-+	interp_reso = vfe_calc_interp_reso(input, output);
-+	phase_mult = input * (1 << (14 + interp_reso)) / output;
-+	reg = (interp_reso << 28) | phase_mult;
++	interp_reso = vfe_calc_interp_reso(in_n, out_m);
++	phase_mult = (u32)(((u64)in_n << (14 + interp_reso)) / out_m);
++	reg = ((u32)interp_reso << 28) | (phase_mult & 0x1fffffU);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_CBCR_H_PHASE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_CBCR_H_STRIPE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_CBCR_H_PAD);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_CBCR_H_INIT);
 +
-+	input = line->fmt[MSM_VFE_PAD_SINK].height - 1;
-+	output = line->compose.height - 1;
++	in_n = line->fmt[MSM_VFE_PAD_SINK].height;
++	out_m = line->compose.height;
 +	if (p == V4L2_PIX_FMT_NV12 || p == V4L2_PIX_FMT_NV21)
-+		output = line->compose.height / 2 - 1;
-+	reg = (output << 16) | input;
++		out_m = line->compose.height / 2;
++	reg = ((out_m - 1) << 16) | (in_n - 1);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_CBCR_V_IMAGE_SIZE);
 +
-+	interp_reso = vfe_calc_interp_reso(input, output);
-+	phase_mult = input * (1 << (14 + interp_reso)) / output;
-+	reg = (interp_reso << 28) | phase_mult;
++	interp_reso = vfe_calc_interp_reso(in_n, out_m);
++	phase_mult = (u32)(((u64)in_n << (14 + interp_reso)) / out_m);
++	reg = ((u32)interp_reso << 28) | (phase_mult & 0x1fffffU);
 +	writel_relaxed(reg, vfe->base + VFE_0_SCALE_ENC_CBCR_V_PHASE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_CBCR_V_STRIPE);
 +	writel_relaxed(0, vfe->base + VFE_0_SCALE_ENC_CBCR_V_PAD);
@@ -1629,9 +2065,10 @@ bit-shift.
 +	vfe46_isp.wb_g_q7 = g;
 +	vfe46_isp.wb_b_q7 = b;
 +	if (vfe46_isp.active_pix_vfe) {
++		bool use_lin = (vfe46_isp.lsc_mode != 0 && vfe46_isp.gamma_blc > 0);
 +		vfe46_write_wb_gains(vfe46_isp.active_pix_vfe, r, g, b);
 +		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
-+				r, g, b, vfe46_isp.gamma_blc);
++				r, g, b, use_lin ? 0 : vfe46_isp.gamma_blc);
 +		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
@@ -1675,9 +2112,10 @@ bit-shift.
 +	for (i = 0; i < 9; i++)
 +		vfe46_isp.ccm_q8[i] = (s16)c[i];
 +	if (vfe46_isp.active_pix_vfe) {
++		bool use_lin = (vfe46_isp.lsc_mode != 0 && vfe46_isp.gamma_blc > 0);
 +		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
 +				vfe46_isp.wb_r_q7, vfe46_isp.wb_g_q7,
-+				vfe46_isp.wb_b_q7, vfe46_isp.gamma_blc);
++				vfe46_isp.wb_b_q7, use_lin ? 0 : vfe46_isp.gamma_blc);
 +		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
@@ -1716,12 +2154,23 @@ bit-shift.
 +	vfe46_isp.gamma_in_shift = shift;
 +	vfe46_isp.gamma_blc = blc;
 +	if (vfe46_isp.active_pix_vfe) {
++		bool use_lin = (vfe46_isp.lsc_mode != 0 && blc > 0);
 +		vfe46_isp.gamma_bank = !vfe46_isp.gamma_bank;
++		if (use_lin) {
++			vfe46_isp.lin_bank = !vfe46_isp.lin_bank;
++			vfe46_write_linearization(vfe46_isp.active_pix_vfe,
++						  vfe46_isp.lin_bank, blc);
++			vfe_reg_set(vfe46_isp.active_pix_vfe, VFE_0_MODULE_LENS_EN,
++				    VFE_0_MODULE_LENS_EN_LINEARIZATION);
++		} else {
++			vfe_reg_clr(vfe46_isp.active_pix_vfe, VFE_0_MODULE_LENS_EN,
++				    VFE_0_MODULE_LENS_EN_LINEARIZATION);
++		}
 +		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
 +				vfe46_isp.wb_r_q7, vfe46_isp.wb_g_q7,
-+				vfe46_isp.wb_b_q7, blc);
++				vfe46_isp.wb_b_q7, use_lin ? 0 : blc);
 +		vfe46_write_rgb_gamma(vfe46_isp.active_pix_vfe,
-+				      vfe46_isp.gamma_bank, shift, blc);
++				      vfe46_isp.gamma_bank, shift, use_lin ? 0 : blc);
 +		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
@@ -1746,6 +2195,70 @@ bit-shift.
 +	.get = vfe46_param_gamma_get,
 +};
 +module_param_cb(vfe46_gamma, &vfe46_gamma_ops, NULL, 0664);
++
++static int vfe46_param_lsc_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int mode;
++	unsigned long flags;
++
++	if (kstrtouint(val, 10, &mode) < 0)
++		return -EINVAL;
++	if (mode > 3)
++		return -ERANGE;
++
++	spin_lock_irqsave(&vfe46_isp.lock, flags);
++	vfe46_isp.lsc_mode = (u8)mode;
++	if (vfe46_isp.active_pix_vfe && vfe46_isp.active_pix_w && vfe46_isp.active_pix_h) {
++		struct vfe_device *vfe = vfe46_isp.active_pix_vfe;
++		bool use_lin = (mode != 0 && vfe46_isp.gamma_blc > 0);
++		bool lsc_ok = false;
++
++		if (use_lin) {
++			vfe46_isp.lin_bank = !vfe46_isp.lin_bank;
++			vfe46_write_linearization(vfe, vfe46_isp.lin_bank, vfe46_isp.gamma_blc);
++			vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_LINEARIZATION);
++		} else {
++			vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_LINEARIZATION);
++		}
++		if (mode != 0) {
++			vfe46_isp.lsc_bank = !vfe46_isp.lsc_bank;
++			lsc_ok = vfe46_write_mesh_rolloff(vfe, vfe46_isp.active_pix_w,
++							  vfe46_isp.active_pix_h,
++							  vfe46_isp.lsc_bank, (u8)mode);
++		}
++		if (lsc_ok)
++			vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_MESH_ROLLOFF);
++		else
++			vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN, VFE_0_MODULE_LENS_EN_MESH_ROLLOFF);
++
++		vfe46_isp.gamma_bank = !vfe46_isp.gamma_bank;
++		vfe46_write_ccm(vfe, vfe46_isp.ccm_q8, vfe46_isp.wb_r_q7,
++				vfe46_isp.wb_g_q7, vfe46_isp.wb_b_q7,
++				use_lin ? 0 : vfe46_isp.gamma_blc);
++		vfe46_write_rgb_gamma(vfe, vfe46_isp.gamma_bank, vfe46_isp.gamma_in_shift,
++				      use_lin ? 0 : vfe46_isp.gamma_blc);
++		vfe_reg_update(vfe, VFE_LINE_PIX);
++	}
++	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
++	return 0;
++}
++
++static int vfe46_param_lsc_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned long flags;
++	u8 mode;
++
++	spin_lock_irqsave(&vfe46_isp.lock, flags);
++	mode = vfe46_isp.lsc_mode;
++	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
++	return sysfs_emit(buf, "%u\n", mode);
++}
++
++static const struct kernel_param_ops vfe46_lsc_ops = {
++	.set = vfe46_param_lsc_set,
++	.get = vfe46_param_lsc_get,
++};
++module_param_cb(vfe46_lsc, &vfe46_lsc_ops, NULL, 0664);
 +
 +static const struct vfe_hw_ops_gen1 vfe_ops_gen1_4_6 = {
 +	.bus_connect_wm_to_rdi = vfe_bus_connect_wm_to_rdi,
