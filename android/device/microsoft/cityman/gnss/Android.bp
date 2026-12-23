@@ -1,0 +1,31 @@
+//
+// SPDX-FileCopyrightText: relumia-950xl contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Standalone AIDL IGnss V3 HAL for Microsoft Lumia 950 XL (MSM8994), talking
+// directly to the modem's QMI_LOC v2 (service 16) over kernel AF_QIPCRTR (#18).
+
+cc_binary {
+    name: "android.hardware.gnss-service.cityman",
+    relative_install_path: "hw",
+    init_rc: ["android.hardware.gnss-service.cityman.rc"],
+    vintf_fragments: ["android.hardware.gnss-service.cityman.xml"],
+    vendor: true,
+    srcs: [
+        "Gnss.cpp",
+        "QmiLocClient.cpp",
+        "service.cpp",
+    ],
+    shared_libs: [
+        "android.hardware.gnss-V3-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

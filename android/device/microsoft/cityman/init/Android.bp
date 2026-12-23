@@ -58,3 +58,9 @@ sh_binary {
     src: "cityman-audio.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-modem.sh",
+    src: "cityman-modem.sh",
+    vendor: true,
+}

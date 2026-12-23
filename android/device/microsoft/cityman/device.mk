@@ -59,12 +59,15 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 PRODUCT_PACKAGES += \
     cityman-audio.sh \
     cityman-chg-watch.sh \
+    cityman-modem.sh \
     cityman-prof.sh \
     cityman-root.sh \
     cityman-usb-heal.sh \
     cityman-wlan.sh \
     cityman-btaddr \
     cityman-wdfeed \
+    cityman-rmtfs \
+    cityman-qmi-peek \
     fstab.cityman \
     fstab.cityman.ramdisk \
     init.cityman.rc \
@@ -86,6 +89,12 @@ PRODUCT_PACKAGES += \
     media_profiles_cityman.xml
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml
+
+# Hardware GPS/GNSS (#18): AIDL IGnss V3 HAL over QMI_LOC v2 (AF_QIPCRTR service 16)
+PRODUCT_PACKAGES += \
+    android.hardware.gnss-service.cityman
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml
 
 # NFC (#15): NXP's pn8x HAL for the PN547 behind an AIDL service (nfc/Nfc.h), on /dev/pn54x
 # (the pn54x_i2c module); reader mode, host card emulation and MIFARE Classic

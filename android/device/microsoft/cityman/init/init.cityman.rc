@@ -84,6 +84,8 @@ on post-fs
     start cityman_btaddr
     # The loudspeaker (#14): the ADSP, its audio services and the card, before the audio HAL starts
     start cityman_audio
+    # Hardware GPS/GNSS (#18): MSS in RAM-only EFS low-power mode (waits >=25 s & >=3650 mV)
+    start cityman_modem
     start cityman_logcat
     trigger start_all_remoteproc
 
@@ -289,6 +291,15 @@ service cityman_btaddr /vendor/bin/cityman-btaddr
 service cityman_audio /vendor/bin/cityman-audio.sh
     user root
     group root audio
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Boots the MSS in safe RAM-only EFS low-power mode for hardware GPS/GNSS (#18): started at
+# post-fs (waits >=25 s and >=3650 mV). Guard state: /metadata/cityman/modem-state
+service cityman_modem /vendor/bin/cityman-modem.sh
+    user root
+    group root
     disabled
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0

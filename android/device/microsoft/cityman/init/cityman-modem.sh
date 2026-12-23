@@ -1,0 +1,135 @@
+#!/vendor/bin/sh
+# SPDX-FileCopyrightText: relumia-950xl contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Boots the MSM8994 Modem Subsystem (MSS) in safe RAM-only EFS mode for hardware GPS/GNSS
+# (QMI_LOC v2, service 16, #18):
+# - Strictly copies MODEM_FS1/2/G/C read-only into tmpfs /dev/efs and runs cityman-rmtfs on those
+#   RAM copies: eMMC MODEM_FS* partitions are NEVER written.
+# - Waits for uptime >= 25 s and battery >= 3650 mV so MSS boot never stacks on early boot/ADSP
+#   draw or trips UVLO on a sagging cell.
+# - Crash-loop guard in /metadata/cityman/modem-state ("trying" -> "ok" after 60 s; skips once on
+#   a prior failed boot; /metadata/cityman/modem-off disables permanently).
+# - Opens DATA5_CNTL via DPM and transitions MSS from boot mode 5 ("shutting down") to mode 1
+#   ("low power": cellular TX/RX off, GNSS engine active without a SIM).
+
+D=/metadata/cityman
+G=$D/modem-state
+EFS=/dev/efs
+BYNAME=/dev/block/platform/soc@0/f9824900.mmc/by-name
+log() { echo "cityman-modem: $*" > /dev/kmsg; }
+
+if [ -e $D/modem-off ]; then
+	log "off ($D/modem-off)"
+	exit 0
+fi
+if [ "$(cat $G 2>/dev/null)" = trying ]; then
+	echo skipped > $G
+	sync
+	log "previous boot did not finish modem bring-up: skipping once"
+	exit 0
+fi
+
+# Wait until uptime >= 25 s so ADSP, display, GPU, and early init finish first.
+while [ "$(cut -d. -f1 /proc/uptime)" -lt 25 ]; do
+	sleep 2
+done
+
+# Battery voltage safety gate (>= 3650 mV).
+VBAT=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null || cat /sys/class/power_supply/qcom-pmi8994-fg/voltage_now 2>/dev/null || echo 0)
+if [ "$VBAT" -gt 0 ] && [ "$VBAT" -lt 3650000 ]; then
+	log "battery voltage too low ($((VBAT / 1000)) mV < 3650 mV); deferring MSS boot"
+	exit 0
+fi
+
+echo trying > $G
+sync
+
+for m in qrtr qrtr-smd qmi_helpers mdt_loader qcom_pil_info qcom_common qcom_sysmon \
+	qcom_q6v5 rmtfs_mem wwan rpmsg_wwan_ctrl qcom_q6v5_mss; do
+	/vendor/bin/modprobe -d /vendor/lib/modules $m || log "modprobe $m failed: $?"
+done
+
+i=0
+while [ $i -lt 20 ] && [ ! -e /dev/qcom_rmtfs_mem1 ]; do
+	sleep 0.5
+	i=$((i + 1))
+done
+if [ ! -e /dev/qcom_rmtfs_mem1 ]; then
+	log "no /dev/qcom_rmtfs_mem1 after 10 s"
+	echo normtfs > $G
+	sync
+	exit 1
+fi
+
+mkdir -p $EFS
+chmod 0700 $EFS
+for pair in MODEM_FS1:modem_fs1 MODEM_FS2:modem_fs2 MODEM_FSG:modem_fsg MODEM_FSC:modem_fsc; do
+	part=${pair%%:*}
+	out=${pair##*:}
+	src="$BYNAME/$part"
+	if [ -e "$src" ] && [ ! -s "$EFS/$out" ]; then
+		dd if="$src" of="$EFS/$out" bs=65536 2>/dev/null || log "copy $part failed"
+	fi
+done
+
+if ! pidof cityman-rmtfs >/dev/null 2>&1; then
+	/vendor/bin/cityman-rmtfs -o $EFS >/dev/null 2>&1 &
+	sleep 1
+fi
+if ! pidof cityman-rmtfs >/dev/null 2>&1; then
+	log "cityman-rmtfs failed to start"
+	echo rmtfs_fail > $G
+	sync
+	exit 1
+fi
+
+R=""
+for r in /sys/class/remoteproc/remoteproc*; do
+	case "$(readlink -f "$r/device" 2>/dev/null)" in
+	*fc880000*) R="$r"; break ;;
+	esac
+done
+if [ -z "$R" ]; then
+	log "no MSS remoteproc@fc880000 found"
+	echo norproc > $G
+	sync
+	exit 1
+fi
+
+if [ "$(cat "$R/state" 2>/dev/null)" != running ]; then
+	log "starting MSS ($R) at $(cut -d' ' -f1 /proc/uptime) s (vbat=$((VBAT / 1000)) mV)"
+	echo start > "$R/state" 2>/dev/null || log "MSS start write failed"
+fi
+
+i=0
+while [ $i -lt 30 ] && [ "$(cat "$R/state" 2>/dev/null)" != running ]; do
+	sleep 0.5
+	i=$((i + 1))
+done
+if [ "$(cat "$R/state" 2>/dev/null)" != running ]; then
+	log "MSS failed to reach running (state=$(cat "$R/state" 2>/dev/null))"
+	echo boot_fail > $G
+	sync
+	exit 1
+fi
+
+# Open DATA5_CNTL via QMI Data Port Mapper and set DMS mode 1 (low power: RF off, GNSS active).
+sleep 2
+/vendor/bin/cityman-qmi-peek dpm DATA5_CNTL >/dev/null 2>&1 || log "dpm DATA5_CNTL failed"
+i=0
+while [ $i -lt 20 ] && [ ! -e /dev/wwan0qmi0 ]; do
+	sleep 0.5
+	i=$((i + 1))
+done
+if [ -e /dev/wwan0qmi0 ]; then
+	/vendor/bin/cityman-qmi-peek -d /dev/wwan0qmi0 lowpower >/dev/null 2>&1 || log "DMS lowpower failed"
+	log "MSS running in low-power mode (GNSS QMI_LOC ready) at $(cut -d' ' -f1 /proc/uptime) s"
+else
+	log "MSS running (no /dev/wwan0qmi0 yet; GNSS QMI_LOC over QRTR active)"
+fi
+
+setprop vendor.cityman.modem.ready 1
+sleep 60
+echo ok > $G
+sync

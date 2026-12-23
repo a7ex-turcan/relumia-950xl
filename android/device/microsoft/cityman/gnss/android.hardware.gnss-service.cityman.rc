@@ -1,0 +1,4 @@
+service vendor.gnss_hal_service /vendor/bin/hw/android.hardware.gnss-service.cityman
+    class hal
+    user gps
+    group system gps inet

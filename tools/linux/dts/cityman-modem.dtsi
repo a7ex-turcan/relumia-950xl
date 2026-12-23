@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * cityman (Lumia 950 XL): MSM8994 Modem Subsystem (MSS, QDSP6v55) & GNSS (#18).
+ *
+ * Inert until qcom_q6v5_mss and rmtfs_mem are loaded (kept out of Android's
+ * modules.load and started by cityman-modem.sh under a crash-loop guard).
+ *
+ * Physical memory map verified from ACPI DSDT (PILC.PGCM 0x07000000..0x0e900000),
+ * W10M SYSTEM\qcSubsystemLoad, and ELF headers:
+ * - 0x06e80000..0x07000000 (1.5 MiB, mba_mem): ACPI RMTB MPSS EFS (qcom,rmtfs-mem, client 1).
+ *   rfsa_mpss_mem (0x06e70000) is wrongly tagged qcom,rmtfs-mem in octagon.dtsi and disabled here.
+ * - 0x07000000..0x0ca00000 (90 MiB, mpss_mem): MPSS qcdsp28994.mbn.
+ * - 0x0ca00000..0x0e200000 (24 MiB, adsp_mem): ADSP qcadsp8994.mbn.
+ * - 0x0e200000..0x0e700000 (5 MiB, venus_mem): Qualcomm Venus qcvss8994.mbn (active!).
+ * - 0x0e700000..0x0e704000 (16 KiB, pil_metadata_mem): PIL MDT metadata.
+ * - 0x0e800000..0x0e900000 (1 MiB, mss_mba_mem): dedicated MBA load buffer (cityman/mba.b00,
+ *   0x59cd0 B), split from octagon's unused memory@e704000 strictly inside PILC.PGCM with
+ *   zero overlap against active Venus, ADSP, MPSS, rmtfs, or cnss_mem (0x0ef00000).
+ */
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/power/qcom-rpmpd.h>
+
+&rfsa_mpss_mem {
+	status = "disabled";
+};
+
+&mba_mem {
+	compatible = "qcom,rmtfs-mem";
+	qcom,client-id = <1>;
+};
+
+&{/reserved-memory} {
+	/delete-node/ memory@e704000;
+
+	memory@e704000 {
+		reg = <0 0x0e704000 0 0x000fc000>;
+		no-map;
+	};
+
+	mss_mba_mem: memory@e800000 {
+		reg = <0 0x0e800000 0 0x00100000>;
+		no-map;
+	};
+
+	memory@e900000 {
+		reg = <0 0x0e900000 0 0x00600000>;
+		no-map;
+	};
+};
+
+&soc {
+	mss_halt: syscon@fd485000 {
+		compatible = "syscon";
+		reg = <0xfd485000 0x400>;
+	};
+
+	remoteproc@fc880000 {
+		compatible = "qcom,msm8994-mss-pil";
+		reg = <0xfc880000 0x100>, <0xfc820000 0x020>;
+		reg-names = "qdsp6", "rmb";
+
+		interrupts-extended = <&intc GIC_SPI 24 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 1 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 2 IRQ_TYPE_EDGE_RISING>,
+				      <&modem_smp2p_in 3 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "wdog", "fatal", "ready", "handover", "stop-ack";
+
+		clocks = <&rpmcc RPM_SMD_MSS_CFG_AHB_CLK>,
+			 <&gcc GCC_MSS_Q6_BIMC_AXI_CLK>,
+			 <&gcc GCC_BOOT_ROM_AHB_CLK>,
+			 <&gcc GPLL0_OUT_MSSCC>,
+			 <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "iface", "bus", "mem", "gpll0_mss", "xo";
+
+		resets = <&gcc MSS_RESET>;
+		reset-names = "mss_restart";
+
+		qcom,halt-regs = <&mss_halt 0x180 0x200 0x280>;
+
+		qcom,smem-states = <&modem_smp2p_out 0>;
+		qcom,smem-state-names = "stop";
+
+		power-domains = <&rpmpd MSM8994_VDDMX>, <&rpmpd MSM8994_VDDCX>;
+		power-domain-names = "mx", "cx";
+
+		pll-supply = <&vreg_l12a_1p8>;
+		mss-supply = <&vreg_s7a_1p0>;
+
+		firmware-name = "cityman/mba.b00", "cityman/qcdsp28994.mbn";
+
+		mba {
+			memory-region = <&mss_mba_mem>;
+		};
+
+		mpss {
+			memory-region = <&mpss_mem>;
+		};
+
+		metadata {
+			memory-region = <&pil_metadata_mem>;
+		};
+
+		smd-edge {
+			interrupts = <GIC_SPI 25 IRQ_TYPE_EDGE_RISING>;
+			label = "modem";
+			mboxes = <&apcs 12>;
+			qcom,smd-edge = <0>;
+			qcom,remote-pid = <1>;
+		};
+	};
+};
