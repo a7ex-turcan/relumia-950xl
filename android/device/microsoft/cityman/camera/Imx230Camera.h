@@ -2,10 +2,9 @@
  * SPDX-FileCopyrightText: relumia-950xl contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * V4L2 / Media Controller pipeline + multi-threaded NEON CPU Bayer ISP +
- * ROHM BU242xx OIS/AF control for the Lumia 950 XL rear 20 MP Sony IMX230
- * (2x2 hardware-binned 2672x2008 viewfinder + on-demand full 5344x4016 20 MP
- * RAW12P capture via MSM8994 CAMSS, #16).
+ * V4L2 / Media Controller pipeline + MSM8994 VFE 4.6 hardware Bayer-to-NV12 ISP
+ * (with automatic CPU NEON fallback) + Microsoft 0AEACA05.dcc color science +
+ * ROHM BU242xx OIS/AF control for the Lumia 950 XL rear 20 MP Sony IMX230 (#16).
  */
 #pragma once
 
@@ -45,6 +44,8 @@ class Imx230Camera {
     static constexpr int kRawH = 2008;
     static constexpr int kQuadW = kRawW / 2;  // 1336
     static constexpr int kQuadH = kRawH / 2;  // 1004
+    static constexpr int kPixW = 1280;        // VFE 4.6 hardware Bayer->NV12 output
+    static constexpr int kPixH = 960;
     static constexpr int kNumBufs = 4;
 
     // ROHM BU242xx focus DAC range (from W10M qccamrearsensor_primarySMIApp8994.sys)
@@ -56,41 +57,49 @@ class Imx230Camera {
     Imx230Camera();
     ~Imx230Camera();
 
-    // Opens /dev/media0 + subdevs + BU242xx lens (if present) + /dev/video0,
-    // configures 2x2 hardware binning (5344x4016 -> 2672x2008 pRCC), and starts streaming.
+    // Opens /dev/media0 + subdevs + BU242xx lens + VFE 4.6 PIX (NV12) or RDI0 (pRCC fallback)
+    // and starts streaming 2x2 binned preview at 31.71 fps.
     bool start();
     void stop();
     bool isRunning() const { return mStreaming; }
+    bool isHwIsp() const { return mUseHwIsp; }
     bool hasLens() const { return mLensFd >= 0; }
+    bool isAfScanning() const {
+        return mAfPhase == AfPhase::CoarseSweep || mAfPhase == AfPhase::FineSweep ||
+               mAfPhase == AfPhase::SettleLock;
+    }
 
-    // Acquires the latest RAW12P frame (draining stale queued frames if available).
-    // Returns buffer index >= 0 on success (must call releaseFrame), or -1 on timeout/error.
+    // Acquires the latest frame (NV12 when isHwIsp(), RAW12P otherwise), draining stale buffers.
     int acquireFrame(const uint8_t** outData, size_t* outBytes, int64_t* outTimestampNs,
                      int timeoutMs = 2000);
     void releaseFrame(int bufIndex);
 
-    // On-demand full-resolution 20 MP (5344x4016 pRCC) capture: temporarily switches
-    // the pipeline to 1x1 native resolution (trading preview digital gain into OIS-stabilized
-    // integration time in low light), grabs one clean frame, and restores 2x2 binned preview.
+    // On-demand full-resolution 20 MP (5344x4016 pRCC) capture over VFE0 RDI0: temporarily
+    // switches ISPIF to RDI0 at 1x1 native resolution, grabs one settled frame, and restores
+    // hardware PIX NV12 preview.
     bool captureFullResFrame(std::vector<uint8_t>& outRaw);
 
-    // Updates fast-converging FPS-aware AE, Planckian-prior Gray-World AWB, and noise-thresholded
-    // CDAF / manual focus on ROHM BU242xx.
-    void update3A(const uint8_t* raw, size_t bytes, int32_t aeCompSteps, bool aeLock, bool awbLock,
-                  uint8_t aePrecap, const MeteringRegion& aeRegion, uint8_t afMode,
+    // Updates AE, 0AEACA05.dcc Planckian AWB + live VFE 4.6 HW WB/CCM, and zero-wave CDAF.
+    void update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSteps, bool aeLock,
+                  bool awbLock, uint8_t aePrecap, const MeteringRegion& aeRegion, uint8_t afMode,
                   uint8_t afTrigger, float focusDistanceDiopters, const MeteringRegion& afRegion,
                   bool oisOn, int32_t minFps = 10);
 
-    // Fast multi-threaded L1-cached separable NEON 12-bit packed SRGGB -> YCbCr_420_888
-    // with factory D65 CCM + sRGB S-curve + pairwise chroma anti-aliasing.
-    void renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, int dstW, int dstH,
+    // Renders either hardware VFE 4.6 NV12 (fast memcpy / bilinear resize) or RAW12P fallback
+    // into an Android YCbCr_420_888 buffer.
+    void renderToYCbCr(const uint8_t* frame, const android_ycbcr& dst, int dstW, int dstH,
                        const CropRect& activeCrop) const;
 
-    // Multi-threaded 5x5 Hamilton-Adams edge-directed Bayer demosaic + factory D65 CCM +
+    // Multi-threaded 5x5 Hamilton-Adams Bayer demosaic + 0AEACA05.dcc CCT-interpolated CCM +
     // ISO-adaptive bilateral chroma denoise & cored unsharp mask + rotation + EXIF APP1 -> JPEG.
     size_t renderToJpeg(const uint8_t* raw, int srcW, int srcH, int dstW, int dstH, int quality,
                         int orientationDeg, const CropRect& activeCrop, uint8_t* dst,
                         size_t maxDstBytes) const;
+
+    // Fast JPEG encode directly from hardware VFE 4.6 NV12 (used for <=1280x960 video snapshots).
+    size_t renderNv12ToJpeg(const uint8_t* nv12, int srcW, int srcH, int dstW, int dstH,
+                            int quality, int orientationDeg, const CropRect& activeCrop,
+                            uint8_t* dst, size_t maxDstBytes) const;
 
     int64_t exposureNs() const;
     int32_t iso() const;
@@ -107,13 +116,25 @@ class Imx230Camera {
     };
 
     bool discoverTopology();
-    bool configureAndStartStream(int w, int h, int numBufs);
+    bool switchIspifRoute(bool toPix);
+    bool configureAndStartPixStream(int numBufs);
+    bool configureAndStartRdiStream(int w, int h, int numBufs);
     void stopStreamOnly();
     void applyExposureAndGain();
+    void applyHwIspParams(bool force = false);
+    void updateCcmForCct();
     int queryMaxExposure() const;
+    void querySensorLineNs();
     void setLensFocus(int dac);
     void setLensOis(bool enable);
-    uint64_t computeSharpness(const uint8_t* raw, int bpl, const MeteringRegion& afRegion) const;
+    uint64_t computeSharpnessRaw(const uint8_t* raw, int bpl, const MeteringRegion& afRegion) const;
+    uint64_t computeSharpnessNv12(const uint8_t* nv12, const MeteringRegion& afRegion) const;
+    void computeLumaGridNv12(const uint8_t* nv12, float outGrid[48]) const;
+    void computeLumaGridRaw(const uint8_t* raw, int bpl, float outGrid[48]) const;
+    void renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& dst, int dstW, int dstH,
+                           const CropRect& activeCrop) const;
+    void renderRawToYCbCr(const uint8_t* raw, const android_ycbcr& dst, int dstW, int dstH,
+                          const CropRect& activeCrop) const;
     void initLuts();
 
     // Lightweight persistent 3-way parallel row executor (2 helper threads + caller).
@@ -121,9 +142,15 @@ class Imx230Camera {
     void helperLoop(int id);
 
     // Discovered V4L2 device paths
-    std::string mDevPhy, mDevCsid, mDevIspif, mDevVfe, mDevVideo;
+    std::string mDevPhy, mDevCsid, mDevIspif;
+    std::string mDevVfeRdi, mDevVideoRdi;
+    std::string mDevVfePix, mDevVideoPix;
     std::string mDevBinner, mDevScaler, mDevPixelArray, mDevLens;
-    uint32_t mEntPhy = 0, mEntCsid = 0, mEntIspif = 0, mEntVfe = 0;
+    uint32_t mEntPhy = 0, mEntCsid = 0, mEntIspif = 0;
+    uint32_t mEntVfeRdi = 0, mEntVfePix = 0;
+    bool mHwIspAvailable = false;
+    bool mUseHwIsp = false;
+    bool mRouteIsPix = false;
 
     int mVideoFd = -1;
     int mPixelArrayFd = -1;
@@ -131,25 +158,30 @@ class Imx230Camera {
     bool mStreaming = false;
     int mStreamW = kRawW;
     int mStreamH = kRawH;
+    int64_t mLineNs = 15058LL;
     MmapBuf mBufs[kNumBufs];
 
-    // 3A state (4500K neutral indoor/daylight start: R=1.58, B=1.48)
+    // 3A state (4000K-4500K neutral indoor start from 0AEACA05.dcc)
     int mExposure = 1100;
     int mMaxExposure = 2074;
     int mGain = 128;
     int mDigitalGain = 256;  // V4L2_CID_DIGITAL_GAIN (256 = 1.0x .. 640 = 2.5x)
     int64_t mStillExposureNs = 0;
     int32_t mStillIso = 0;
-    float mRGain = 1.58f;
-    float mBGain = 1.48f;
+    float mRGain = 1.62f;
+    float mBGain = 1.72f;
+    float mCct = 4300.0f;
+    int mCcmQ8[9] = {540, -212, -72, -100, 463, -107, -8, -282, 546};
+    int mLastHwWbR = -1, mLastHwWbB = -1;
+    int mLastHwCcm[9] = {0};
     int mFrameCount = 0;
     int64_t mFpsWindowStartNs = 0;
     int mFpsWindowFrames = 0;
     mutable int64_t mIspAccumNs = 0;
     mutable int mIspSamples = 0;
 
-    // BU242xx AF / OIS & AE state
-    enum class AfPhase { Idle, CoarseSweep, FineSweep, Locked };
+    // BU242xx AF / OIS & AE state (zero-wave scene-change-gated CDAF)
+    enum class AfPhase { Idle, CoarseSweep, FineSweep, SettleLock, Locked };
     AfPhase mAfPhase = AfPhase::Idle;
     uint8_t mAeState = 1;  // ANDROID_CONTROL_AE_STATE_SEARCHING until converged
     uint8_t mAfState = 0;  // ANDROID_CONTROL_AF_STATE_INACTIVE
@@ -164,12 +196,17 @@ class Imx230Camera {
     uint64_t mWorstSharpness = 0;
     uint64_t mFineScores[3] = {0, 0, 0};
     uint64_t mLockedSharpness = 0;
+    float mLockedLumaGrid[48] = {0};
+    float mPrevLumaGrid[48] = {0};
+    bool mHasLockedGrid = false;
+    bool mSceneChanged = false;
+    int mSceneStableFrames = 0;
     int mCafCooldown = 0;
 
     uint8_t mGammaLut[1024];
     uint16_t mLscLut[65];
 
-    // Persistent 3-way worker pool (2 helpers + caller: leaves A57 headroom & runs cooler)
+    // Persistent 3-way worker pool (2 helpers + caller: used for 20 MP JPEG & scaled video)
     static constexpr int kNumHelpers = 2;
     mutable std::mutex mPoolLock;
     mutable std::condition_variable mPoolCv;

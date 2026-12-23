@@ -58,6 +58,14 @@ on post-fs
     # Kernel modules (display, GPU, Wi-Fi, BT, sensors, battery, haptics, NFC ...);
     # the list and its order come from the kernel build (modules.load)
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -s -d /vendor/lib/modules --all=/vendor/lib/modules/modules.load
+    # Let the camera provider HAL (user cameraserver, group camera) update VFE 4.6 hardware
+    # Bayer ISP AWB/CCM/gamma registers live (#16)
+    chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_wb
+    chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_ccm
+    chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_gamma
+    chmod 0664 /sys/module/qcom_camss/parameters/vfe46_wb
+    chmod 0664 /sys/module/qcom_camss/parameters/vfe46_ccm
+    chmod 0664 /sys/module/qcom_camss/parameters/vfe46_gamma
     # The PMIC watchdog from here on (#46, cityman-wdfeed.c): until now the kernel fed it, for at
     # most watchdog.open_timeout s (the command line), so a boot stuck before this line (the module
     # load above included) resets the phone into the Linux shell

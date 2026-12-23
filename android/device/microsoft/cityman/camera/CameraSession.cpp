@@ -700,14 +700,15 @@ void CameraSession::processOne(PendingRequest& req) {
     const CropRect activeCrop = getCropRegion(req.settings);
 
     // Check whether any requested BLOB stream needs native 20 MP (5344x4016) capture.
+    const int previewSrcW = mCamera.isHwIsp() ? Imx230Camera::kPixW : Imx230Camera::kRawW;
+    const int previewSrcH = mCamera.isHwIsp() ? Imx230Camera::kPixH : Imx230Camera::kRawH;
     bool needFull20MP = false;
     {
         std::lock_guard<std::mutex> l(mLock);
         for (const auto& pb : req.buffers) {
             auto it = mStreams.find(pb.streamId);
             if (it != mStreams.end() && it->second.format == PixelFormat::BLOB &&
-                (it->second.width > Imx230Camera::kRawW ||
-                 it->second.height > Imx230Camera::kRawH)) {
+                (it->second.width > previewSrcW || it->second.height > previewSrcH)) {
                 needFull20MP = true;
                 break;
             }
@@ -717,7 +718,7 @@ void CameraSession::processOne(PendingRequest& req) {
     std::vector<uint8_t> fullResRaw;
     bool releasedEarly = false;
     if (needFull20MP) {
-        // Fill any YCbCr preview buffer from the already-acquired 2x2 binned frame first.
+        // Fill any YCbCr preview buffer from the already-acquired preview frame first.
         for (auto& pb : req.buffers) {
             Stream stream {};
             {
@@ -744,8 +745,21 @@ void CameraSession::processOne(PendingRequest& req) {
         }
         mCamera.releaseFrame(bufIdx);
         releasedEarly = true;
+
+        // If BU242xx CDAF is mid-sweep, finish locking (up to ~0.8 s) before switching to 20 MP.
+        for (int waitF = 0; waitF < 25 && mCamera.isAfScanning(); waitF++) {
+            const uint8_t* wf = nullptr;
+            size_t wb = 0;
+            int64_t wts = 0;
+            int widx = mCamera.acquireFrame(&wf, &wb, &wts, 100);
+            if (widx < 0 || !wf) break;
+            mCamera.update3A(wf, wb, aeComp, aeLock, awbLock, precap, aeReg, afMode,
+                             ANDROID_CONTROL_AF_TRIGGER_IDLE, focusDist, afReg, oisOn, minFps);
+            mCamera.releaseFrame(widx);
+        }
+
         if (!mCamera.captureFullResFrame(fullResRaw)) {
-            LOG(WARNING) << "20 MP switch failed; falling back to next binned frame";
+            LOG(WARNING) << "20 MP switch failed; falling back to next preview frame";
         }
     }
 
@@ -784,16 +798,28 @@ void CameraSession::processOne(PendingRequest& req) {
                 if (ptr && blobSize > sizeof(CameraBlob)) {
                     uint8_t* dst = static_cast<uint8_t*>(ptr);
                     size_t maxJpeg = blobSize - sizeof(CameraBlob);
-                    const uint8_t* jpgSrc = (!fullResRaw.empty()) ? fullResRaw.data() : raw;
-                    const int jpgSrcW =
-                            (!fullResRaw.empty()) ? Imx230Camera::kFullW : Imx230Camera::kRawW;
-                    const int jpgSrcH =
-                            (!fullResRaw.empty()) ? Imx230Camera::kFullH : Imx230Camera::kRawH;
                     size_t jpegBytes = 0;
-                    if (jpgSrc) {
-                        jpegBytes = mCamera.renderToJpeg(jpgSrc, jpgSrcW, jpgSrcH, stream.width,
-                                                         stream.height, jpegQuality, jpegOrient,
-                                                         activeCrop, dst, maxJpeg);
+                    int jpgSrcW = previewSrcW;
+                    int jpgSrcH = previewSrcH;
+                    if (!fullResRaw.empty()) {
+                        jpgSrcW = Imx230Camera::kFullW;
+                        jpgSrcH = Imx230Camera::kFullH;
+                        jpegBytes = mCamera.renderToJpeg(fullResRaw.data(), jpgSrcW, jpgSrcH,
+                                                         stream.width, stream.height, jpegQuality,
+                                                         jpegOrient, activeCrop, dst, maxJpeg);
+                    } else if (!releasedEarly && raw) {
+                        if (mCamera.isHwIsp()) {
+                            jpegBytes = mCamera.renderNv12ToJpeg(raw, Imx230Camera::kPixW,
+                                                                 Imx230Camera::kPixH, stream.width,
+                                                                 stream.height, jpegQuality,
+                                                                 jpegOrient, activeCrop, dst,
+                                                                 maxJpeg);
+                        } else {
+                            jpegBytes = mCamera.renderToJpeg(raw, Imx230Camera::kRawW,
+                                                             Imx230Camera::kRawH, stream.width,
+                                                             stream.height, jpegQuality, jpegOrient,
+                                                             activeCrop, dst, maxJpeg);
+                        }
                     }
                     if (jpegBytes > 0) {
                         CameraBlob blob;

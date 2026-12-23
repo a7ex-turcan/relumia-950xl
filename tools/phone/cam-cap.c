@@ -220,6 +220,26 @@ static int cmd_scrop(const char *sdev, unsigned pad, int l, int t, unsigned w, u
     return 0;
 }
 
+static int cmd_scomp(const char *sdev, unsigned pad, int l, int t, unsigned w, unsigned h) {
+    int fd = open(sdev, O_RDWR);
+    if (fd < 0) { perror("open subdev"); return 1; }
+    struct v4l2_subdev_selection sel;
+    memset(&sel, 0, sizeof(sel));
+    sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+    sel.pad = pad;
+    sel.target = V4L2_SEL_TGT_COMPOSE;
+    sel.r.left = l; sel.r.top = t; sel.r.width = w; sel.r.height = h;
+    if (xioctl(fd, VIDIOC_SUBDEV_S_SELECTION, &sel) < 0) {
+        perror("VIDIOC_SUBDEV_S_SELECTION(COMPOSE)");
+        close(fd);
+        return 1;
+    }
+    printf("scomp %s pad%u -> (%d,%d)/%ux%u OK\n",
+           sdev, pad, sel.r.left, sel.r.top, sel.r.width, sel.r.height);
+    close(fd);
+    return 0;
+}
+
 static int cmd_sctrl(const char *sdev, unsigned id, long long val) {
     int fd = open(sdev, O_RDWR);
     if (fd < 0) { perror("open subdev"); return 1; }
@@ -321,21 +341,27 @@ static int cmd_grab(const char *vdev, unsigned w, unsigned h, const char *fourcc
         if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) { perror("DQBUF"); ret = 1; break; }
         uint8_t *p = (uint8_t *)bufs[b.index];
         size_t nb = pl.bytesused ? pl.bytesused : lens[b.index];
-        uint64_t sum = 0, nz = 0;
-        uint8_t mn = 255, mx = 0;
-        for (size_t k = 0; k < nb; k++) {
-            uint8_t v = p[k];
-            sum += v;
-            if (v) nz++;
-            if (v < mn) mn = v;
-            if (v > mx) mx = v;
-        }
-        printf("frame %u: seq=%u bytes=%zu min=%u max=%u mean=%.2f nonzero=%.1f%%\n",
-               f, b.sequence, nb, mn, mx, nb ? (double)sum / nb : 0.0,
-               nb ? 100.0 * nz / nb : 0.0);
-        if (f + 1 == nframes && out_path && strcmp(out_path, "-") != 0) {
-            FILE *fp = fopen(out_path, "wb");
-            if (fp) { fwrite(p, 1, nb, fp); fclose(fp); printf("saved %s (%zu B)\n", out_path, nb); }
+        if (out_path && strcmp(out_path, "bench") == 0) {
+            if (f == 0 || f + 1 == nframes)
+                printf("frame %u: seq=%u bytes=%zu ts=%ld.%06ld\n",
+                       f, b.sequence, nb, (long)b.timestamp.tv_sec, (long)b.timestamp.tv_usec);
+        } else {
+            uint64_t sum = 0, nz = 0;
+            uint8_t mn = 255, mx = 0;
+            for (size_t k = 0; k < nb; k++) {
+                uint8_t v = p[k];
+                sum += v;
+                if (v) nz++;
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            printf("frame %u: seq=%u bytes=%zu min=%u max=%u mean=%.2f nonzero=%.1f%%\n",
+                   f, b.sequence, nb, mn, mx, nb ? (double)sum / nb : 0.0,
+                   nb ? 100.0 * nz / nb : 0.0);
+            if (f + 1 == nframes && out_path && strcmp(out_path, "-") != 0) {
+                FILE *fp = fopen(out_path, "wb");
+                if (fp) { fwrite(p, 1, nb, fp); fclose(fp); printf("saved %s (%zu B)\n", out_path, nb); }
+            }
         }
         if (xioctl(fd, VIDIOC_QBUF, &b) < 0) { perror("re-QBUF"); ret = 1; break; }
     }
@@ -365,6 +391,8 @@ int main(int argc, char **argv) {
         return cmd_sfmt(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), strtoul(argv[6], NULL, 0));
     if (!strcmp(argv[1], "scrop") && argc == 8)
         return cmd_scrop(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
+    if (!strcmp(argv[1], "scomp") && argc == 8)
+        return cmd_scomp(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]), atoi(argv[6]), atoi(argv[7]));
     if (!strcmp(argv[1], "sctrl") && argc == 5)
         return cmd_sctrl(argv[2], strtoul(argv[3], NULL, 0), strtoll(argv[4], NULL, 0));
     if (!strcmp(argv[1], "grab") && argc == 8)
