@@ -132,8 +132,9 @@ class Imx230Camera {
     MmapBuf mBufs[kNumBufs];
 
     // 3A state (D65 neutral from 0AEACA05.dcc ColorMatrix2: R=1.64, B=1.06)
-    int mExposure = 1500;
+    int mExposure = 2000;
     int mGain = 128;
+    int mDigitalGain = 256;  // V4L2_CID_DIGITAL_GAIN (256 = 1.0x .. 1024 = 4.0x)
     float mRGain = 1.64f;
     float mBGain = 1.06f;
     int mFrameCount = 0;
@@ -155,14 +156,15 @@ class Imx230Camera {
     int mBestDac = kFocusInf;
     int mFineCenterDac = kFocusInf;
     uint64_t mBestSharpness = 0;
+    uint64_t mFineScores[3] = {0, 0, 0};
     uint64_t mLockedSharpness = 0;
     int mCafCooldown = 0;
 
     uint8_t mGammaLut[1024];
     uint16_t mLscLut[65];
 
-    // Persistent worker pool for parallel ISP row slices
-    static constexpr int kNumHelpers = 3;
+    // Persistent 3-way worker pool (2 helpers + caller: leaves A57 headroom & runs cooler)
+    static constexpr int kNumHelpers = 2;
     mutable std::mutex mPoolLock;
     mutable std::condition_variable mPoolCv;
     mutable std::condition_variable mPoolDoneCv;

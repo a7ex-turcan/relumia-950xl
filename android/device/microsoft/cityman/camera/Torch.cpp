@@ -46,7 +46,7 @@ std::vector<uint8_t> characteristics() {
 
     const uint8_t facing = ANDROID_LENS_FACING_BACK;
     add(ANDROID_LENS_FACING, &facing, 1);
-    const int32_t orientation = 90;
+    const int32_t orientation = 270;
     add(ANDROID_SENSOR_ORIENTATION, &orientation, 1);
     const uint8_t flash = ANDROID_FLASH_INFO_AVAILABLE_TRUE;
     add(ANDROID_FLASH_INFO_AVAILABLE, &flash, 1);
@@ -64,9 +64,9 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, physSize, 2);
     const uint8_t tsSource = ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
     add(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, &tsSource, 1);
-    const int32_t sensRange[] = {100, 800};
+    const int32_t sensRange[] = {100, 3200};
     add(ANDROID_SENSOR_INFO_SENSITIVITY_RANGE, sensRange, 2);
-    const int64_t expRange[] = {160000LL, 64000000LL};
+    const int64_t expRange[] = {244000LL, 100000000LL};
     add(ANDROID_SENSOR_INFO_EXPOSURE_TIME_RANGE, expRange, 2);
     const int64_t maxFrameDur = 100000000LL;
     add(ANDROID_SENSOR_INFO_MAX_FRAME_DURATION, &maxFrameDur, 1);
