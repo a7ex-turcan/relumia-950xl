@@ -49,8 +49,8 @@ class Imx230Camera {
 
     // ROHM BU242xx focus DAC range (from W10M qccamrearsensor_primarySMIApp8994.sys)
     static constexpr int kFocusMin = 150;
-    static constexpr int kFocusInf = 280;
-    static constexpr int kFocusMacro = 680;
+    static constexpr int kFocusInf = 265;
+    static constexpr int kFocusMacro = 670;
     static constexpr int kFocusMax = 850;
 
     Imx230Camera();
@@ -133,15 +133,15 @@ class Imx230Camera {
     int mStreamH = kRawH;
     MmapBuf mBufs[kNumBufs];
 
-    // 3A state (D65 neutral from 0AEACA05.dcc ColorMatrix2: R=1.64, B=1.06)
+    // 3A state (4500K neutral indoor/daylight start: R=1.58, B=1.48)
     int mExposure = 1100;
     int mMaxExposure = 2074;
     int mGain = 128;
     int mDigitalGain = 256;  // V4L2_CID_DIGITAL_GAIN (256 = 1.0x .. 640 = 2.5x)
     int64_t mStillExposureNs = 0;
     int32_t mStillIso = 0;
-    float mRGain = 1.64f;
-    float mBGain = 1.06f;
+    float mRGain = 1.58f;
+    float mBGain = 1.48f;
     int mFrameCount = 0;
     int64_t mFpsWindowStartNs = 0;
     int mFpsWindowFrames = 0;
@@ -161,6 +161,7 @@ class Imx230Camera {
     int mBestDac = kFocusInf;
     int mFineCenterDac = kFocusInf;
     uint64_t mBestSharpness = 0;
+    uint64_t mWorstSharpness = 0;
     uint64_t mFineScores[3] = {0, 0, 0};
     uint64_t mLockedSharpness = 0;
     int mCafCooldown = 0;
