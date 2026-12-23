@@ -1,0 +1,84 @@
+ASoC: tas2552: apply W10M TAS2553 battery-tracking limiter and Class-G APT init (#14)
+
+The Microsoft Lumia 950 XL uses a TI TAS2553 speaker amplifier on I2C2 (0x40),
+driven through mainline's tas2552 driver. Disassembly of Windows 10 Mobile's
+ACPI DSDT (AUDD.HPAM) and qcauddev8994.sys shows seven TAS2553-specific
+registers that mainline tas2552 either leaves at reset defaults or programs
+with TAS2552-only values:
+
+- 0x0B (BTIP):           0x80 (battery-tracking inflection point; reset 0x8F)
+- 0x0C (BTS_CTRL):       0x81 (battery-tracking slope / Vlim; reset 0x80)
+- 0x0D (RESERVED_0D):    0xA9 when active (TAS2553 init vs TAS2552's 0xC0)
+- 0x0E (LIMIT_RATE_HYS): 0x18 idle / 0x38 active (vs reset 0x08 / 0x28)
+- 0x0F (LIMIT_RELEASE):  0x08 (AGC limiter release rate; reset 0x04)
+- 0x14 (BOOST_APT_CTRL): 0x07 (Class-G APT threshold/delay; mainline uses 0x0F)
+- 0x02 (CFG_2):          enable IVSENSE_EN (bit 1) alongside BOOST/APT/LIM so
+                         active state matches W10M's 0xEE (bit 0 cleared).
+
+Opt in via the DT boolean property "ti,tas2553-hpam-init" on the TAS2553 node
+so other TAS2552 boards remain unchanged. This enables hardware battery-tracking
+brownout limiting (helping protect aging cells on #37) and proper Class-G APT
+efficiency while keeping PGA gain controlled separately by ALSA/UCM2.
+
+--- a/sound/soc/codecs/tas2552.c
++++ b/sound/soc/codecs/tas2552.c
+@@ -74,16 +74,19 @@ struct tas2552_data {
+ 
+ 	unsigned int dai_fmt;
+ 	unsigned int tdm_delay;
++	bool is_tas2553;
+ };
+ 
+ static int tas2552_post_event(struct snd_soc_dapm_widget *w,
+ 			      struct snd_kcontrol *kcontrol, int event)
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct tas2552_data *tas2552 = snd_soc_component_get_drvdata(component);
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+-		snd_soc_component_write(component, TAS2552_RESERVED_0D, 0xc0);
++		snd_soc_component_write(component, TAS2552_RESERVED_0D,
++					tas2552->is_tas2553 ? 0xa9 : 0xc0);
+ 		snd_soc_component_update_bits(component, TAS2552_LIMIT_RATE_HYS, (1 << 5),
+ 				    (1 << 5));
+ 		snd_soc_component_update_bits(component, TAS2552_CFG_2, 1, 0);
+@@ -603,11 +606,25 @@ static int tas2552_component_probe(struct snd_soc_component *component)
+ 	snd_soc_component_write(component, TAS2552_OUTPUT_DATA,
+ 		      TAS2552_PDM_DATA_SEL_V_I |
+ 		      TAS2552_R_DATA_OUT(TAS2552_DATA_OUT_V_DATA));
+-	snd_soc_component_write(component, TAS2552_BOOST_APT_CTRL, TAS2552_APT_DELAY_200 |
+-						     TAS2552_APT_THRESH_20_17);
+-
+-	snd_soc_component_write(component, TAS2552_CFG_2, TAS2552_BOOST_EN | TAS2552_APT_EN |
+-					    TAS2552_LIM_EN);
++	if (tas2552->is_tas2553) {
++		/* W10M AUDD.HPAM TAS2553 battery-tracking limiter & Class-G APT */
++		snd_soc_component_write(component, TAS2552_BTIP, 0x80);
++		snd_soc_component_write(component, TAS2552_BTS_CTRL, 0x81);
++		snd_soc_component_write(component, TAS2552_LIMIT_RATE_HYS, 0x18);
++		snd_soc_component_write(component, TAS2552_LIMIT_RELEASE, 0x08);
++		snd_soc_component_write(component, TAS2552_BOOST_APT_CTRL, 0x07);
++		snd_soc_component_write(component, TAS2552_DEVICE_STATUS, 0x00);
++		snd_soc_component_write(component, TAS2552_CFG_2,
++					TAS2552_BOOST_EN | TAS2552_APT_EN |
++					TAS2552_LIM_EN | TAS2552_IVSENSE_EN | 1);
++	} else {
++		snd_soc_component_write(component, TAS2552_BOOST_APT_CTRL,
++					TAS2552_APT_DELAY_200 |
++					TAS2552_APT_THRESH_20_17);
++		snd_soc_component_write(component, TAS2552_CFG_2,
++					TAS2552_BOOST_EN | TAS2552_APT_EN |
++					TAS2552_LIM_EN);
++	}
+ 
+ 	return 0;
+ 
+@@ -706,6 +723,7 @@ static int tas2552_probe(struct i2c_client *client)
+ 	if (IS_ERR(data->enable_gpio))
+ 		return PTR_ERR(data->enable_gpio);
+ 
++	data->is_tas2553 = of_property_read_bool(dev->of_node, "ti,tas2553-hpam-init");
+ 	data->tas2552_client = client;
+ 	data->regmap = devm_regmap_init_i2c(client, &tas2552_regmap_config);
+ 	if (IS_ERR(data->regmap)) {

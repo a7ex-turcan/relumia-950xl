@@ -70,12 +70,12 @@ for n in 1 2 3 4 5 6 7 8 9 10; do [ -e /dev/snd/controlC$C ] && break; sleep 0.2
 /vendor/bin/tinymix -D $C "RX1 Digital Volume" 84 || true
 /vendor/bin/tinymix -D $C "RX2 Digital Volume" 84 || true
 /vendor/bin/tinymix -D $C "EAR PA Gain" 5 || true
-/vendor/bin/tinymix -D $C "HPHL Volume" 14 || true
-/vendor/bin/tinymix -D $C "HPHR Volume" 14 || true
+/vendor/bin/tinymix -D $C "HPHL Volume" 16 || true
+/vendor/bin/tinymix -D $C "HPHR Volume" 16 || true
 /vendor/bin/tinymix -D $C "DEC1 MUX" DMIC1 || true
 /vendor/bin/tinymix -D $C "DEC3 MUX" DMIC3 || true
-/vendor/bin/tinymix -D $C "DEC1 Volume" 104 || true
-/vendor/bin/tinymix -D $C "DEC3 Volume" 104 || true
+/vendor/bin/tinymix -D $C "DEC1 Volume" 96 || true
+/vendor/bin/tinymix -D $C "DEC3 Volume" 96 || true
 /vendor/bin/tinymix -D $C "SLIM TX1 MUX" DEC1 || true
 /vendor/bin/tinymix -D $C "SLIM TX3 MUX" DEC3 || true
 /vendor/bin/tinymix -D $C "AIF1_CAP Mixer SLIM TX1" 1 || true

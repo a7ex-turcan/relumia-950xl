@@ -41,7 +41,7 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
  obj-$(CONFIG_SND_SOC_WCD934X)	+= snd-soc-wcd934x.o
 --- /dev/null
 +++ b/sound/soc/codecs/wcd9330.c
-@@ -0,0 +1,1802 @@
+@@ -0,0 +1,2056 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm WCD9330 (TomTom) audio codec driver over SLIMbus (#14).
@@ -56,11 +56,13 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +#include <linux/delay.h>
 +#include <linux/device.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
 +#include <linux/kernel.h>
 +#include <linux/list.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
++#include <linux/of_irq.h>
 +#include <linux/regmap.h>
 +#include <linux/regulator/consumer.h>
 +#include <linux/slab.h>
@@ -88,6 +90,19 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +#define TOMTOM_LEAKAGE_CTL		WCD9330_REG(0x03C)
 +#define TOMTOM_DMIC_B1_CTL		WCD9330_REG(0x04A)
 +#define TOMTOM_DMIC_B2_CTL		WCD9330_REG(0x04B)
++#define TOMTOM_INTR_MODE		WCD9330_REG(0x090)
++#define TOMTOM_INTR1_MASK0		WCD9330_REG(0x094)
++#define TOMTOM_INTR1_MASK1		WCD9330_REG(0x095)
++#define TOMTOM_INTR1_MASK2		WCD9330_REG(0x096)
++#define TOMTOM_INTR1_MASK3		WCD9330_REG(0x097)
++#define TOMTOM_INTR1_STATUS0		WCD9330_REG(0x098)
++#define TOMTOM_INTR1_STATUS1		WCD9330_REG(0x099)
++#define TOMTOM_INTR1_STATUS2		WCD9330_REG(0x09A)
++#define TOMTOM_INTR1_STATUS3		WCD9330_REG(0x09B)
++#define TOMTOM_INTR1_CLEAR0		WCD9330_REG(0x09C)
++#define TOMTOM_INTR1_CLEAR1		WCD9330_REG(0x09D)
++#define TOMTOM_INTR1_CLEAR2		WCD9330_REG(0x09E)
++#define TOMTOM_INTR1_CLEAR3		WCD9330_REG(0x09F)
 +
 +/* Bandgap, MCLK buffer, LDO-H */
 +#define TOMTOM_BIAS_REF_CTL		WCD9330_REG(0x100)
@@ -108,13 +123,20 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +#define TOMTOM_MICB_CFILT_2_VAL		WCD9330_REG(0x12F)
 +#define TOMTOM_MICB_2_CTL		WCD9330_REG(0x131)
 +#define TOMTOM_MICB_2_INT_RBIAS		WCD9330_REG(0x132)
++#define TOMTOM_MICB_2_MBHC		WCD9330_REG(0x133)
 +#define TOMTOM_MICB_CFILT_3_CTL		WCD9330_REG(0x134)
 +#define TOMTOM_MICB_CFILT_3_VAL		WCD9330_REG(0x135)
 +#define TOMTOM_MICB_3_CTL		WCD9330_REG(0x137)
 +#define TOMTOM_MICB_3_INT_RBIAS		WCD9330_REG(0x138)
 +#define TOMTOM_MICB_4_CTL		WCD9330_REG(0x13A)
 +#define TOMTOM_MICB_4_INT_RBIAS		WCD9330_REG(0x13B)
++#define TOMTOM_MBHC_INSERT_DETECT	WCD9330_REG(0x14A)
 +#define TOMTOM_MBHC_INSERT_DET_STATUS	WCD9330_REG(0x14B)
++#define TOMTOM_MBHC_INSERT_DETECT2	WCD9330_REG(0x14D)
++#define TOMTOM_MBHC_SCALING_MUX_1	WCD9330_REG(0x14E)
++#define TOMTOM_MBHC_SCALING_MUX_2	WCD9330_REG(0x14F)
++#define TOMTOM_TX_7_MBHC_EN		WCD9330_REG(0x171)
++#define TOMTOM_TX_7_MBHC_TEST_CTL	WCD9330_REG(0x174)
 +
 +/* Analog TX ADCs */
 +#define TOMTOM_TX_COM_BIAS		WCD9330_REG(0x14C)
@@ -237,6 +259,27 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +#define TOMTOM_CDC_CONN_RX_SB_B2_CTL	WCD9330_REG(0x3AF)
 +#define TOMTOM_CDC_CONN_CLSH_CTL	WCD9330_REG(0x3B0)
 +#define TOMTOM_CDC_CONN_MISC		WCD9330_REG(0x3B1)
++#define TOMTOM_CDC_MBHC_EN_CTL		WCD9330_REG(0x3C0)
++#define TOMTOM_CDC_MBHC_FIR_B1_CFG	WCD9330_REG(0x3C1)
++#define TOMTOM_CDC_MBHC_B1_STATUS	WCD9330_REG(0x3C9)
++#define TOMTOM_CDC_MBHC_B2_STATUS	WCD9330_REG(0x3CA)
++#define TOMTOM_CDC_MBHC_B3_STATUS	WCD9330_REG(0x3CB)
++#define TOMTOM_CDC_MBHC_B1_CTL		WCD9330_REG(0x3CE)
++#define TOMTOM_CDC_MBHC_CLK_CTL		WCD9330_REG(0x3DC)
++
++/* W10M Global_cal_8994.acdb MBHC thresholds (mV) */
++#define WCD9330_MBHC_V_NO_MIC_MV	300
++#define WCD9330_MBHC_V_HS_MAX_MV	2475
++#define WCD9330_MBHC_BTN0_MAX_MV	10
++#define WCD9330_MBHC_BTN1_MAX_MV	35
++#define WCD9330_MBHC_BTN2_MAX_MV	80
++#define WCD9330_MBHC_BTN3_MAX_MV	150
++#define WCD9330_MBHC_INTR_INS		BIT(1)
++#define WCD9330_MBHC_INTR_REL		BIT(3)
++#define WCD9330_MBHC_INTR_PRESS		BIT(4)
++#define WCD9330_MBHC_INTR_SWITCH	BIT(7)
++#define WCD9330_JACK_ALL_BTNS		(SND_JACK_BTN_0 | SND_JACK_BTN_1 | \
++					 SND_JACK_BTN_2 | SND_JACK_BTN_3)
 +
 +#define TOMTOM_MAX_REGISTER		WCD9330_REG(0x3FF)
 +
@@ -283,6 +326,13 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	struct gpio_desc *reset_gpio;
 +	struct clk *mclk;
 +	struct snd_soc_jack *jack;
++	int irq;
++	bool mbhc_inserted;
++	int mbhc_jack_type;
++	int mbhc_last_mv;
++	unsigned int mbhc_irq_cnt;
++	u8 mbhc_pending_status;
++	struct delayed_work mbhc_work;
 +	bool registered;
 +	bool up;
 +	bool ifc_up;
@@ -1563,14 +1613,187 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	},
 +};
 +
++/* --- W10M-calibrated MBHC (3.5 mm NC jack + SAR ADC plug/button decode) --- */
++
++static void wcd9330_mbhc_arm(struct wcd9330_priv *wcd, bool wait_insert)
++{
++	struct regmap *rm = wcd->regmap;
++	u8 mask0;
++
++	if (!rm)
++		return;
++
++	/* Exact W10M PAGEmbha (0x4832bc) NC mechanical insert-detect sequence */
++	regmap_write(rm, TOMTOM_MBHC_INSERT_DETECT2, 0x10);
++	regmap_write(rm, TOMTOM_MBHC_INSERT_DETECT, 0x1E);
++	regmap_write(rm, TOMTOM_MBHC_INSERT_DETECT, wait_insert ? 0x1E : 0x1C);
++	usleep_range(1000, 1200);
++	regmap_write(rm, TOMTOM_MBHC_INSERT_DETECT, wait_insert ? 0x1F : 0x1D);
++
++	/* Clear latched status and unmask mechanical switch (plus buttons on 4-pole) */
++	regmap_write(rm, TOMTOM_INTR1_CLEAR0, 0xFE);
++	regmap_write(rm, TOMTOM_INTR1_CLEAR0, 0x00);
++
++	mask0 = (u8)~(WCD9330_MBHC_INTR_INS | WCD9330_MBHC_INTR_SWITCH);
++	if (!wait_insert && wcd->mbhc_jack_type == SND_JACK_HEADSET)
++		mask0 &= ~(WCD9330_MBHC_INTR_PRESS | WCD9330_MBHC_INTR_REL);
++	regmap_write(rm, TOMTOM_INTR1_MASK0, mask0);
++}
++
++static int wcd9330_mbhc_read_mv(struct wcd9330_priv *wcd)
++{
++	struct regmap *rm = wcd->regmap;
++	unsigned int hi = 0, lo = 0;
++	bool cfilt_on = false;
++	s16 raw;
++	int mv;
++
++	wcd9330_mclk_enable(wcd, true);
++	wcd9330_ldoh(wcd, true);
++
++	mutex_lock(&wcd->lock);
++	if (++wcd->cfilt_users[1] == 1) {
++		regmap_update_bits(rm, TOMTOM_MICB_CFILT_2_VAL, 0xFC, 38 << 2);
++		regmap_update_bits(rm, TOMTOM_MICB_CFILT_2_CTL, 0x80, 0x80);
++		cfilt_on = true;
++	}
++	regmap_update_bits(rm, TOMTOM_MICB_2_CTL, 0xF0, 0xB0);
++	regmap_write(rm, TOMTOM_MICB_2_MBHC, 0x41);
++	mutex_unlock(&wcd->lock);
++	usleep_range(10000, 12000);
++
++	regmap_write(rm, TOMTOM_MBHC_SCALING_MUX_1, 0x84);
++	regmap_write(rm, TOMTOM_MBHC_SCALING_MUX_2, 0xA0);
++	regmap_write(rm, TOMTOM_CDC_MBHC_FIR_B1_CFG, 0x00);
++	regmap_write(rm, TOMTOM_CDC_MBHC_B1_CTL, 0x80);
++	regmap_write(rm, TOMTOM_CDC_MBHC_CLK_CTL, 0x0A);
++	regmap_write(rm, TOMTOM_CDC_MBHC_CLK_CTL, 0x02);
++	regmap_write(rm, TOMTOM_CDC_MBHC_EN_CTL, 0x02);
++	usleep_range(10000, 12000);
++
++	regmap_read(rm, TOMTOM_CDC_MBHC_B2_STATUS, &hi);
++	regmap_read(rm, TOMTOM_CDC_MBHC_B3_STATUS, &lo);
++	regmap_write(rm, TOMTOM_CDC_MBHC_EN_CTL, 0x00);
++	regmap_write(rm, TOMTOM_CDC_MBHC_CLK_CTL, 0x00);
++
++	mutex_lock(&wcd->lock);
++	if (cfilt_on)
++		regmap_update_bits(rm, TOMTOM_MICB_2_CTL, 0x80, 0x00);
++	if (wcd->cfilt_users[1] && --wcd->cfilt_users[1] == 0)
++		regmap_update_bits(rm, TOMTOM_MICB_CFILT_2_CTL, 0x80, 0x00);
++	mutex_unlock(&wcd->lock);
++
++	wcd9330_ldoh(wcd, false);
++	wcd9330_mclk_enable(wcd, false);
++
++	raw = (s16)((hi << 8) | lo);
++	mv = ((int)raw * 2700) / 32768;
++	if (mv < 0)
++		mv = 0;
++	return mv;
++}
++
++static int wcd9330_mbhc_btn_from_mv(int mv)
++{
++	if (mv <= WCD9330_MBHC_BTN0_MAX_MV)
++		return SND_JACK_BTN_0;
++	if (mv <= WCD9330_MBHC_BTN1_MAX_MV)
++		return SND_JACK_BTN_1;
++	if (mv <= WCD9330_MBHC_BTN2_MAX_MV)
++		return SND_JACK_BTN_2;
++	if (mv <= WCD9330_MBHC_BTN3_MAX_MV)
++		return SND_JACK_BTN_3;
++	return 0;
++}
++
++static void wcd9330_mbhc_work(struct work_struct *work)
++{
++	struct wcd9330_priv *wcd = container_of(to_delayed_work(work),
++						struct wcd9330_priv, mbhc_work);
++	u8 st = xchg(&wcd->mbhc_pending_status, 0);
++	int mv, jtype;
++
++	if (!wcd->regmap || !wcd->jack)
++		return;
++
++	if (!wcd->mbhc_inserted) {
++		mv = wcd9330_mbhc_read_mv(wcd);
++		wcd->mbhc_last_mv = mv;
++		if (mv >= WCD9330_MBHC_V_NO_MIC_MV && mv <= WCD9330_MBHC_V_HS_MAX_MV)
++			jtype = SND_JACK_HEADSET;
++		else
++			jtype = SND_JACK_HEADPHONE;
++		wcd->mbhc_inserted = true;
++		wcd->mbhc_jack_type = jtype;
++		snd_soc_jack_report(wcd->jack, jtype, SND_JACK_HEADSET);
++		dev_info(wcd->dev, "MBHC plug inserted: %s (%d mV)\n",
++			 (jtype == SND_JACK_HEADSET) ? "4-pole headset" : "3-pole headphone", mv);
++		wcd9330_mbhc_arm(wcd, false);
++	} else if (st & (WCD9330_MBHC_INTR_INS | WCD9330_MBHC_INTR_SWITCH)) {
++		wcd->mbhc_inserted = false;
++		wcd->mbhc_jack_type = 0;
++		wcd->mbhc_last_mv = 0;
++		snd_soc_jack_report(wcd->jack, 0, SND_JACK_HEADSET | WCD9330_JACK_ALL_BTNS);
++		dev_info(wcd->dev, "MBHC plug removed\n");
++		wcd9330_mbhc_arm(wcd, true);
++	} else if (wcd->mbhc_jack_type == SND_JACK_HEADSET) {
++		if (st & WCD9330_MBHC_INTR_PRESS) {
++			int btn;
++
++			mv = wcd9330_mbhc_read_mv(wcd);
++			wcd->mbhc_last_mv = mv;
++			btn = wcd9330_mbhc_btn_from_mv(mv);
++			if (btn)
++				snd_soc_jack_report(wcd->jack, btn, WCD9330_JACK_ALL_BTNS);
++		} else if (st & WCD9330_MBHC_INTR_REL) {
++			snd_soc_jack_report(wcd->jack, 0, WCD9330_JACK_ALL_BTNS);
++		}
++	}
++}
++
++static irqreturn_t wcd9330_irq_thread(int irq, void *data)
++{
++	struct wcd9330_priv *wcd = data;
++	struct regmap *rm = wcd->regmap;
++	unsigned int st[4] = { 0 };
++	int i;
++
++	if (!rm)
++		return IRQ_NONE;
++
++	for (i = 0; i < 4; i++)
++		regmap_read(rm, TOMTOM_INTR1_STATUS0 + i, &st[i]);
++	for (i = 0; i < 4; i++) {
++		if (st[i]) {
++			regmap_write(rm, TOMTOM_INTR1_CLEAR0 + i, st[i]);
++			regmap_write(rm, TOMTOM_INTR1_CLEAR0 + i, 0x00);
++		}
++	}
++
++	if (st[0] & 0xFE) {
++		unsigned long delay_ms = wcd->mbhc_inserted ? 50 : 225;
++
++		wcd->mbhc_irq_cnt++;
++		wcd->mbhc_pending_status |= (u8)(st[0] & 0xFE);
++		mod_delayed_work(system_wq, &wcd->mbhc_work, msecs_to_jiffies(delay_ms));
++		return IRQ_HANDLED;
++	}
++	return (st[0] | st[1] | st[2] | st[3]) ? IRQ_HANDLED : IRQ_NONE;
++}
++
 +static int wcd9330_set_jack(struct snd_soc_component *comp,
 +			    struct snd_soc_jack *jack, void *data)
 +{
 +	struct wcd9330_priv *wcd = snd_soc_component_get_drvdata(comp);
 +
 +	wcd->jack = jack;
-+	if (jack)
-+		snd_soc_jack_report(jack, 0, SND_JACK_HEADSET);
++	wcd->mbhc_inserted = false;
++	wcd->mbhc_jack_type = 0;
++	if (jack) {
++		snd_soc_jack_report(jack, 0, SND_JACK_HEADSET | WCD9330_JACK_ALL_BTNS);
++		if (wcd->regmap && wcd->irq > 0)
++			wcd9330_mbhc_arm(wcd, true);
++	}
 +	return 0;
 +}
 +
@@ -1597,7 +1820,9 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	ret = regmap_read(wcd->regmap, TOMTOM_MBHC_INSERT_DET_STATUS, &val);
 +	if (ret)
 +		return ret;
-+	return sysfs_emit(buf, "0x%02x\n", val);
++	return sysfs_emit(buf, "0x%02x inserted=%d jack=0x%x mv=%d irq=%d cnt=%u\n",
++			  val, wcd->mbhc_inserted, wcd->mbhc_jack_type,
++			  wcd->mbhc_last_mv, wcd->irq, wcd->mbhc_irq_cnt);
 +}
 +static DEVICE_ATTR_RO(mbhc_status);
 +
@@ -1625,15 +1850,26 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	dev_info(wcd->dev, "WCD9330 (TomTom) chip ID %02x %02x %02x %02x\n",
 +		 id[0], id[1], id[2], id[3]);
 +
-+	/* Essential TomTom silicon defaults (9.6 MHz MCLK, Class-H, EAR, HPH, TX/RX) */
++	/* Essential TomTom silicon defaults (9.6 MHz MCLK, Class-H, EAR, HPH, TX/RX, W10M MBHC) */
 +	regmap_write(rm, TOMTOM_CHIP_CTL, 0x02);
++	regmap_write(rm, TOMTOM_INTR_MODE, 0x04);	/* W10M: edge-rising INTR1 on TLMM GPIO 72 */
++	regmap_write(rm, TOMTOM_INTR1_MASK0, 0xFF);
++	regmap_write(rm, TOMTOM_INTR1_MASK1, 0xFF);
++	regmap_write(rm, TOMTOM_INTR1_MASK2, 0xFF);
++	regmap_write(rm, TOMTOM_INTR1_MASK3, 0xFF);
++	regmap_write(rm, TOMTOM_INTR1_CLEAR0, 0xFF);
++	regmap_write(rm, TOMTOM_INTR1_CLEAR0, 0x00);
 +	regmap_write(rm, TOMTOM_BIAS_REF_CTL, 0x1E);	/* 2.15 V S5A vdd-buck */
 +	regmap_write(rm, TOMTOM_BIAS_CURR_CTL_2, 0x04);	/* 0.85 V VBG_REFERENCE */
 +	regmap_update_bits(rm, TOMTOM_LDO_H_MODE_1, 0x0C, 0x0C);	/* LDO-H 3.0 V */
-+	regmap_update_bits(rm, TOMTOM_MICB_1_CTL, 0x60, 0x00);		/* CFILT1 */
-+	regmap_update_bits(rm, TOMTOM_MICB_2_CTL, 0x60, 0x20);		/* CFILT2 */
-+	regmap_update_bits(rm, TOMTOM_MICB_3_CTL, 0x60, 0x40);		/* CFILT3 */
-+	regmap_update_bits(rm, TOMTOM_MICB_4_CTL, 0x60, 0x40);		/* CFILT3 */
++	regmap_update_bits(rm, TOMTOM_MICB_1_CTL, 0x61, 0x01);		/* CFILT1 + pulldown */
++	regmap_update_bits(rm, TOMTOM_MICB_2_CTL, 0x70, 0x30);		/* CFILT2 + no ext cap */
++	regmap_write(rm, TOMTOM_MICB_2_MBHC, 0x41);			/* W10M MBHC bias mux */
++	regmap_update_bits(rm, TOMTOM_MICB_3_CTL, 0x61, 0x41);		/* CFILT3 + pulldown */
++	regmap_update_bits(rm, TOMTOM_MICB_4_CTL, 0x61, 0x41);		/* CFILT3 + pulldown */
++	regmap_write(rm, TOMTOM_TX_7_MBHC_EN, 0x0C);
++	regmap_write(rm, TOMTOM_TX_7_MBHC_TEST_CTL, 0x40);
++	regmap_write(rm, TOMTOM_MBHC_SCALING_MUX_2, 0xA0);
 +	regmap_write(rm, TOMTOM_BUCK_MODE_3, 0xCE);
 +	regmap_write(rm, TOMTOM_BUCK_CTRL_VCL_1, 0x08);
 +	regmap_write(rm, TOMTOM_BUCK_CTRL_CCL_4, 0x51);
@@ -1642,9 +1878,9 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	regmap_write(rm, TOMTOM_NCP_DTEST, 0x10);
 +	regmap_write(rm, TOMTOM_RX_COM_OCP_COUNT, 0xFF);
 +	regmap_write(rm, TOMTOM_RX_HPH_CHOP_CTL, 0x24);
-+	regmap_write(rm, TOMTOM_RX_HPH_BIAS_PA, 0x57);
++	regmap_write(rm, TOMTOM_RX_HPH_BIAS_PA, 0x55);			/* W10M 0x4500f0 exact */
 +	regmap_write(rm, TOMTOM_RX_HPH_BIAS_WG_OCP, 0x1A);
-+	regmap_update_bits(rm, TOMTOM_RX_HPH_OCP_CTL, 0xE1, 0x61);
++	regmap_update_bits(rm, TOMTOM_RX_HPH_OCP_CTL, 0xE3, 0x63);	/* + bit 1 for MBHC */
 +	regmap_write(rm, TOMTOM_RX_HPH_CNP_WG_CTL, 0xDB);
 +	regmap_write(rm, TOMTOM_RX_HPH_CNP_WG_TIME, 0x58);
 +	regmap_write(rm, TOMTOM_RX_HPH_L_TEST, 0x03);
@@ -1712,6 +1948,17 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +		return;
 +	}
 +
++	if (wcd->irq > 0) {
++		ret = devm_request_threaded_irq(wcd->dev, wcd->irq, NULL,
++						wcd9330_irq_thread,
++						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++						"wcd9330-mbhc", wcd);
++		if (ret) {
++			dev_warn(wcd->dev, "failed to request MBHC IRQ %d: %d\n", wcd->irq, ret);
++			wcd->irq = 0;
++		}
++	}
++
 +	ret = devm_snd_soc_register_component(wcd->dev, &wcd9330_component_drv,
 +					      wcd9330_dais, ARRAY_SIZE(wcd9330_dais));
 +	if (ret) {
@@ -1768,8 +2015,12 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +	wcd->dev = dev;
 +	wcd->slim = sdev;
 +	wcd->tx_fs_val = 0x03;	/* 48 kHz default */
++	wcd->irq = of_irq_get(dev->of_node, 0);
++	if (wcd->irq < 0)
++		wcd->irq = 0;
 +	mutex_init(&wcd->lock);
 +	INIT_DELAYED_WORK(&wcd->txfe_work, wcd9330_txfe_work);
++	INIT_DELAYED_WORK(&wcd->mbhc_work, wcd9330_mbhc_work);
 +	dev_set_drvdata(dev, wcd);
 +
 +	for (i = 0; i < TOMTOM_NUM_RX_PORTS; i++)
@@ -1818,6 +2069,9 @@ Adds a mainline Linux 6.12 SLIMbus ASoC driver for the Qualcomm WCD9330
 +		wcd9330_ifc_inst = NULL;
 +		wcd9330_ifc_ready = false;
 +	} else if (wcd9330_codec_inst && wcd9330_codec_inst->slim == sdev) {
++		if (wcd9330_codec_inst->regmap)
++			regmap_write(wcd9330_codec_inst->regmap, TOMTOM_INTR1_MASK0, 0xFF);
++		cancel_delayed_work_sync(&wcd9330_codec_inst->mbhc_work);
 +		cancel_delayed_work_sync(&wcd9330_codec_inst->txfe_work);
 +		device_remove_file(&sdev->dev, &dev_attr_mbhc_status);
 +		wcd9330_codec_inst = NULL;

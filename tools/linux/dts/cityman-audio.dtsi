@@ -189,10 +189,11 @@
 				compatible = "slim217,130";
 				reg = <1 0>;
 				reset-gpios = <&tlmm 68 GPIO_ACTIVE_LOW>;
+				interrupts-extended = <&tlmm 72 IRQ_TYPE_EDGE_RISING>;
 				clocks = <&pm8994_clkdiv 1>;
 				clock-names = "mclk";
 				pinctrl-names = "default";
-				pinctrl-0 = <&wcd9330_mclk_pin>;
+				pinctrl-0 = <&wcd9330_mclk_pin>, <&wcd9330_intr_pin>;
 				vdd-buck-supply = <&vreg_s5a_2p15>;
 				vdd-io-supply = <&vreg_s4a_1p8>;
 				vdd-px-supply = <&vreg_l11a_1p2>;
@@ -237,9 +238,18 @@
 
 &tas2553 {
 	#sound-dai-cells = <0>;
+	ti,tas2553-hpam-init;
 };
 
 &tlmm {
+	wcd9330_intr_pin: wcd9330-intr-state {
+		pins = "gpio72";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+		input-enable;
+	};
+
 	quat_mi2s_default: quat-mi2s-default-state {
 		out-pins {
 			pins = "gpio58", "gpio59", "gpio62";
