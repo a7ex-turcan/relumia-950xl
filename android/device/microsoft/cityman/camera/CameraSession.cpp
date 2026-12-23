@@ -254,7 +254,7 @@ ndk::ScopedAStatus CameraSession::constructDefaultRequestSettings(RequestTemplat
     const uint8_t sceneMode = ANDROID_CONTROL_SCENE_MODE_DISABLED;
     const uint8_t stabMode = ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
     const uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
-    const uint8_t jpegQuality = 92;
+    const uint8_t jpegQuality = 95;
     const uint8_t thumbQuality = 85;
     const int32_t thumbSize[] = {0, 0};
     const int32_t jpegOrient = 0;
@@ -595,7 +595,7 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const int32_t aeRegArr[] = {aeReg.x0, aeReg.y0, aeReg.x1, aeReg.y1, aeReg.weight};
     const MeteringRegion afReg = getMeteringRegion(reqSettings, ANDROID_CONTROL_AF_REGIONS);
     const int32_t afRegArr[] = {afReg.x0, afReg.y0, afReg.x1, afReg.y1, afReg.weight};
-    const uint8_t jpegQuality = getU8Setting(reqSettings, ANDROID_JPEG_QUALITY, 92);
+    const uint8_t jpegQuality = getU8Setting(reqSettings, ANDROID_JPEG_QUALITY, 95);
     const int32_t jpegOrient = getI32Setting(reqSettings, ANDROID_JPEG_ORIENTATION, 0);
     const int32_t thumbSize[] = {0, 0};
     const uint8_t pipelineDepth = 2;
@@ -674,8 +674,18 @@ void CameraSession::processOne(PendingRequest& req) {
             (getU8Setting(req.settings, ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
                           ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ==
              ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON);
+    int32_t minFps = 10;
+    if (!req.settings.empty()) {
+        const camera_metadata_t* rm =
+                reinterpret_cast<const camera_metadata_t*>(req.settings.data());
+        camera_metadata_ro_entry_t fe {};
+        if (find_camera_metadata_ro_entry(rm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
+            fe.count >= 2) {
+            minFps = fe.data.i32[0];
+        }
+    }
     mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock, precap, aeReg, afMode, afTrigger,
-                     focusDist, afReg, oisOn);
+                     focusDist, afReg, oisOn, minFps);
 
     // Send SHUTTER notify first (required by Camera3 spec).
     NotifyMsg shutterMsg;
@@ -685,7 +695,7 @@ void CameraSession::processOne(PendingRequest& req) {
     shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
     mCallback->notify({shutterMsg});
 
-    const uint8_t jpegQuality = getU8Setting(req.settings, ANDROID_JPEG_QUALITY, 92);
+    const uint8_t jpegQuality = getU8Setting(req.settings, ANDROID_JPEG_QUALITY, 95);
     const int32_t jpegOrient = getI32Setting(req.settings, ANDROID_JPEG_ORIENTATION, 0);
     const CropRect activeCrop = getCropRegion(req.settings);
 

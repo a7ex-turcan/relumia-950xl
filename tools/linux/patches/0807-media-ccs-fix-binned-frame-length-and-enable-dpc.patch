@@ -1,0 +1,147 @@
+From: relumia-950xl
+Subject: [PATCH 0807] media: ccs: use binned height for FRAME_LENGTH_LINES and enable hardware DPC
+
+Fix three MIPI CCS / SMIA++ issues exposed on the Lumia 950 XL rear 20 MP
+Sony IMX230 (module 0x0a/0xeaca rev 5, sensor 0x0230):
+
+1. In vertical binning modes (e.g. 2x2 hardware binning 5344x4016 ->
+   2672x2008), ccs_update_blanking(), __ccs_update_exposure_limits(), and
+   V4L2_CID_VBLANK computed FRAME_LENGTH_LINES from the unbinned
+   pixel-array crop height (sensor->pa_src.height = 4016) instead of the
+   binned line count (pa_src.height / binning_vertical = 2008). Because
+   FRAME_LENGTH_LINES (0x0340) counts output/binned lines, writing 4102
+   instead of 2094 inserted 2094 blanking lines per frame and halved the
+   2x2 binned viewfinder framerate from ~20 fps to 10.0 fps.
+
+2. Switching between 2x2 binned preview and 1x1 full-resolution capture
+   within the 1000 ms runtime-PM autosuspend window skipped
+   v4l2_ctrl_handler_setup() (device already active) and
+   __v4l2_ctrl_modify_range() did not invoke s_ctrl when vblank's value
+   remained at min (86), leaving stale FRAME_LENGTH_LINES /
+   COARSE_INTEGRATION_TIME programmed in hardware. Program
+   FRAME_LENGTH_LINES, LINE_LENGTH_PCK, and COARSE_INTEGRATION_TIME
+   explicitly in ccs_start_streaming().
+
+3. Enable MASK_CORRUPTED_FRAMES (0x0105), averaged BINNING_WEIGHTING
+   (0x0902 = 0), and on-sensor MAPPED_DEFECT_CORRECT_EN (0x0b05) +
+   SINGLE_DEFECT_CORRECT_EN (0x0b06) in ccs_start_streaming() when
+   supported (and on IMX230 0x0230, matching 0AEACA05.dcc), correcting
+   hot pixels and embedded PDAF shield pixels in hardware.
+--- a/drivers/media/i2c/ccs/ccs-core.c
++++ b/drivers/media/i2c/ccs/ccs-core.c
+@@ -516,9 +516,10 @@
+ static void __ccs_update_exposure_limits(struct ccs_sensor *sensor)
+ {
+ 	struct v4l2_ctrl *ctrl = sensor->exposure;
++	unsigned int binv = max_t(unsigned int, 1, sensor->binning_vertical);
+ 	int max;
+ 
+-	max = sensor->pa_src.height + sensor->vblank->val -
++	max = sensor->pa_src.height / binv + sensor->vblank->val -
+ 		CCS_LIM(sensor, COARSE_INTEGRATION_TIME_MAX_MARGIN);
+ 
+ 	__v4l2_ctrl_modify_range(ctrl, ctrl->minimum, max, ctrl->step, max);
+@@ -736,8 +737,11 @@
+ 
+ 		break;
+ 	case V4L2_CID_VBLANK:
+-		rval = ccs_write(sensor, FRAME_LENGTH_LINES,
+-				 sensor->pa_src.height + ctrl->val);
++		rval = ccs_write(
++			sensor, FRAME_LENGTH_LINES,
++			sensor->pa_src.height /
++				max_t(unsigned int, 1, sensor->binning_vertical) +
++			ctrl->val);
+ 
+ 		break;
+ 	case V4L2_CID_HBLANK:
+@@ -1201,6 +1205,8 @@
+ {
+ 	struct v4l2_ctrl *vblank = sensor->vblank;
+ 	struct v4l2_ctrl *hblank = sensor->hblank;
++	unsigned int binv = max_t(unsigned int, 1, sensor->binning_vertical);
++	int height = sensor->pa_src.height / binv;
+ 	u16 min_fll, max_fll, min_llp, max_llp, min_lbp;
+ 	int min, max;
+ 
+@@ -1220,8 +1226,8 @@
+ 
+ 	min = max_t(int,
+ 		    CCS_LIM(sensor, MIN_FRAME_BLANKING_LINES),
+-		    min_fll - sensor->pa_src.height);
+-	max = max_fll -	sensor->pa_src.height;
++		    min_fll - height);
++	max = max_fll - height;
+ 
+ 	__v4l2_ctrl_modify_range(vblank, min, max, vblank->step, min);
+ 
+@@ -1251,7 +1257,9 @@
+ 	dev_dbg(&client->dev, "real timeperframe\t100/%d\n",
+ 		sensor->pll.pixel_rate_pixel_array /
+ 		((sensor->pa_src.width + sensor->hblank->val) *
+-		 (sensor->pa_src.height + sensor->vblank->val) / 100));
++		 (sensor->pa_src.height /
++		  max_t(unsigned int, 1, sensor->binning_vertical) +
++		  sensor->vblank->val) / 100));
+ 
+ 	return 0;
+ }
+@@ -1747,11 +1755,29 @@
+ 			goto out;
+ 
+ 		binning_mode = 1;
++		if ((CCS_LIM(sensor, BINNING_WEIGHTING_CAPABILITY) &
++		     CCS_BINNING_WEIGHTING_CAPABILITY_AVERAGED) ||
++		    sensor->minfo.sensor_model_id == 0x0230)
++			ccs_write(sensor, BINNING_WEIGHTING, 0);
+ 	}
+ 	rval = ccs_write(sensor, BINNING_MODE, binning_mode);
+ 	if (rval < 0)
+ 		goto out;
+ 
++	ccs_write(sensor, MASK_CORRUPTED_FRAMES,
++		  CCS_MASK_CORRUPTED_FRAMES_MASK);
++	if ((CCS_LIM(sensor, DEFECT_CORRECTION_CAPABILITY) &
++	     CCS_DEFECT_CORRECTION_CAPABILITY_MAPPED_DEFECT) ||
++	    sensor->minfo.sensor_model_id == 0x0230)
++		ccs_write(sensor, MAPPED_DEFECT_CORRECT_EN,
++			  CCS_MAPPED_DEFECT_CORRECT_EN_ENABLE);
++	if ((CCS_LIM(sensor, DEFECT_CORRECTION_CAPABILITY) &
++	     (CCS_DEFECT_CORRECTION_CAPABILITY_DYNAMIC_SINGLE |
++	      CCS_DEFECT_CORRECTION_CAPABILITY_DYNAMIC_COUPLET)) ||
++	    sensor->minfo.sensor_model_id == 0x0230)
++		ccs_write(sensor, SINGLE_DEFECT_CORRECT_EN,
++			  CCS_SINGLE_DEFECT_CORRECT_EN_ENABLE);
++
+ 	/* Set up PLL */
+ 	rval = ccs_pll_configure(sensor);
+ 	if (rval)
+@@ -1778,9 +1804,26 @@
+ 		goto out;
+ 
+ 	/*
+-	 * Output from pixel array, including blanking, is set using
+-	 * controls below. No need to set here.
++	 * Always program FRAME_LENGTH_LINES, LINE_LENGTH_PCK, and clamped
++	 * COARSE_INTEGRATION_TIME at STREAMON so binned <-> full-res mode
++	 * switches inside the runtime-PM autosuspend window take effect.
+ 	 */
++	rval = ccs_write(sensor, FRAME_LENGTH_LINES,
++			 sensor->pa_src.height /
++			 max_t(unsigned int, 1, sensor->binning_vertical) +
++			 sensor->vblank->val);
++	if (rval < 0)
++		goto out;
++
++	rval = ccs_write(sensor, LINE_LENGTH_PCK,
++			 sensor->pa_src.width + sensor->hblank->val);
++	if (rval < 0)
++		goto out;
++
++	rval = ccs_write(sensor, COARSE_INTEGRATION_TIME,
++			 min(sensor->exposure->val, sensor->exposure->maximum));
++	if (rval < 0)
++		goto out;
+ 
+ 	/* Digital crop */
+ 	if (CCS_LIM(sensor, DIGITAL_CROP_CAPABILITY)

@@ -49,8 +49,8 @@ class Imx230Camera {
 
     // ROHM BU242xx focus DAC range (from W10M qccamrearsensor_primarySMIApp8994.sys)
     static constexpr int kFocusMin = 150;
-    static constexpr int kFocusInf = 300;
-    static constexpr int kFocusMacro = 650;
+    static constexpr int kFocusInf = 280;
+    static constexpr int kFocusMacro = 680;
     static constexpr int kFocusMax = 850;
 
     Imx230Camera();
@@ -70,23 +70,24 @@ class Imx230Camera {
     void releaseFrame(int bufIndex);
 
     // On-demand full-resolution 20 MP (5344x4016 pRCC) capture: temporarily switches
-    // the pipeline to 1x1 native resolution, grabs one frame preserving AE/AF state,
-    // and restores the 2x2 binned viewfinder stream.
+    // the pipeline to 1x1 native resolution (trading preview digital gain into OIS-stabilized
+    // integration time in low light), grabs one clean frame, and restores 2x2 binned preview.
     bool captureFullResFrame(std::vector<uint8_t>& outRaw);
 
-    // Updates smooth AE (with EV comp, tap-to-expose region, and precapture state),
-    // highlight-trimmed Gray-World AWB, and settle-synced CDAF / manual focus on ROHM BU242xx.
+    // Updates fast-converging FPS-aware AE, Planckian-prior Gray-World AWB, and noise-thresholded
+    // CDAF / manual focus on ROHM BU242xx.
     void update3A(const uint8_t* raw, size_t bytes, int32_t aeCompSteps, bool aeLock, bool awbLock,
                   uint8_t aePrecap, const MeteringRegion& aeRegion, uint8_t afMode,
                   uint8_t afTrigger, float focusDistanceDiopters, const MeteringRegion& afRegion,
-                  bool oisOn);
+                  bool oisOn, int32_t minFps = 10);
 
-    // Fast multi-threaded NEON 12-bit packed SRGGB -> YCbCr_420_888 with factory D65 CCM +
-    // sRGB gamma + active-array digital zoom crop.
+    // Fast multi-threaded L1-cached separable NEON 12-bit packed SRGGB -> YCbCr_420_888
+    // with factory D65 CCM + sRGB S-curve + pairwise chroma anti-aliasing.
     void renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, int dstW, int dstH,
                        const CropRect& activeCrop) const;
 
-    // Multi-threaded Bayer demosaic + factory D65 CCM + rotation + EXIF APP1 -> JPEG into dst.
+    // Multi-threaded 5x5 Hamilton-Adams edge-directed Bayer demosaic + factory D65 CCM +
+    // ISO-adaptive bilateral chroma denoise & cored unsharp mask + rotation + EXIF APP1 -> JPEG.
     size_t renderToJpeg(const uint8_t* raw, int srcW, int srcH, int dstW, int dstH, int quality,
                         int orientationDeg, const CropRect& activeCrop, uint8_t* dst,
                         size_t maxDstBytes) const;
@@ -109,12 +110,13 @@ class Imx230Camera {
     bool configureAndStartStream(int w, int h, int numBufs);
     void stopStreamOnly();
     void applyExposureAndGain();
+    int queryMaxExposure() const;
     void setLensFocus(int dac);
     void setLensOis(bool enable);
     uint64_t computeSharpness(const uint8_t* raw, int bpl, const MeteringRegion& afRegion) const;
     void initLuts();
 
-    // Lightweight persistent 4-way parallel row executor (3 helper threads + caller).
+    // Lightweight persistent 3-way parallel row executor (2 helper threads + caller).
     void parallelForRows(int totalRows, const std::function<void(int, int)>& fn) const;
     void helperLoop(int id);
 
@@ -132,9 +134,12 @@ class Imx230Camera {
     MmapBuf mBufs[kNumBufs];
 
     // 3A state (D65 neutral from 0AEACA05.dcc ColorMatrix2: R=1.64, B=1.06)
-    int mExposure = 2000;
+    int mExposure = 1100;
+    int mMaxExposure = 2074;
     int mGain = 128;
-    int mDigitalGain = 256;  // V4L2_CID_DIGITAL_GAIN (256 = 1.0x .. 1024 = 4.0x)
+    int mDigitalGain = 256;  // V4L2_CID_DIGITAL_GAIN (256 = 1.0x .. 640 = 2.5x)
+    int64_t mStillExposureNs = 0;
+    int32_t mStillIso = 0;
     float mRGain = 1.64f;
     float mBGain = 1.06f;
     int mFrameCount = 0;
@@ -146,7 +151,7 @@ class Imx230Camera {
     // BU242xx AF / OIS & AE state
     enum class AfPhase { Idle, CoarseSweep, FineSweep, Locked };
     AfPhase mAfPhase = AfPhase::Idle;
-    uint8_t mAeState = 2;  // ANDROID_CONTROL_AE_STATE_CONVERGED
+    uint8_t mAeState = 1;  // ANDROID_CONTROL_AE_STATE_SEARCHING until converged
     uint8_t mAfState = 0;  // ANDROID_CONTROL_AF_STATE_INACTIVE
     bool mLensMoving = false;
     bool mOisEnabled = false;

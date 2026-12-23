@@ -31,6 +31,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace aidl::android::hardware::camera::provider::implementation {
 
@@ -52,8 +53,10 @@ constexpr int kCcmRR = 468, kCcmRG = -147, kCcmRB = -65;
 constexpr int kCcmGR = -57, kCcmGG = 412, kCcmGB = -99;
 constexpr int kCcmBR = -13, kCcmBG = -147, kCcmBB = 416;
 
-constexpr int kCoarseSweep[] = {260, 340, 440, 560, 680};
+// Wide 6-step coarse sweep covering true infinity (~190..280) through close macro (~710).
+constexpr int kCoarseSweep[] = {190, 275, 365, 465, 580, 710};
 constexpr int kCoarseCount = sizeof(kCoarseSweep) / sizeof(kCoarseSweep[0]);
+constexpr int kFineStepDac = 30;
 
 int xioctl(int fd, unsigned long req, void* arg) {
     int r;
@@ -171,15 +174,57 @@ bool setupLink(int mfd, uint32_t srcE, uint32_t srcP, uint32_t dstE, uint32_t ds
     return true;
 }
 
+// Fast NEON RAW12P single-row unpack (16 pixels = 24 bytes per iteration via vld3_u8).
 inline void unpackRaw12Row(const uint8_t* packed, int width, uint16_t* dst) {
     const uint8_t* p = packed;
     int x = 0;
+#if defined(__aarch64__)
+    const uint16x8_t vMask0F = vdupq_n_u16(0x0F);
+    for (; x + 16 <= width; x += 16, p += 24) {
+        uint8x8x3_t v = vld3_u8(p);
+        uint16x8x2_t out;
+        out.val[0] = vorrq_u16(vshll_n_u8(v.val[0], 4), vandq_u16(vmovl_u8(v.val[2]), vMask0F));
+        out.val[1] = vorrq_u16(vshll_n_u8(v.val[1], 4), vmovl_u8(vshr_n_u8(v.val[2], 4)));
+        vst2q_u16(dst + x, out);
+    }
+#endif
     for (; x + 1 < width; x += 2, p += 3) {
         dst[x] = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 4) | (p[2] & 0x0F));
         dst[x + 1] = static_cast<uint16_t>((static_cast<uint16_t>(p[1]) << 4) | (p[2] >> 4));
     }
     if (x < width) {
         dst[x] = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 4) | (p[2] & 0x0F));
+    }
+}
+
+// Fast NEON 2x2 Bayer quad-row unpack: unpacks 8 RGGB quads (32 raw pixels = 48 bytes) per
+// iteration directly into L1-resident planar uint16_t R, G=(Gr+Gb)/2, B arrays.
+inline void unpackQuadRow(const uint8_t* row0, int bpl, int quadCount, uint16_t* rDst,
+                          uint16_t* gDst, uint16_t* bDst) {
+    const uint8_t* p0 = row0;
+    const uint8_t* p1 = row0 + bpl;
+    int q = 0;
+#if defined(__aarch64__)
+    const uint16x8_t vMask0F = vdupq_n_u16(0x0F);
+    for (; q + 8 <= quadCount; q += 8, p0 += 24, p1 += 24) {
+        uint8x8x3_t v0 = vld3_u8(p0);
+        uint8x8x3_t v1 = vld3_u8(p1);
+        uint16x8_t r = vorrq_u16(vshll_n_u8(v0.val[0], 4), vandq_u16(vmovl_u8(v0.val[2]), vMask0F));
+        uint16x8_t gr = vorrq_u16(vshll_n_u8(v0.val[1], 4), vmovl_u8(vshr_n_u8(v0.val[2], 4)));
+        uint16x8_t gb = vorrq_u16(vshll_n_u8(v1.val[0], 4), vandq_u16(vmovl_u8(v1.val[2]), vMask0F));
+        uint16x8_t b = vorrq_u16(vshll_n_u8(v1.val[1], 4), vmovl_u8(vshr_n_u8(v1.val[2], 4)));
+        uint16x8_t g = vhaddq_u16(gr, gb);
+        vst1q_u16(rDst + q, r);
+        vst1q_u16(gDst + q, g);
+        vst1q_u16(bDst + q, b);
+    }
+#endif
+    for (; q < quadCount; q++, p0 += 3, p1 += 3) {
+        rDst[q] = static_cast<uint16_t>((static_cast<uint16_t>(p0[0]) << 4) | (p0[2] & 0x0F));
+        uint16_t gr = static_cast<uint16_t>((static_cast<uint16_t>(p0[1]) << 4) | (p0[2] >> 4));
+        uint16_t gb = static_cast<uint16_t>((static_cast<uint16_t>(p1[0]) << 4) | (p1[2] & 0x0F));
+        bDst[q] = static_cast<uint16_t>((static_cast<uint16_t>(p1[1]) << 4) | (p1[2] >> 4));
+        gDst[q] = static_cast<uint16_t>((gr + gb) >> 1);
     }
 }
 
@@ -214,6 +259,82 @@ inline void processRgb(int r, int g, int b, int rGainQ8, int bGainQ8, int lscQ8,
     outR = gammaLut[clamp10(cr)];
     outG = gammaLut[clamp10(cg)];
     outB = gammaLut[clamp10(cb)];
+}
+
+// Clamps isolated single-pixel hot/dead/PDAF outliers against their 4 same-color Bayer neighbors.
+inline int cleanBayerPel(const uint16_t* rM2, const uint16_t* r0, const uint16_t* rP2, int x) {
+    const int c = r0[x];
+    const int a = r0[x - 2], b = r0[x + 2], u = rM2[x], d = rP2[x];
+    const int lo = std::min(std::min(a, b), std::min(u, d)) - 28;
+    const int hi = std::max(std::max(a, b), std::max(u, d)) + 28;
+    return c < lo ? lo : (c > hi ? hi : c);
+}
+
+// Reversible 3x3 bilateral chroma noise reduction + cored luma unsharp mask on a 3-row RGB window.
+// Uses exact integer G-anchored YUV: Y = (R + 2G + B) >> 2, U = R - G, V = B - G,
+// inverse: G = Y - ((U + V) >> 2), R = G + U, B = G + V.
+inline void enhanceRgbRow(const uint8_t* rowUp, const uint8_t* rowMid, const uint8_t* rowDn,
+                          uint8_t* dstRow, int width, int chromaLumaThr, int lumaCore,
+                          int sharpGain) {
+    if (width < 3) {
+        memcpy(dstRow, rowMid, static_cast<size_t>(width) * 3);
+        return;
+    }
+    dstRow[0] = rowMid[0];
+    dstRow[1] = rowMid[1];
+    dstRow[2] = rowMid[2];
+
+    const uint8_t* rows[3] = {rowUp, rowMid, rowDn};
+    static constexpr int kWeights[3][3] = {{1, 2, 1}, {2, 4, 2}, {1, 2, 1}};
+
+    for (int x = 1; x < width - 1; x++) {
+        const uint8_t* cPx = rowMid + x * 3;
+        const int r0 = cPx[0], g0 = cPx[1], b0 = cPx[2];
+        const int y0 = (r0 + (g0 << 1) + b0) >> 2;
+
+        int sumY = 0;
+        int sumU = 0, sumV = 0, wChroma = 0;
+        for (int dy = 0; dy < 3; dy++) {
+            const uint8_t* rPtr = rows[dy] + (x - 1) * 3;
+            for (int dx = 0; dx < 3; dx++, rPtr += 3) {
+                const int w = kWeights[dy][dx];
+                const int rn = rPtr[0], gn = rPtr[1], bn = rPtr[2];
+                const int yn = (rn + (gn << 1) + bn) >> 2;
+                sumY += yn * w;
+                if (std::abs(yn - y0) <= chromaLumaThr) {
+                    sumU += (rn - gn) * w;
+                    sumV += (bn - gn) * w;
+                    wChroma += w;
+                }
+            }
+        }
+
+        const int yBlur = (sumY + 8) >> 4;
+        const int uOut = (sumU + (wChroma >> 1)) / wChroma;
+        const int vOut = (sumV + (wChroma >> 1)) / wChroma;
+
+        const int diff = y0 - yBlur;
+        const int adiff = std::abs(diff);
+        int yOut;
+        if (adiff <= lumaCore) {
+            // Smooth fine sensor shot noise in flat regions.
+            yOut = y0 - (diff >> 1);
+        } else {
+            const int boost = ((adiff - lumaCore) * sharpGain) >> 4;
+            yOut = y0 + (diff > 0 ? boost : -boost);
+        }
+
+        const int gOut = yOut - ((uOut + vOut) >> 2);
+        uint8_t* dPx = dstRow + x * 3;
+        dPx[0] = clampU8(gOut + uOut);
+        dPx[1] = clampU8(gOut);
+        dPx[2] = clampU8(gOut + vOut);
+    }
+
+    const int last = (width - 1) * 3;
+    dstRow[last + 0] = rowMid[last + 0];
+    dstRow[last + 1] = rowMid[last + 1];
+    dstRow[last + 2] = rowMid[last + 2];
 }
 
 // Little-endian EXIF APP1 payload builder (no external libexif dependency).
@@ -292,14 +413,15 @@ ExifEntry makeRational(uint16_t tag, uint32_t num, uint32_t den) {
 }
 
 std::vector<uint8_t> buildExifApp1(int encW, int encH, int64_t expNs, int32_t iso) {
-    char dt[20] = "2026:12:22 00:00:00";
+    char dt[20] = "2026:12:23 00:00:00";
     time_t now = time(nullptr);
     struct tm tmLocal {};
     if (localtime_r(&now, &tmLocal)) {
         strftime(dt, sizeof(dt), "%Y:%m:%d %H:%M:%S", &tmLocal);
     }
 
-    const uint32_t expUs = static_cast<uint32_t>(std::clamp<int64_t>(expNs / 1000LL, 100, 1000000));
+    const uint32_t expUs =
+            static_cast<uint32_t>(std::clamp<int64_t>(expNs / 1000LL, 100, 1000000));
 
     std::vector<ExifEntry> ifd0 = {
             makeAscii(0x010F, "Microsoft"),
@@ -332,13 +454,11 @@ std::vector<uint8_t> buildExifApp1(int encW, int encH, int64_t expNs, int32_t is
 
     std::vector<uint8_t> tiff;
     tiff.reserve(512);
-    // TIFF header: "II", 42, offset 8
     tiff.push_back('I');
     tiff.push_back('I');
     putU16LE(tiff, 42);
     putU32LE(tiff, 8);
 
-    // Remember offset of ExifIFDPointer value field (last entry in ifd0)
     const size_t ptrValPos = 8 + 2 + (ifd0.size() - 1) * 12 + 8;
     writeIfd(tiff, ifd0, 0);
     const uint32_t exifOffset = static_cast<uint32_t>(tiff.size());
@@ -454,11 +574,11 @@ void Imx230Camera::initLuts() {
     for (int i = 0; i < 1024; i++) {
         float x = static_cast<float>(i) / 959.0f;
         if (x > 1.0f) x = 1.0f;
-        // Standard sRGB OETF followed by a gentle photographic S-curve (deeper blacks,
-        // punchier midtones, smooth highlight roll-off).
+        // Standard sRGB OETF followed by a subtle photographic S-curve (clean shadow separation,
+        // natural midtones, smooth highlight shoulder).
         float y = (x <= 0.0031308f) ? (12.92f * x) : (1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f);
         float sc = y * y * (3.0f - 2.0f * y);
-        y = 0.78f * y + 0.22f * sc;
+        y = 0.82f * y + 0.18f * sc;
         mGammaLut[i] = clampU8(static_cast<int>(y * 255.0f + 0.5f));
     }
     // Gentle radial Lens Shading Correction (Q8: 1.00x at center -> 1.30x at far corners)
@@ -534,6 +654,16 @@ bool Imx230Camera::discoverTopology() {
     return ok;
 }
 
+int Imx230Camera::queryMaxExposure() const {
+    if (mPixelArrayFd < 0) return 2074;
+    struct v4l2_queryctrl qc {};
+    qc.id = kCtrlExposure;
+    if (xioctl(mPixelArrayFd, VIDIOC_QUERYCTRL, &qc) == 0 && qc.maximum > 100) {
+        return qc.maximum;
+    }
+    return (mStreamH > kRawH) ? 4082 : 2074;
+}
+
 bool Imx230Camera::configureAndStartStream(int w, int h, int numBufs) {
     uint32_t binW = 0, binH = 0, outW = 0, outH = 0;
     if (!mDevBinner.empty()) {
@@ -554,8 +684,10 @@ bool Imx230Camera::configureAndStartStream(int w, int h, int numBufs) {
     }
     LOG(INFO) << "IMX230 scaler active output: " << outW << "x" << outH;
 
-    // Prefer 336 MHz DDR (menu[3]): safe margin below CSID0's 266.67 MHz 16-bit bus clock.
-    if (!setCtrlPath(mDevScaler, kCtrlLinkFreq, 3) && !setCtrlPath(mDevScaler, kCtrlLinkFreq, 1)) {
+    // Prefer 384 MHz (menu[4]) or 336 MHz DDR (menu[3]): both stay safely under CSID0's
+    // 266.67 MHz 16-bit bus ceiling (4.267 Gbps) while maximizing 2x2 binned framerate.
+    if (!setCtrlPath(mDevScaler, kCtrlLinkFreq, 4) && !setCtrlPath(mDevScaler, kCtrlLinkFreq, 3) &&
+        !setCtrlPath(mDevScaler, kCtrlLinkFreq, 1)) {
         setCtrlPath(mDevScaler, kCtrlLinkFreq, 8);
     }
 
@@ -566,6 +698,10 @@ bool Imx230Camera::configureAndStartStream(int w, int h, int numBufs) {
             return false;
         }
     }
+    mStreamW = w;
+    mStreamH = h;
+    mMaxExposure = queryMaxExposure();
+    mExposure = std::min(mExposure, mMaxExposure);
     setCtrlFd(mPixelArrayFd, kCtrlTestPattern, 0);
     applyExposureAndGain();
 
@@ -634,10 +770,9 @@ bool Imx230Camera::configureAndStartStream(int w, int h, int numBufs) {
         return false;
     }
 
-    mStreamW = w;
-    mStreamH = h;
     mStreaming = true;
-    LOG(INFO) << "IMX230 streaming started (" << w << "x" << h << " pRCC)";
+    LOG(INFO) << "IMX230 streaming started (" << w << "x" << h << " pRCC, maxExp=" << mMaxExposure
+              << ")";
     return true;
 }
 
@@ -664,9 +799,12 @@ bool Imx230Camera::start() {
     if (mStreaming) return true;
     stop();
 
-    mExposure = 2000;
+    mExposure = 1100;
+    mMaxExposure = 2074;
     mGain = 128;
     mDigitalGain = 256;
+    mStillExposureNs = 0;
+    mStillIso = 0;
     mRGain = 1.64f;
     mBGain = 1.06f;
     mFrameCount = 0;
@@ -675,7 +813,7 @@ bool Imx230Camera::start() {
     mIspAccumNs = 0;
     mIspSamples = 0;
     mAfPhase = AfPhase::Idle;
-    mAeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
+    mAeState = ANDROID_CONTROL_AE_STATE_SEARCHING;
     mAfState = ANDROID_CONTROL_AF_STATE_INACTIVE;
     mLensMoving = false;
     mFocusDac = kFocusInf;
@@ -726,8 +864,31 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
     LOG(INFO) << "switching IMX230 to native 20 MP (" << kFullW << "x" << kFullH << ") for still";
     stopStreamOnly();
 
+    // Save preview AE state; if preview used digital gain or high analog gain to stay >=20 fps,
+    // trade it into longer real sensor integration time (up to ~78 ms, OIS-stabilized) for a
+    // much cleaner, lower-noise 20 MP still.
+    const int savedExp = mExposure;
+    const int savedGain = mGain;
+    const int savedDg = mDigitalGain;
+    float curAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(savedGain));
+    float curDg = static_cast<float>(savedDg) / 256.0f;
+    float totalEv = static_cast<float>(savedExp) * curAg * curDg;
+    if (savedDg > 256 || (savedGain > 320 && savedExp < 3200)) {
+        const float maxStillLines = mOisEnabled ? 3200.0f : 2200.0f;
+        float stillExp = std::clamp(totalEv / std::max(1.0f, std::min(curAg, 4.0f)),
+                                    static_cast<float>(savedExp), maxStillLines);
+        float rem = totalEv / std::max(10.0f, stillExp);
+        float stillAg = std::clamp(rem, 1.0f, 8.0f);
+        float stillDg = std::clamp(rem / stillAg, 1.0f, 2.5f);
+        mExposure = static_cast<int>(stillExp + 0.5f);
+        mGain = std::clamp(static_cast<int>(512.0f - 512.0f / stillAg + 0.5f), 0, 448);
+        mDigitalGain = std::clamp(static_cast<int>(stillDg * 256.0f + 0.5f), 256, 640);
+    }
+
     bool ok = false;
     if (configureAndStartStream(kFullW, kFullH, 2)) {
+        mStillExposureNs = exposureNs();
+        mStillIso = iso();
         const uint8_t* raw = nullptr;
         size_t bytes = 0;
         int64_t ts = 0;
@@ -742,13 +903,18 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
             outRaw.assign(raw, raw + bytes);
             releaseFrame(idx);
             ok = true;
-            LOG(INFO) << "captured native 20 MP RAW12P frame (" << bytes << " B)";
+            LOG(INFO) << "captured native 20 MP RAW12P frame (" << bytes
+                      << " B, exp=" << mExposure << ", iso=" << mStillIso << ", af=" << mFocusDac
+                      << ")";
         } else if (idx >= 0) {
             releaseFrame(idx);
         }
         stopStreamOnly();
     }
 
+    mExposure = savedExp;
+    mGain = savedGain;
+    mDigitalGain = savedDg;
     if (!configureAndStartStream(kRawW, kRawH, kNumBufs)) {
         LOG(ERROR) << "failed to restore 2x2 binned stream after 20 MP capture";
     }
@@ -799,8 +965,8 @@ int Imx230Camera::acquireFrame(const uint8_t** outData, size_t* outBytes, int64_
             double ispMs = mIspSamples > 0 ? (static_cast<double>(mIspAccumNs) / mIspSamples) * 1e-6
                                            : 0.0;
             LOG(INFO) << "IMX230 rate: " << (mFpsWindowFrames / dt) << " fps, isp=" << ispMs
-                      << " ms (exp=" << mExposure << ", gain=" << mGain << ", af=" << mFocusDac
-                      << ")";
+                      << " ms (exp=" << mExposure << "/" << mMaxExposure << ", iso=" << iso()
+                      << ", af=" << mFocusDac << ")";
         }
         mFpsWindowStartNs = now;
         mFpsWindowFrames = 0;
@@ -824,7 +990,7 @@ void Imx230Camera::releaseFrame(int bufIndex) {
 
 void Imx230Camera::applyExposureAndGain() {
     if (mPixelArrayFd < 0) return;
-    setCtrlFd(mPixelArrayFd, kCtrlExposure, mExposure);
+    setCtrlFd(mPixelArrayFd, kCtrlExposure, std::clamp(mExposure, 4, mMaxExposure));
     setCtrlFd(mPixelArrayFd, kCtrlAnalogueGain, mGain);
     setCtrlFd(mPixelArrayFd, kCtrlDigitalGain, mDigitalGain);
 }
@@ -845,7 +1011,7 @@ void Imx230Camera::setLensOis(bool enable) {
 }
 
 int64_t Imx230Camera::exposureNs() const {
-    // 224 MHz pixel rate, line_length_pck=6024 -> ~24.4 us/line (4102 lines = 100 ms @ 10 fps)
+    // 224..256 MHz pixel rate, line_length_pck=6024 -> ~24.4 us/line
     return static_cast<int64_t>(mExposure) * 24400LL;
 }
 
@@ -872,8 +1038,9 @@ uint64_t Imx230Camera::computeSharpness(const uint8_t* raw, int bpl,
         qy1 = std::clamp((afRegion.y1 * kQuadH) / kFullH, qy0 + 2, kQuadH - 2);
     }
 
-    // Unpack full 12-bit Gr+Gb values (previous top-8-bit shortcut discarded the low 4 bits
-    // of IMX230's 10-bit signal, quantizing indoor scenes to ~10 levels and blinding CDAF).
+    // Noise-thresholded 12-bit Gr+Gb Tenengrad sharpness metric: subtracting the ISO-scaled
+    // shot-noise floor prevents flat noisy regions from diluting the focus contrast peak.
+    const int noiseFloor = 64 + (iso() / 8);
     uint64_t gradSum = 0;
     uint64_t lumaSum = 0;
     for (int qy = qy0; qy < qy1 - 1; qy += 2) {
@@ -896,7 +1063,10 @@ uint64_t Imx230Camera::computeSharpness(const uint8_t* raw, int bpl,
                      ((static_cast<int>(py1[0]) << 4) | (py1[2] & 0x0F));
             int dx = gx - g0;
             int dy = gy - g0;
-            gradSum += static_cast<uint64_t>(dx * dx + dy * dy);
+            int mag2 = dx * dx + dy * dy;
+            if (mag2 > noiseFloor) {
+                gradSum += static_cast<uint64_t>(mag2 - noiseFloor);
+            }
             lumaSum += static_cast<uint64_t>(std::max(0, g0 - 2 * kBlackLevel));
         }
     }
@@ -906,24 +1076,24 @@ uint64_t Imx230Camera::computeSharpness(const uint8_t* raw, int bpl,
 void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompSteps, bool aeLock,
                             bool awbLock, uint8_t aePrecap, const MeteringRegion& aeRegion,
                             uint8_t afMode, uint8_t afTrigger, float focusDistanceDiopters,
-                            const MeteringRegion& afRegion, bool oisOn) {
+                            const MeteringRegion& afRegion, bool oisOn, int32_t minFps) {
     const int bpl = (kRawW * 3) / 2;
     if (bytes < static_cast<size_t>(bpl) * kRawH) return;
 
     mFrameCount++;
 
-    // Keep hardware OIS synced with request preference.
     if (mLensFd >= 0 && oisOn != mOisEnabled) {
         setLensOis(oisOn);
     }
 
     // --- Fast 12-bit Contrast-Detection Autofocus (CDAF) on ROHM BU242xx ---
-    // 5-step coarse sweep + 3-step fine sweep with parabolic peak interpolation (~1.4 s total).
+    // Wait until AE converges (or frame 14) before launching passive CAF so CDAF never sweeps
+    // on an underexposed cold-start frame.
     if (mLensFd >= 0) {
         if (afMode == ANDROID_CONTROL_AF_MODE_OFF) {
             int targetDac = kFocusInf +
                             static_cast<int>(std::clamp(focusDistanceDiopters, 0.0f, 10.0f) *
-                                             (kFocusMax - kFocusInf) / 10.0f +
+                                                     (kFocusMax - kFocusInf) / 10.0f +
                                              0.5f);
             if (std::abs(targetDac - mFocusDac) >= 2) {
                 setLensFocus(targetDac);
@@ -952,7 +1122,7 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                     mAfSettle--;
                 } else {
                     uint64_t s = computeSharpness(raw, bpl, afRegion);
-                    if (s > mBestSharpness) {
+                    if (s >= mBestSharpness) {
                         mBestSharpness = s;
                         mBestDac = mFocusDac;
                     }
@@ -965,7 +1135,7 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                         mAfPhase = AfPhase::FineSweep;
                         mSweepStep = 0;
                         mFineScores[0] = mFineScores[1] = mFineScores[2] = 0;
-                        setLensFocus(std::clamp(mFineCenterDac - 35, kFocusMin, kFocusMax));
+                        setLensFocus(std::clamp(mFineCenterDac - kFineStepDac, kFocusMin, kFocusMax));
                         mAfSettle = 1;
                     }
                 }
@@ -975,17 +1145,16 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                 } else {
                     uint64_t s = computeSharpness(raw, bpl, afRegion);
                     if (mSweepStep < 3) mFineScores[mSweepStep] = s;
-                    if (s > mBestSharpness) {
+                    if (s >= mBestSharpness) {
                         mBestSharpness = s;
                         mBestDac = mFocusDac;
                     }
                     mSweepStep++;
                     if (mSweepStep < 3) {
-                        int nextDac = mFineCenterDac - 35 + mSweepStep * 35;
+                        int nextDac = mFineCenterDac - kFineStepDac + mSweepStep * kFineStepDac;
                         setLensFocus(std::clamp(nextDac, kFocusMin, kFocusMax));
                         mAfSettle = 1;
                     } else {
-                        // Parabolic peak interpolation around (center-35, center, center+35)
                         double y0 = static_cast<double>(mFineScores[0]);
                         double y1 = static_cast<double>(mFineScores[1]);
                         double y2 = static_cast<double>(mFineScores[2]);
@@ -994,14 +1163,14 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                         if (y1 >= y0 && y1 >= y2 && denom < -1e-3) {
                             double delta = std::clamp((y0 - y2) / denom, -0.5, 0.5);
                             finalDac = std::clamp(
-                                    static_cast<int>(mFineCenterDac + delta * 35.0 + 0.5),
+                                    static_cast<int>(mFineCenterDac + delta * kFineStepDac + 0.5),
                                     kFocusMin, kFocusMax);
                         }
                         setLensFocus(finalDac);
-                        mLockedSharpness = mBestSharpness;
+                        mLockedSharpness = std::max<uint64_t>(mBestSharpness, 1ULL);
                         mAfPhase = AfPhase::Locked;
                         mLensMoving = false;
-                        mCafCooldown = 35;
+                        mCafCooldown = 40;
                         mAfState = (afMode == ANDROID_CONTROL_AF_MODE_AUTO)
                                            ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
                                            : ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
@@ -1014,18 +1183,22 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                         afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
                 if (mCafCooldown > 0) {
                     mCafCooldown--;
-                } else if (mFrameCount == 4 || (mFrameCount % 25) == 0) {
-                    uint64_t s = computeSharpness(raw, bpl, afRegion);
-                    if (mLockedSharpness == 0 ||
-                        (s * 100 < mLockedSharpness * 65 && mLockedSharpness > 3000)) {
-                        mAfPhase = AfPhase::CoarseSweep;
-                        mSweepStep = 0;
-                        mBestSharpness = 0;
-                        mBestDac = mFocusDac;
-                        mAfState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
-                        mLensMoving = true;
-                        setLensFocus(kCoarseSweep[0]);
-                        mAfSettle = 1;
+                } else {
+                    const bool aeReady =
+                            (mAeState == ANDROID_CONTROL_AE_STATE_CONVERGED || mFrameCount >= 14);
+                    if (aeReady && (mLockedSharpness == 0 || (mFrameCount % 25) == 0)) {
+                        uint64_t s = computeSharpness(raw, bpl, afRegion);
+                        if (mLockedSharpness == 0 ||
+                            (s * 100 < mLockedSharpness * 60 && mLockedSharpness > 1200)) {
+                            mAfPhase = AfPhase::CoarseSweep;
+                            mSweepStep = 0;
+                            mBestSharpness = 0;
+                            mBestDac = mFocusDac;
+                            mAfState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
+                            mLensMoving = true;
+                            setLensFocus(kCoarseSweep[0]);
+                            mAfSettle = 1;
+                        }
                     }
                 }
             }
@@ -1040,28 +1213,31 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
     // Hold AE steady during an active focus sweep so brightness changes don't disturb CDAF.
     if (mAfPhase == AfPhase::CoarseSweep || mAfPhase == AfPhase::FineSweep) return;
 
-    // --- AE & Highlight-Trimmed Gray-World AWB (every 2nd frame) ---
-    if ((mFrameCount & 1) != 0) return;
+    // Run AE on EVERY frame while searching/precapture for <0.2 s convergence, and every 2nd
+    // frame once converged.
+    if (mAeState == ANDROID_CONTROL_AE_STATE_CONVERGED && (mFrameCount & 1) != 0) return;
     if (aeLock) {
         mAeState = ANDROID_CONTROL_AE_STATE_LOCKED;
     }
     if (aeLock && awbLock) return;
 
-    // Sample full frame: AWB excludes saturated highlights and dark noise for clean white point.
+    // Center-weighted metering + highlight-trimmed Planckian-prior AWB.
     uint64_t awbR = 0, awbG = 0, awbB = 0;
     int awbCount = 0;
-    uint64_t aeAllG = 0;
-    int aeAllCount = 0;
-    for (int qy = kQuadH / 10; qy < (kQuadH * 9) / 10; qy += 16) {
-        for (int qx = kQuadW / 10; qx < (kQuadW * 9) / 10; qx += 16) {
+    uint64_t aeWeightedG = 0;
+    uint64_t aeWeightSum = 0;
+    for (int qy = kQuadH / 12; qy < (kQuadH * 11) / 12; qy += 16) {
+        const bool midY = (qy >= kQuadH / 4 && qy <= (kQuadH * 3) / 4);
+        for (int qx = kQuadW / 12; qx < (kQuadW * 11) / 12; qx += 16) {
             int r, g, b;
             readQuad(raw, bpl, qx, qy, r, g, b);
             int rl = std::max(0, r - kBlackLevel);
             int gl = std::max(0, g - kBlackLevel);
             int bl = std::max(0, b - kBlackLevel);
-            aeAllG += gl;
-            aeAllCount++;
-            if (gl > 24 && r < 980 && g < 980 && b < 980) {
+            const uint64_t w = (midY && qx >= kQuadW / 4 && qx <= (kQuadW * 3) / 4) ? 3ULL : 1ULL;
+            aeWeightedG += static_cast<uint64_t>(gl) * w;
+            aeWeightSum += w;
+            if (gl > 24 && r < 960 && g < 960 && b < 960) {
                 awbR += rl;
                 awbG += gl;
                 awbB += bl;
@@ -1069,19 +1245,33 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
             }
         }
     }
-    if (aeAllCount == 0) return;
+    if (aeWeightSum == 0) return;
 
-    const float meanG = static_cast<float>(aeAllG) / aeAllCount;
+    const float meanG = static_cast<float>(aeWeightedG) / static_cast<float>(aeWeightSum);
 
     if (!awbLock && awbCount >= 16) {
         const float meanR = static_cast<float>(awbR) / awbCount;
         const float meanAG = static_cast<float>(awbG) / awbCount;
         const float meanB = static_cast<float>(awbB) / awbCount;
         if (meanAG > 16.0f && meanR > 6.0f && meanB > 6.0f) {
-            float targetR = std::clamp(meanAG / meanR, 0.95f, 2.5f);
-            float targetB = std::clamp(meanAG / meanB, 0.85f, 2.2f);
-            mRGain = mRGain * 0.8f + targetR * 0.2f;
-            mBGain = mBGain * 0.8f + targetB * 0.2f;
+            // Pull 15% toward D65 prior (1.64, 1.06) and clamp Planckian product R*B so single-color
+            // wooden/foliage scenes keep natural warmth instead of washing out to gray.
+            float sceneR = std::clamp(meanAG / meanR, 1.00f, 2.35f);
+            float sceneB = std::clamp(meanAG / meanB, 0.90f, 2.10f);
+            float targetR = 0.85f * sceneR + 0.15f * 1.64f;
+            float targetB = 0.85f * sceneB + 0.15f * 1.06f;
+            float prod = targetR * targetB;
+            if (prod < 1.35f) {
+                float s = std::sqrt(1.35f / prod);
+                targetR *= s;
+                targetB *= s;
+            } else if (prod > 2.30f) {
+                float s = std::sqrt(2.30f / prod);
+                targetR *= s;
+                targetB *= s;
+            }
+            mRGain = mRGain * 0.78f + targetR * 0.22f;
+            mBGain = mBGain * 0.78f + targetB * 0.22f;
         }
     }
 
@@ -1111,11 +1301,11 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
     }
 
     const int32_t clampedEv = std::clamp(aeCompSteps, -6, 6);
-    const float targetG = std::clamp(255.0f * std::pow(2.0f, static_cast<float>(clampedEv) / 3.0f),
-                                     45.0f, 600.0f);
+    const float targetG = std::clamp(235.0f * std::pow(2.0f, static_cast<float>(clampedEv) / 3.0f),
+                                     45.0f, 580.0f);
     float curG = std::max(aeG, 1.0f);
     float ratio = targetG / curG;
-    if (ratio > 0.88f && ratio < 1.14f) {
+    if (ratio > 0.89f && ratio < 1.13f) {
         mAeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
         return;
     }
@@ -1124,14 +1314,20 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
                        ? ANDROID_CONTROL_AE_STATE_PRECAPTURE
                        : ANDROID_CONTROL_AE_STATE_SEARCHING;
 
-    float step = std::clamp(1.0f + (ratio - 1.0f) * 0.50f, 0.45f, 2.0f);
+    float step = std::clamp(1.0f + (ratio - 1.0f) * 0.65f, 0.35f, 2.4f);
     float curAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(mGain));
     float curDg = static_cast<float>(mDigitalGain) / 256.0f;
     float totalExp = static_cast<float>(mExposure) * curAg * curDg * step;
 
-    // 4-stage low-noise AE schedule (uses full 4082-line sensor exposure + up to 4x digital gain):
-    // 1) Exp 10..2048 at ISO 100  2) AG 1..4x @ exp 2048  3) Exp 2048..4082 + AG 4..8x  4) DG 1..4x
-    float newExp = std::clamp(totalExp, 10.0f, 2048.0f);
+    // FPS-preserving preview AE schedule: keep preview integration <= ~41.5 ms (1700 lines, or
+    // 1365 lines = 33.3 ms when minFps >= 24) so the viewfinder stays smooth (>=20-30 fps) indoors!
+    // Full 20 MP captureFullResFrame() automatically trades digital gain back into longer OIS-
+    // stabilized integration time for stills.
+    const float fpsExpCap = (minFps >= 24) ? 1365.0f : 1700.0f;
+    const float maxPrevExp = std::min(static_cast<float>(mMaxExposure), fpsExpCap);
+    const float stage1Exp = std::min(1365.0f, maxPrevExp);
+
+    float newExp = std::clamp(totalExp, 8.0f, stage1Exp);
     float rem = totalExp / newExp;
     float newAg = 1.0f;
     float newDg = 1.0f;
@@ -1139,8 +1335,8 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
         newAg = std::clamp(rem, 1.0f, 4.0f);
         rem = totalExp / (newExp * newAg);
     }
-    if (rem > 1.0f) {
-        newExp = std::clamp(newExp * rem, 2048.0f, 4082.0f);
+    if (rem > 1.0f && maxPrevExp > stage1Exp) {
+        newExp = std::clamp(newExp * rem, stage1Exp, maxPrevExp);
         rem = totalExp / (newExp * newAg);
     }
     if (rem > 1.0f) {
@@ -1148,17 +1344,19 @@ void Imx230Camera::update3A(const uint8_t* raw, size_t bytes, int32_t aeCompStep
         rem = totalExp / (newExp * newAg);
     }
     if (rem > 1.0f) {
-        newDg = std::clamp(rem, 1.0f, 4.0f);
+        // Cap preview digital gain at 2.5x (ISO 2000) to avoid blowing up 10-bit quantization noise.
+        newDg = std::clamp(rem, 1.0f, 2.5f);
     }
 
     mExposure = static_cast<int>(newExp + 0.5f);
     mGain = std::clamp(static_cast<int>(512.0f - 512.0f / newAg + 0.5f), 0, 448);
-    mDigitalGain = std::clamp(static_cast<int>(newDg * 256.0f + 0.5f), 256, 1024);
+    mDigitalGain = std::clamp(static_cast<int>(newDg * 256.0f + 0.5f), 256, 640);
     applyExposureAndGain();
 }
 
 void Imx230Camera::renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, int dstW, int dstH,
                                  const CropRect& activeCrop) const {
+    if (dstW <= 0 || dstH <= 0) return;
     const int64_t t0 = bootTimeNs();
     const int bpl = (kRawW * 3) / 2;
 
@@ -1168,7 +1366,6 @@ void Imx230Camera::renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, i
     int cropW = std::clamp((activeCrop.w * kQuadW) / kFullW, 4, kQuadW - qx0);
     int cropH = std::clamp((activeCrop.h * kQuadH) / kFullH, 4, kQuadH - qy0);
 
-    // Aspect-ratio center-crop inside the requested digital zoom window.
     int fitW = cropW, fitH = cropH;
     if (dstW * cropH > dstH * cropW) {
         fitH = std::max(2, (cropW * dstH) / dstW);
@@ -1188,21 +1385,20 @@ void Imx230Camera::renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, i
     const size_t cStride = dst.cstride;
     const size_t cStep = dst.chroma_step;
 
-    // Precompute bilinear X indices (fixed-point Q4 fractional weight 0..16) + LSC radial index.
-    int stackXOff[2048];
+    uint16_t stackQx[2048];
     uint8_t stackWx[2048];
     uint8_t stackColR2[2048];
-    std::vector<int> heapXOff;
+    std::vector<uint16_t> heapQx;
     std::vector<uint8_t> heapWx;
     std::vector<uint8_t> heapColR2;
-    int* xOff = stackXOff;
+    uint16_t* qxIdx = stackQx;
     uint8_t* wxArr = stackWx;
     uint8_t* colR2 = stackColR2;
     if (dstW > 2048) {
-        heapXOff.resize(dstW);
+        heapQx.resize(dstW);
         heapWx.resize(dstW);
         heapColR2.resize(dstW);
-        xOff = heapXOff.data();
+        qxIdx = heapQx.data();
         wxArr = heapWx.data();
         colR2 = heapColR2.data();
     }
@@ -1213,15 +1409,34 @@ void Imx230Camera::renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, i
     for (int x = 0; x < dstW; x++) {
         int qx16 = (offX << 4) + ((x * (fitW - 1)) << 4) / std::max(1, dstW - 1);
         int qx = std::clamp(qx16 >> 4, 0, maxQx);
-        xOff[x] = qx * 3;
+        qxIdx[x] = static_cast<uint16_t>(qx);
         wxArr[x] = static_cast<uint8_t>(qx16 & 0x0F);
         int64_t dx = 2LL * qx - kQuadW;
         colR2[x] = static_cast<uint8_t>(std::min<int64_t>(32, (dx * dx * 32) / qW2));
     }
+    const int qxMin = qxIdx[0];
+    const int qxEnd = std::min(kQuadW, static_cast<int>(qxIdx[dstW - 1]) + 2);
+    const int qxSpan = std::max(2, qxEnd - qxMin);
+
     const uint8_t* gammaLut = mGammaLut;
     const uint16_t* lscLut = mLscLut;
 
+    // Separable L1-cached NEON viewfinder ISP:
+    // 1) Unpacks each required source quad row at most ONCE via NEON vld3_u8 into L1 stack buffers.
+    // 2) Runs 8-wide 16-bit NEON vertical interpolation across [qxMin..qxEnd).
+    // 3) Runs 8-pixel-at-a-time NEON LSC + AWB + D65 CCM + Y + pairwise-averaged Cb/Cr.
     parallelForRows(dstH, [&](int yStart, int yEnd) {
+        uint16_t rRowA[kQuadW], gRowA[kQuadW], bRowA[kQuadW];
+        uint16_t rRowB[kQuadW], gRowB[kQuadW], bRowB[kQuadW];
+        uint16_t rVert[kQuadW], gVert[kQuadW], bVert[kQuadW];
+        uint16_t* r0 = rRowA;
+        uint16_t* g0 = gRowA;
+        uint16_t* b0 = bRowA;
+        uint16_t* r1 = rRowB;
+        uint16_t* g1 = gRowB;
+        uint16_t* b1 = bRowB;
+        int cachedQy = -10;
+
 #if defined(__aarch64__)
         const int32x4_t vZero = vdupq_n_s32(0);
         const int32x4_t vMax10 = vdupq_n_s32(1023);
@@ -1235,152 +1450,164 @@ void Imx230Camera::renderToYCbCr(const uint8_t* raw, const android_ycbcr& dst, i
         for (int y = yStart; y < yEnd; y++) {
             const int qy16 = (offY << 4) + ((y * (fitH - 1)) << 4) / std::max(1, dstH - 1);
             const int qy = std::clamp(qy16 >> 4, 0, maxQy);
-            const int wy = qy16 & 0x0F;
-            const int iwy = 16 - wy;
+            const uint16_t wy = static_cast<uint16_t>(qy16 & 0x0F);
+            const uint16_t iwy = static_cast<uint16_t>(16 - wy);
+
+            if (qy == cachedQy + 1) {
+                std::swap(r0, r1);
+                std::swap(g0, g1);
+                std::swap(b0, b1);
+                unpackQuadRow(raw + ((qy + 1) * 2) * bpl + qxMin * 3, bpl, qxSpan, r1 + qxMin,
+                              g1 + qxMin, b1 + qxMin);
+                cachedQy = qy;
+            } else if (qy != cachedQy) {
+                unpackQuadRow(raw + (qy * 2) * bpl + qxMin * 3, bpl, qxSpan, r0 + qxMin, g0 + qxMin,
+                              b0 + qxMin);
+                unpackQuadRow(raw + ((qy + 1) * 2) * bpl + qxMin * 3, bpl, qxSpan, r1 + qxMin,
+                              g1 + qxMin, b1 + qxMin);
+                cachedQy = qy;
+            }
+
+            // Vertical interpolation pass across [qxMin .. qxEnd) in 8-wide 16-bit NEON.
+            int q = qxMin;
+#if defined(__aarch64__)
+            for (; q + 8 <= qxEnd; q += 8) {
+                uint16x8_t vr = vrshrq_n_u16(
+                        vmlaq_n_u16(vmulq_n_u16(vld1q_u16(r0 + q), iwy), vld1q_u16(r1 + q), wy), 4);
+                uint16x8_t vg = vrshrq_n_u16(
+                        vmlaq_n_u16(vmulq_n_u16(vld1q_u16(g0 + q), iwy), vld1q_u16(g1 + q), wy), 4);
+                uint16x8_t vb = vrshrq_n_u16(
+                        vmlaq_n_u16(vmulq_n_u16(vld1q_u16(b0 + q), iwy), vld1q_u16(b1 + q), wy), 4);
+                vst1q_u16(rVert + q, vr);
+                vst1q_u16(gVert + q, vg);
+                vst1q_u16(bVert + q, vb);
+            }
+#endif
+            for (; q < qxEnd; q++) {
+                rVert[q] = static_cast<uint16_t>((iwy * r0[q] + wy * r1[q] + 8) >> 4);
+                gVert[q] = static_cast<uint16_t>((iwy * g0[q] + wy * g1[q] + 8) >> 4);
+                bVert[q] = static_cast<uint16_t>((iwy * b0[q] + wy * b1[q] + 8) >> 4);
+            }
+
             const int64_t dy = 2LL * qy - kQuadH;
             const int rowR2 = static_cast<int>(std::min<int64_t>(32, (dy * dy * 32) / qH2));
-            const uint8_t* r00 = raw + (qy * 2) * bpl;
-            const uint8_t* r01 = r00 + bpl;
-            const uint8_t* r10 = r01 + bpl;
-            const uint8_t* r11 = r10 + bpl;
-            if (qy + 2 < kQuadH) {
-                __builtin_prefetch(r11 + bpl, 0, 1);
-            }
             uint8_t* yOut = yBase + y * yStride;
             const bool writeChroma = ((y & 1) == 0);
             uint8_t* cbOut = writeChroma ? (cbBase + (y >> 1) * cStride) : nullptr;
             uint8_t* crOut = writeChroma ? (crBase + (y >> 1) * cStride) : nullptr;
 
-            auto sampleBilinearQuad = [&](int off, int wx, int& outR, int& outG, int& outB) {
-                const int iwx = 16 - wx;
-                const int w00 = iwx * iwy;
-                const int w01 = wx * iwy;
-                const int w10 = iwx * wy;
-                const int w11 = wx * wy;
-                const uint8_t* a0 = r00 + off;
-                const uint8_t* a1 = r01 + off;
-                const uint8_t* b0 = r10 + off;
-                const uint8_t* b1 = r11 + off;
-
-                int rA = (static_cast<int>(a0[0]) << 4) | (a0[2] & 0x0F);
-                int gA = (((static_cast<int>(a0[1]) << 4) | (a0[2] >> 4)) +
-                          ((static_cast<int>(a1[0]) << 4) | (a1[2] & 0x0F))) >>
-                         1;
-                int bA = (static_cast<int>(a1[1]) << 4) | (a1[2] >> 4);
-
-                int rB = (static_cast<int>(a0[3]) << 4) | (a0[5] & 0x0F);
-                int gB = (((static_cast<int>(a0[4]) << 4) | (a0[5] >> 4)) +
-                          ((static_cast<int>(a1[3]) << 4) | (a1[5] & 0x0F))) >>
-                         1;
-                int bB = (static_cast<int>(a1[4]) << 4) | (a1[5] >> 4);
-
-                int rC = (static_cast<int>(b0[0]) << 4) | (b0[2] & 0x0F);
-                int gC = (((static_cast<int>(b0[1]) << 4) | (b0[2] >> 4)) +
-                          ((static_cast<int>(b1[0]) << 4) | (b1[2] & 0x0F))) >>
-                         1;
-                int bC = (static_cast<int>(b1[1]) << 4) | (b1[2] >> 4);
-
-                int rD = (static_cast<int>(b0[3]) << 4) | (b0[5] & 0x0F);
-                int gD = (((static_cast<int>(b0[4]) << 4) | (b0[5] >> 4)) +
-                          ((static_cast<int>(b1[3]) << 4) | (b1[5] & 0x0F))) >>
-                         1;
-                int bD = (static_cast<int>(b1[4]) << 4) | (b1[5] >> 4);
-
-                outR = (w00 * rA + w01 * rB + w10 * rC + w11 * rD + 128) >> 8;
-                outG = (w00 * gA + w01 * gB + w10 * gC + w11 * gD + 128) >> 8;
-                outB = (w00 * bA + w01 * bB + w10 * bC + w11 * bD + 128) >> 8;
-            };
-
             int x = 0;
 #if defined(__aarch64__)
-            for (; x + 4 <= dstW; x += 4) {
-                int32_t rArr[4], gArr[4], bArr[4], lscArr[4];
-                for (int k = 0; k < 4; k++) {
-                    sampleBilinearQuad(xOff[x + k], wxArr[x + k], rArr[k], gArr[k], bArr[k]);
-                    lscArr[k] = lscLut[rowR2 + colR2[x + k]];
+            for (; x + 8 <= dstW; x += 8) {
+                int16_t r8[8], g8[8], b8[8], lsc8[8];
+                for (int k = 0; k < 8; k++) {
+                    const int qi = qxIdx[x + k];
+                    const int wx = wxArr[x + k];
+                    const int iwx = 16 - wx;
+                    r8[k] = static_cast<int16_t>((iwx * rVert[qi] + wx * rVert[qi + 1] + 8) >> 4);
+                    g8[k] = static_cast<int16_t>((iwx * gVert[qi] + wx * gVert[qi + 1] + 8) >> 4);
+                    b8[k] = static_cast<int16_t>((iwx * bVert[qi] + wx * bVert[qi + 1] + 8) >> 4);
+                    lsc8[k] = static_cast<int16_t>(lscLut[rowR2 + colR2[x + k]]);
                 }
 
-                int32x4_t vLsc = vld1q_s32(lscArr);
-                int32x4_t vr = vshrq_n_s32(
-                        vmulq_s32(vmaxq_s32(vsubq_s32(vld1q_s32(rArr), vBlack), vZero), vLsc), 8);
-                int32x4_t vg = vshrq_n_s32(
-                        vmulq_s32(vmaxq_s32(vsubq_s32(vld1q_s32(gArr), vBlack), vZero), vLsc), 8);
-                int32x4_t vb = vshrq_n_s32(
-                        vmulq_s32(vmaxq_s32(vsubq_s32(vld1q_s32(bArr), vBlack), vZero), vLsc), 8);
+                int16x8_t vr16 = vld1q_s16(r8);
+                int16x8_t vg16 = vld1q_s16(g8);
+                int16x8_t vb16 = vld1q_s16(b8);
+                int16x8_t vl16 = vld1q_s16(lsc8);
 
-                vr = vshrq_n_s32(vmulq_s32(vr, vRGain), 8);
-                vb = vshrq_n_s32(vmulq_s32(vb, vBGain), 8);
+                auto ccmHalf = [&](int16x4_t hr, int16x4_t hg, int16x4_t hb, int16x4_t hl,
+                                   int32_t outR[4], int32_t outG[4], int32_t outB[4]) {
+                    int32x4_t vLsc = vmovl_s16(hl);
+                    int32x4_t vr = vshrq_n_s32(
+                            vmulq_s32(vmaxq_s32(vsubq_s32(vmovl_s16(hr), vBlack), vZero), vLsc), 8);
+                    int32x4_t vg = vshrq_n_s32(
+                            vmulq_s32(vmaxq_s32(vsubq_s32(vmovl_s16(hg), vBlack), vZero), vLsc), 8);
+                    int32x4_t vb = vshrq_n_s32(
+                            vmulq_s32(vmaxq_s32(vsubq_s32(vmovl_s16(hb), vBlack), vZero), vLsc), 8);
 
-                // Exact Lumia 950 XL D65 3x3 CCM in NEON
-                int32x4_t cr = vmulq_n_s32(vr, kCcmRR);
-                cr = vmlaq_n_s32(cr, vg, kCcmRG);
-                cr = vmlaq_n_s32(cr, vb, kCcmRB);
-                cr = vminq_s32(vmaxq_s32(vshrq_n_s32(cr, 8), vZero), vMax10);
+                    vr = vshrq_n_s32(vmulq_s32(vr, vRGain), 8);
+                    vb = vshrq_n_s32(vmulq_s32(vb, vBGain), 8);
 
-                int32x4_t cg = vmulq_n_s32(vr, kCcmGR);
-                cg = vmlaq_n_s32(cg, vg, kCcmGG);
-                cg = vmlaq_n_s32(cg, vb, kCcmGB);
-                cg = vminq_s32(vmaxq_s32(vshrq_n_s32(cg, 8), vZero), vMax10);
+                    int32x4_t cr = vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(vr, kCcmRR), vg, kCcmRG), vb,
+                                               kCcmRB);
+                    int32x4_t cg = vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(vr, kCcmGR), vg, kCcmGG), vb,
+                                               kCcmGB);
+                    int32x4_t cb = vmlaq_n_s32(vmlaq_n_s32(vmulq_n_s32(vr, kCcmBR), vg, kCcmBG), vb,
+                                               kCcmBB);
 
-                int32x4_t cb = vmulq_n_s32(vr, kCcmBR);
-                cb = vmlaq_n_s32(cb, vg, kCcmBG);
-                cb = vmlaq_n_s32(cb, vb, kCcmBB);
-                cb = vminq_s32(vmaxq_s32(vshrq_n_s32(cb, 8), vZero), vMax10);
+                    int32_t ir[4], ig[4], ib[4];
+                    vst1q_s32(ir, vminq_s32(vmaxq_s32(vshrq_n_s32(cr, 8), vZero), vMax10));
+                    vst1q_s32(ig, vminq_s32(vmaxq_s32(vshrq_n_s32(cg, 8), vZero), vMax10));
+                    vst1q_s32(ib, vminq_s32(vmaxq_s32(vshrq_n_s32(cb, 8), vZero), vMax10));
 
-                int32_t ir[4], ig[4], ib[4];
-                vst1q_s32(ir, cr);
-                vst1q_s32(ig, cg);
-                vst1q_s32(ib, cb);
+                    for (int k = 0; k < 4; k++) {
+                        outR[k] = gammaLut[ir[k]];
+                        outG[k] = gammaLut[ig[k]];
+                        outB[k] = gammaLut[ib[k]];
+                    }
+                };
 
-                int32_t gr8[4] = {gammaLut[ir[0]], gammaLut[ir[1]], gammaLut[ir[2]],
-                                  gammaLut[ir[3]]};
-                int32_t gg8[4] = {gammaLut[ig[0]], gammaLut[ig[1]], gammaLut[ig[2]],
-                                  gammaLut[ig[3]]};
-                int32_t gb8[4] = {gammaLut[ib[0]], gammaLut[ib[1]], gammaLut[ib[2]],
-                                  gammaLut[ib[3]]};
+                int32_t gr8[8], gg8[8], gb8[8];
+                ccmHalf(vget_low_s16(vr16), vget_low_s16(vg16), vget_low_s16(vb16),
+                        vget_low_s16(vl16), gr8, gg8, gb8);
+                ccmHalf(vget_high_s16(vr16), vget_high_s16(vg16), vget_high_s16(vb16),
+                        vget_high_s16(vl16), gr8 + 4, gg8 + 4, gb8 + 4);
 
-                int32x4_t vR = vld1q_s32(gr8);
-                int32x4_t vG = vld1q_s32(gg8);
-                int32x4_t vB = vld1q_s32(gb8);
+                int32x4_t vR0 = vld1q_s32(gr8);
+                int32x4_t vG0 = vld1q_s32(gg8);
+                int32x4_t vB0 = vld1q_s32(gb8);
+                int32x4_t vR1 = vld1q_s32(gr8 + 4);
+                int32x4_t vG1 = vld1q_s32(gg8 + 4);
+                int32x4_t vB1 = vld1q_s32(gb8 + 4);
 
-                int32x4_t vY = vmlaq_n_s32(v128, vR, 77);
-                vY = vmlaq_n_s32(vY, vG, 150);
-                vY = vmlaq_n_s32(vY, vB, 29);
-                vY = vminq_s32(vmaxq_s32(vshrq_n_s32(vY, 8), vZero), v255);
+                int32x4_t vY0 = vshrq_n_s32(
+                        vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v128, vR0, 77), vG0, 150), vB0, 29), 8);
+                int32x4_t vY1 = vshrq_n_s32(
+                        vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v128, vR1, 77), vG1, 150), vB1, 29), 8);
 
-                int32_t yArr[4];
-                vst1q_s32(yArr, vY);
-                yOut[x + 0] = static_cast<uint8_t>(yArr[0]);
-                yOut[x + 1] = static_cast<uint8_t>(yArr[1]);
-                yOut[x + 2] = static_cast<uint8_t>(yArr[2]);
-                yOut[x + 3] = static_cast<uint8_t>(yArr[3]);
+                uint8x8_t yVec = vqmovun_s16(vcombine_s16(vmovn_s32(vY0), vmovn_s32(vY1)));
+                vst1_u8(yOut + x, yVec);
 
                 if (writeChroma) {
-                    int32x4_t vCb = vmlaq_n_s32(v32896, vR, -43);
-                    vCb = vmlaq_n_s32(vCb, vG, -85);
-                    vCb = vmlaq_n_s32(vCb, vB, 128);
-                    vCb = vminq_s32(vmaxq_s32(vshrq_n_s32(vCb, 8), vZero), v255);
+                    // Pairwise 2x1 horizontal average before 4:2:0 subsampling cuts chroma
+                    // aliasing & shot noise while computing 4 chroma pairs in a single vector op.
+                    int32x4_t cR = vshrq_n_s32(vpaddq_s32(vR0, vR1), 1);
+                    int32x4_t cG = vshrq_n_s32(vpaddq_s32(vG0, vG1), 1);
+                    int32x4_t cB = vshrq_n_s32(vpaddq_s32(vB0, vB1), 1);
 
-                    int32x4_t vCr = vmlaq_n_s32(v32896, vR, 128);
-                    vCr = vmlaq_n_s32(vCr, vG, -107);
-                    vCr = vmlaq_n_s32(vCr, vB, -21);
-                    vCr = vminq_s32(vmaxq_s32(vshrq_n_s32(vCr, 8), vZero), v255);
+                    int32x4_t vCb = vminq_s32(
+                            vmaxq_s32(vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v32896, cR, -43),
+                                                                          cG, -85),
+                                                              cB, 128),
+                                                  8),
+                                      vZero),
+                            v255);
+                    int32x4_t vCr = vminq_s32(
+                            vmaxq_s32(vshrq_n_s32(vmlaq_n_s32(vmlaq_n_s32(vmlaq_n_s32(v32896, cR, 128),
+                                                                          cG, -107),
+                                                              cB, -21),
+                                                  8),
+                                      vZero),
+                            v255);
 
                     int32_t cbArr[4], crArr[4];
                     vst1q_s32(cbArr, vCb);
                     vst1q_s32(crArr, vCr);
-                    const size_t ci0 = static_cast<size_t>(x >> 1) * cStep;
-                    const size_t ci1 = ci0 + cStep;
-                    cbOut[ci0] = static_cast<uint8_t>(cbArr[0]);
-                    crOut[ci0] = static_cast<uint8_t>(crArr[0]);
-                    cbOut[ci1] = static_cast<uint8_t>(cbArr[2]);
-                    crOut[ci1] = static_cast<uint8_t>(crArr[2]);
+                    size_t ci = static_cast<size_t>(x >> 1) * cStep;
+                    for (int k = 0; k < 4; k++, ci += cStep) {
+                        cbOut[ci] = static_cast<uint8_t>(cbArr[k]);
+                        crOut[ci] = static_cast<uint8_t>(crArr[k]);
+                    }
                 }
             }
 #endif
             for (; x < dstW; x++) {
-                int r, g, b;
-                sampleBilinearQuad(xOff[x], wxArr[x], r, g, b);
+                const int qi = qxIdx[x];
+                const int wx = wxArr[x];
+                const int iwx = 16 - wx;
+                int r = (iwx * rVert[qi] + wx * rVert[qi + 1] + 8) >> 4;
+                int g = (iwx * gVert[qi] + wx * gVert[qi + 1] + 8) >> 4;
+                int b = (iwx * bVert[qi] + wx * bVert[qi + 1] + 8) >> 4;
                 uint8_t R, G, B;
                 processRgb(r, g, b, rGainQ8, bGainQ8, lscLut[rowR2 + colR2[x]], gammaLut, R, G, B);
                 yOut[x] = clampU8((77 * R + 150 * G + 29 * B + 128) >> 8);
@@ -1406,17 +1633,26 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
     const uint8_t* gammaLut = mGammaLut;
     const uint16_t* lscLut = mLscLut;
 
+    const int64_t capExpNs = (srcW == kFullW && mStillExposureNs > 0) ? mStillExposureNs : exposureNs();
+    const int32_t capIso = (srcW == kFullW && mStillIso > 0) ? mStillIso : iso();
+
+    // ISO-adaptive bilateral chroma denoise & cored luma unsharp mask parameters.
+    const int isoFactor = std::clamp((capIso - 100) / 150, 0, 10);
+    const int chromaLumaThr = 18 + isoFactor * 3;
+    const int lumaCore = 2 + (isoFactor * 3) / 4;
+    const int sharpGain = std::max(2, 7 - isoFactor / 2);
+
     // Map activeCrop [0..kFullW, 0..kFullH] into raw pixel coordinates [0..srcW, 0..srcH].
-    int sx0 = std::clamp((activeCrop.x * srcW) / kFullW, 0, srcW - 4) & ~1;
-    int sy0 = std::clamp((activeCrop.y * srcH) / kFullH, 0, srcH - 4) & ~1;
-    int scW = std::clamp((activeCrop.w * srcW) / kFullW, 4, srcW - sx0) & ~1;
-    int scH = std::clamp((activeCrop.h * srcH) / kFullH, 4, srcH - sy0) & ~1;
+    int sx0 = std::clamp((activeCrop.x * srcW) / kFullW, 0, srcW - 8) & ~1;
+    int sy0 = std::clamp((activeCrop.y * srcH) / kFullH, 0, srcH - 8) & ~1;
+    int scW = std::clamp((activeCrop.w * srcW) / kFullW, 8, srcW - sx0) & ~1;
+    int scH = std::clamp((activeCrop.h * srcH) / kFullH, 8, srcH - sy0) & ~1;
 
     int fitW = scW, fitH = scH;
     if (dstW * scH > dstH * scW) {
-        fitH = std::max(4, (scW * dstH) / dstW) & ~1;
+        fitH = std::max(8, (scW * dstH) / dstW) & ~1;
     } else {
-        fitW = std::max(4, (scH * dstW) / dstH) & ~1;
+        fitW = std::max(8, (scH * dstW) / dstH) & ~1;
     }
     const int offX = (sx0 + (scW - fitW) / 2) & ~1;
     const int offY = (sy0 + (scH - fitH) / 2) & ~1;
@@ -1426,7 +1662,6 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
     const int encW = rot90or270 ? dstH : dstW;
     const int encH = rot90or270 ? dstW : dstH;
 
-    // Single output RGB buffer (saves 64 MiB at 20 MP vs separate pre-rotation buffer).
     std::vector<uint8_t> rgb(static_cast<size_t>(encW) * encH * 3);
 
     std::vector<int> srcXMap(dstW);
@@ -1434,7 +1669,7 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
     const int64_t sW2 = static_cast<int64_t>(srcW) * srcW;
     const int64_t sH2 = static_cast<int64_t>(srcH) * srcH;
     for (int x = 0; x < dstW; x++) {
-        int sx = std::clamp(offX + (x * fitW) / dstW, 1, srcW - 2);
+        int sx = std::clamp(offX + (x * fitW) / dstW, 2, srcW - 3);
         srcXMap[x] = sx;
         int64_t dx = 2LL * sx - srcW;
         colR2[x] = static_cast<uint8_t>(std::min<int64_t>(32, (dx * dx * 32) / sW2));
@@ -1443,8 +1678,8 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
     auto flushStrip = [&](const uint8_t* strip, int y0, int count) {
         if (deg == 90) {
             for (int x = 0; x < dstW; x++) {
-                uint8_t* dRow = rgb.data() +
-                                (static_cast<size_t>(x) * encW + (dstH - y0 - count)) * 3;
+                uint8_t* dRow =
+                        rgb.data() + (static_cast<size_t>(x) * encW + (dstH - y0 - count)) * 3;
                 for (int k = count - 1; k >= 0; k--) {
                     const uint8_t* sPx = strip + (static_cast<size_t>(k) * dstW + x) * 3;
                     dRow[0] = sPx[0];
@@ -1453,10 +1688,9 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                     dRow += 3;
                 }
             }
-        } else {
+        } else if (deg == 270) {
             for (int x = 0; x < dstW; x++) {
-                uint8_t* dRow = rgb.data() +
-                                (static_cast<size_t>(dstW - 1 - x) * encW + y0) * 3;
+                uint8_t* dRow = rgb.data() + (static_cast<size_t>(dstW - 1 - x) * encW + y0) * 3;
                 for (int k = 0; k < count; k++) {
                     const uint8_t* sPx = strip + (static_cast<size_t>(k) * dstW + x) * 3;
                     dRow[0] = sPx[0];
@@ -1465,118 +1699,212 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                     dRow += 3;
                 }
             }
+        } else if (deg == 180) {
+            for (int k = 0; k < count; k++) {
+                const int y = y0 + k;
+                const uint8_t* sRow = strip + static_cast<size_t>(k) * dstW * 3;
+                uint8_t* dRow = rgb.data() + static_cast<size_t>(dstH - 1 - y) * dstW * 3;
+                for (int x = 0; x < dstW; x++) {
+                    const uint8_t* sPx = sRow + (dstW - 1 - x) * 3;
+                    dRow[x * 3 + 0] = sPx[0];
+                    dRow[x * 3 + 1] = sPx[1];
+                    dRow[x * 3 + 2] = sPx[2];
+                }
+            }
+        } else {
+            memcpy(rgb.data() + static_cast<size_t>(y0) * dstW * 3, strip,
+                   static_cast<size_t>(count) * dstW * 3);
         }
     };
 
     if (dstW <= fitW / 2 && dstH <= fitH / 2) {
-        // Fast 2x2 quad path (downscaling >= 2x) with direct cache-tiled rotation.
+        // Bilinear 2x2 quad downscale + 3x3 bilateral chroma denoise & cored unsharp mask.
+        const int srcQuadW = srcW / 2;
+        const int srcQuadH = srcH / 2;
         const int qOffX = offX / 2, qOffY = offY / 2;
-        const int qFitW = fitW / 2, qFitH = fitH / 2;
+        const int qFitW = std::max(2, fitW / 2), qFitH = std::max(2, fitH / 2);
+        const int maxQx = srcQuadW - 2, maxQy = srcQuadH - 2;
+
+        std::vector<int> qxMap(dstW);
+        std::vector<uint8_t> wxMap(dstW);
+        for (int x = 0; x < dstW; x++) {
+            int qx16 = (qOffX << 4) + ((x * (qFitW - 1)) << 4) / std::max(1, dstW - 1);
+            qxMap[x] = std::clamp(qx16 >> 4, 0, maxQx);
+            wxMap[x] = static_cast<uint8_t>(qx16 & 0x0F);
+        }
+
         parallelForRows(dstH, [&](int yStart, int yEnd) {
             constexpr int kStrip = 32;
-            std::vector<uint8_t> strip;
-            if (rot90or270) strip.resize(static_cast<size_t>(kStrip) * dstW * 3);
-            for (int y0 = yStart; y0 < yEnd; y0 += kStrip) {
-                const int cnt = std::min(kStrip, yEnd - y0);
-                for (int k = 0; k < cnt; k++) {
-                    const int y = y0 + k;
-                    const int qy = qOffY + (y * qFitH) / dstH;
-                    const int64_t dy = 2LL * (qy * 2) - srcH;
-                    const int rowR2 =
-                            static_cast<int>(std::min<int64_t>(32, (dy * dy * 32) / sH2));
-                    uint8_t* out = rot90or270
-                                           ? (strip.data() + static_cast<size_t>(k) * dstW * 3)
-                                           : (deg == 180
-                                                      ? (rgb.data() +
-                                                         static_cast<size_t>(dstH - 1 - y) * dstW *
-                                                                 3)
-                                                      : (rgb.data() +
-                                                         static_cast<size_t>(y) * dstW * 3));
-                    for (int x = 0; x < dstW; x++) {
-                        const int qx = qOffX + (x * qFitW) / dstW;
-                        int r, g, b;
-                        readQuad(raw, bpl, qx, qy, r, g, b);
-                        const int dxOut = (deg == 180) ? ((dstW - 1 - x) * 3) : (x * 3);
-                        processRgb(r, g, b, rGainQ8, bGainQ8, lscLut[rowR2 + colR2[x]], gammaLut,
-                                   out[dxOut + 0], out[dxOut + 1], out[dxOut + 2]);
-                    }
-                }
-                if (rot90or270) flushStrip(strip.data(), y0, cnt);
-            }
-        });
-    } else {
-        // Fast full-resolution bilinear Bayer demosaic: unpacks each RAW12 row ONCE into
-        // L1-resident rolling buffers (9x fewer unpack ops) + direct cache-tiled rotation.
-        parallelForRows(dstH, [&](int yStart, int yEnd) {
-            constexpr int kStrip = 32;
-            std::vector<uint16_t> bufA(srcW), bufB(srcW), bufC(srcW);
-            uint16_t* pPrev = bufA.data();
-            uint16_t* pCurr = bufB.data();
-            uint16_t* pNext = bufC.data();
-            int cachedSy = -10;
-            std::vector<uint8_t> strip;
-            if (rot90or270) strip.resize(static_cast<size_t>(kStrip) * dstW * 3);
+            std::vector<uint16_t> rA(srcQuadW), gA(srcQuadW), bA(srcQuadW);
+            std::vector<uint16_t> rB(srcQuadW), gB(srcQuadW), bB(srcQuadW);
+            uint16_t *r0 = rA.data(), *g0 = gA.data(), *b0 = bA.data();
+            uint16_t *r1 = rB.data(), *g1 = gB.data(), *b1 = bB.data();
+            int cachedQy = -10;
+
+            std::vector<uint8_t> rawStrip(static_cast<size_t>(kStrip + 2) * dstW * 3);
+            std::vector<uint8_t> filtStrip(static_cast<size_t>(kStrip) * dstW * 3);
 
             for (int y0 = yStart; y0 < yEnd; y0 += kStrip) {
                 const int cnt = std::min(kStrip, yEnd - y0);
+                for (int k = -1; k <= cnt; k++) {
+                    const int y = std::clamp(y0 + k, 0, dstH - 1);
+                    const int qy16 =
+                            (qOffY << 4) + ((y * (qFitH - 1)) << 4) / std::max(1, dstH - 1);
+                    const int qy = std::clamp(qy16 >> 4, 0, maxQy);
+                    const int wy = qy16 & 0x0F;
+                    const int iwy = 16 - wy;
+                    if (qy == cachedQy + 1) {
+                        std::swap(r0, r1);
+                        std::swap(g0, g1);
+                        std::swap(b0, b1);
+                        unpackQuadRow(raw + ((qy + 1) * 2) * bpl, bpl, srcQuadW, r1, g1, b1);
+                        cachedQy = qy;
+                    } else if (qy != cachedQy) {
+                        unpackQuadRow(raw + (qy * 2) * bpl, bpl, srcQuadW, r0, g0, b0);
+                        unpackQuadRow(raw + ((qy + 1) * 2) * bpl, bpl, srcQuadW, r1, g1, b1);
+                        cachedQy = qy;
+                    }
+
+                    const int64_t dy = 2LL * (qy * 2) - srcH;
+                    const int rowR2 =
+                            static_cast<int>(std::min<int64_t>(32, (dy * dy * 32) / sH2));
+                    uint8_t* out = rawStrip.data() + static_cast<size_t>(k + 1) * dstW * 3;
+                    for (int x = 0; x < dstW; x++) {
+                        const int qi = qxMap[x];
+                        const int wx = wxMap[x];
+                        const int iwx = 16 - wx;
+                        const int w00 = iwx * iwy, w01 = wx * iwy;
+                        const int w10 = iwx * wy, w11 = wx * wy;
+                        int r = (w00 * r0[qi] + w01 * r0[qi + 1] + w10 * r1[qi] +
+                                 w11 * r1[qi + 1] + 128) >>
+                                8;
+                        int g = (w00 * g0[qi] + w01 * g0[qi + 1] + w10 * g1[qi] +
+                                 w11 * g1[qi + 1] + 128) >>
+                                8;
+                        int b = (w00 * b0[qi] + w01 * b0[qi + 1] + w10 * b1[qi] +
+                                 w11 * b1[qi + 1] + 128) >>
+                                8;
+                        processRgb(r, g, b, rGainQ8, bGainQ8, lscLut[rowR2 + colR2[x]], gammaLut,
+                                   out[x * 3 + 0], out[x * 3 + 1], out[x * 3 + 2]);
+                    }
+                }
                 for (int k = 0; k < cnt; k++) {
-                    const int y = y0 + k;
-                    const int sy = std::clamp(offY + (y * fitH) / dstH, 1, srcH - 2);
+                    enhanceRgbRow(rawStrip.data() + static_cast<size_t>(k) * dstW * 3,
+                                  rawStrip.data() + static_cast<size_t>(k + 1) * dstW * 3,
+                                  rawStrip.data() + static_cast<size_t>(k + 2) * dstW * 3,
+                                  filtStrip.data() + static_cast<size_t>(k) * dstW * 3, dstW,
+                                  chromaLumaThr, lumaCore, sharpGain);
+                }
+                flushStrip(filtStrip.data(), y0, cnt);
+            }
+        });
+    } else {
+        // Full-resolution 20 MP 5x5 Hamilton-Adams / Malvar-He-Cutler edge-directed demosaic +
+        // impulse/PDAF outlier clamp + bilateral chroma denoise & cored unsharp mask.
+        parallelForRows(dstH, [&](int yStart, int yEnd) {
+            constexpr int kStrip = 32;
+            std::vector<uint16_t> buf0(srcW), buf1(srcW), buf2(srcW), buf3(srcW), buf4(srcW);
+            uint16_t* pM2 = buf0.data();
+            uint16_t* pM1 = buf1.data();
+            uint16_t* p0 = buf2.data();
+            uint16_t* pP1 = buf3.data();
+            uint16_t* pP2 = buf4.data();
+            int cachedSy = -10;
+
+            std::vector<uint8_t> rawStrip(static_cast<size_t>(kStrip + 2) * dstW * 3);
+            std::vector<uint8_t> filtStrip(static_cast<size_t>(kStrip) * dstW * 3);
+
+            for (int y0 = yStart; y0 < yEnd; y0 += kStrip) {
+                const int cnt = std::min(kStrip, yEnd - y0);
+                for (int k = -1; k <= cnt; k++) {
+                    const int y = std::clamp(y0 + k, 0, dstH - 1);
+                    const int sy = std::clamp(offY + (y * fitH) / dstH, 2, srcH - 3);
                     if (sy == cachedSy + 1) {
-                        uint16_t* tmp = pPrev;
-                        pPrev = pCurr;
-                        pCurr = pNext;
-                        pNext = tmp;
-                        unpackRaw12Row(raw + (sy + 1) * bpl, srcW, pNext);
+                        uint16_t* tmp = pM2;
+                        pM2 = pM1;
+                        pM1 = p0;
+                        p0 = pP1;
+                        pP1 = pP2;
+                        pP2 = tmp;
+                        unpackRaw12Row(raw + (sy + 2) * bpl, srcW, pP2);
                         cachedSy = sy;
                     } else if (sy != cachedSy) {
-                        unpackRaw12Row(raw + (sy - 1) * bpl, srcW, pPrev);
-                        unpackRaw12Row(raw + sy * bpl, srcW, pCurr);
-                        unpackRaw12Row(raw + (sy + 1) * bpl, srcW, pNext);
+                        unpackRaw12Row(raw + (sy - 2) * bpl, srcW, pM2);
+                        unpackRaw12Row(raw + (sy - 1) * bpl, srcW, pM1);
+                        unpackRaw12Row(raw + sy * bpl, srcW, p0);
+                        unpackRaw12Row(raw + (sy + 1) * bpl, srcW, pP1);
+                        unpackRaw12Row(raw + (sy + 2) * bpl, srcW, pP2);
                         cachedSy = sy;
                     }
 
                     const int64_t dy = 2LL * sy - srcH;
                     const int rowR2 =
                             static_cast<int>(std::min<int64_t>(32, (dy * dy * 32) / sH2));
-                    uint8_t* out = rot90or270
-                                           ? (strip.data() + static_cast<size_t>(k) * dstW * 3)
-                                           : (deg == 180
-                                                      ? (rgb.data() +
-                                                         static_cast<size_t>(dstH - 1 - y) * dstW *
-                                                                 3)
-                                                      : (rgb.data() +
-                                                         static_cast<size_t>(y) * dstW * 3));
+                    uint8_t* out = rawStrip.data() + static_cast<size_t>(k + 1) * dstW * 3;
                     const int rowOdd = (sy & 1) << 1;
+
                     for (int x = 0; x < dstW; x++) {
                         const int sx = srcXMap[x];
-                        int r = 0, g = 0, b = 0;
+                        const int c = cleanBayerPel(pM2, p0, pP2, sx);
                         const int phase = rowOdd | (sx & 1);
-                        if (phase == 0) {
-                            r = pCurr[sx];
-                            g = (pCurr[sx - 1] + pCurr[sx + 1] + pPrev[sx] + pNext[sx]) >> 2;
-                            b = (pPrev[sx - 1] + pPrev[sx + 1] + pNext[sx - 1] + pNext[sx + 1]) >>
-                                2;
-                        } else if (phase == 1) {
-                            g = pCurr[sx];
-                            r = (pCurr[sx - 1] + pCurr[sx + 1]) >> 1;
-                            b = (pPrev[sx] + pNext[sx]) >> 1;
-                        } else if (phase == 2) {
-                            g = pCurr[sx];
-                            b = (pCurr[sx - 1] + pCurr[sx + 1]) >> 1;
-                            r = (pPrev[sx] + pNext[sx]) >> 1;
+                        int r = 0, g = 0, b = 0;
+
+                        if (phase == 0 || phase == 3) {
+                            const int gL = p0[sx - 1], gR = p0[sx + 1];
+                            const int gU = pM1[sx], gD = pP1[sx];
+                            const int lapH = 2 * c - p0[sx - 2] - p0[sx + 2];
+                            const int lapV = 2 * c - pM2[sx] - pP2[sx];
+                            const int dh = std::abs(gL - gR) * 2 + std::abs(lapH);
+                            const int dv = std::abs(gU - gD) * 2 + std::abs(lapV);
+                            if (dh * 4 < dv * 3) {
+                                g = ((gL + gR + 1) >> 1) + std::clamp((lapH + 2) >> 2, -48, 48);
+                            } else if (dv * 4 < dh * 3) {
+                                g = ((gU + gD + 1) >> 1) + std::clamp((lapV + 2) >> 2, -48, 48);
+                            } else {
+                                g = ((gL + gR + gU + gD + 2) >> 2) +
+                                    std::clamp((lapH + lapV + 4) >> 3, -48, 48);
+                            }
+                            g = clamp10(g);
+                            const int diag =
+                                    ((pM1[sx - 1] + pM1[sx + 1] + pP1[sx - 1] + pP1[sx + 1] + 2) >>
+                                     2) +
+                                    std::clamp(((4 * g - gL - gR - gU - gD) * 3) >> 3, -48, 48);
+                            if (phase == 0) {
+                                r = c;
+                                b = clamp10(diag);
+                            } else {
+                                b = c;
+                                r = clamp10(diag);
+                            }
                         } else {
-                            b = pCurr[sx];
-                            g = (pCurr[sx - 1] + pCurr[sx + 1] + pPrev[sx] + pNext[sx]) >> 2;
-                            r = (pPrev[sx - 1] + pPrev[sx + 1] + pNext[sx - 1] + pNext[sx + 1]) >>
-                                2;
+                            g = c;
+                            const int hVal = ((p0[sx - 1] + p0[sx + 1] + 1) >> 1) +
+                                             std::clamp((2 * c - p0[sx - 2] - p0[sx + 2] + 2) >> 2,
+                                                        -48, 48);
+                            const int vVal = ((pM1[sx] + pP1[sx] + 1) >> 1) +
+                                             std::clamp((2 * c - pM2[sx] - pP2[sx] + 2) >> 2, -48,
+                                                        48);
+                            if (phase == 1) {
+                                r = clamp10(hVal);
+                                b = clamp10(vVal);
+                            } else {
+                                b = clamp10(hVal);
+                                r = clamp10(vVal);
+                            }
                         }
-                        const int dxOut = (deg == 180) ? ((dstW - 1 - x) * 3) : (x * 3);
+
                         processRgb(r, g, b, rGainQ8, bGainQ8, lscLut[rowR2 + colR2[x]], gammaLut,
-                                   out[dxOut + 0], out[dxOut + 1], out[dxOut + 2]);
+                                   out[x * 3 + 0], out[x * 3 + 1], out[x * 3 + 2]);
                     }
                 }
-                if (rot90or270) flushStrip(strip.data(), y0, cnt);
+                for (int k = 0; k < cnt; k++) {
+                    enhanceRgbRow(rawStrip.data() + static_cast<size_t>(k) * dstW * 3,
+                                  rawStrip.data() + static_cast<size_t>(k + 1) * dstW * 3,
+                                  rawStrip.data() + static_cast<size_t>(k + 2) * dstW * 3,
+                                  filtStrip.data() + static_cast<size_t>(k) * dstW * 3, dstW,
+                                  chromaLumaThr, lumaCore, sharpGain);
+                }
+                flushStrip(filtStrip.data(), y0, cnt);
             }
         });
     }
@@ -1604,8 +1932,7 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
     jpeg_set_quality(&cinfo, std::clamp(quality, 50, 98), TRUE);
     jpeg_start_compress(&cinfo, TRUE);
 
-    // Embed standard EXIF APP1 metadata (Make, Model, Exposure, F/1.9, ISO, 4.5mm, DateTime).
-    std::vector<uint8_t> exif = buildExifApp1(encW, encH, exposureNs(), iso());
+    std::vector<uint8_t> exif = buildExifApp1(encW, encH, capExpNs, capIso);
     jpeg_write_marker(&cinfo, JPEG_APP0 + 1, exif.data(), static_cast<unsigned int>(exif.size()));
 
     JSAMPROW rows[16];
