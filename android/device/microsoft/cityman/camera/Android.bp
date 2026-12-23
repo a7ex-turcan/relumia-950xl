@@ -57,3 +57,10 @@ prebuilt_etc {
     sub_dir: "permissions",
     vendor: true,
 }
+
+prebuilt_etc {
+    name: "media_profiles_cityman.xml",
+    src: "media_profiles_V1_0.xml",
+    filename: "media_profiles_V1_0_cityman.xml",
+    vendor: true,
+}

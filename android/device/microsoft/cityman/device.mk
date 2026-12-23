@@ -79,10 +79,11 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     android.hardware.power-service.cityman
 
-# Rear 20 MP Sony IMX230 (#16) + Hill triple-LED flash/torch (#17)
+# Rear 20 MP Sony IMX230 (#16) + Hill triple-LED flash/torch (#17) + 1080p/720p stereo-HAAC profiles
 PRODUCT_PACKAGES += \
     android.hardware.camera.provider-service.cityman \
-    android.hardware.camera.flash.cityman.xml
+    android.hardware.camera.flash.cityman.xml \
+    media_profiles_cityman.xml
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml
 

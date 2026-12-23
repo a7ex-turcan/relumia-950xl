@@ -74,11 +74,12 @@ class Imx230Camera {
     // and restores the 2x2 binned viewfinder stream.
     bool captureFullResFrame(std::vector<uint8_t>& outRaw);
 
-    // Updates smooth AE (with EV comp & optional tap-to-expose region), Gray-World AWB,
-    // and Contrast-Detection Autofocus (CDAF) / manual focus on ROHM BU242xx.
+    // Updates smooth AE (with EV comp, tap-to-expose region, and precapture state),
+    // highlight-trimmed Gray-World AWB, and settle-synced CDAF / manual focus on ROHM BU242xx.
     void update3A(const uint8_t* raw, size_t bytes, int32_t aeCompSteps, bool aeLock, bool awbLock,
-                  const MeteringRegion& aeRegion, uint8_t afMode, uint8_t afTrigger,
-                  float focusDistanceDiopters, const MeteringRegion& afRegion, bool oisOn);
+                  uint8_t aePrecap, const MeteringRegion& aeRegion, uint8_t afMode,
+                  uint8_t afTrigger, float focusDistanceDiopters, const MeteringRegion& afRegion,
+                  bool oisOn);
 
     // Fast multi-threaded NEON 12-bit packed SRGGB -> YCbCr_420_888 with factory D65 CCM +
     // sRGB gamma + active-array digital zoom crop.
@@ -92,6 +93,7 @@ class Imx230Camera {
 
     int64_t exposureNs() const;
     int32_t iso() const;
+    uint8_t aeState() const { return mAeState; }
     uint8_t afState() const { return mAfState; }
     uint8_t lensState() const { return mLensMoving ? 1 : 0; }  // STATIONARY=0, MOVING=1
     float focusDistanceDiopters() const;
@@ -110,7 +112,7 @@ class Imx230Camera {
     void setLensFocus(int dac);
     void setLensOis(bool enable);
     uint64_t computeSharpness(const uint8_t* raw, int bpl, const MeteringRegion& afRegion) const;
-    void initGammaLut();
+    void initLuts();
 
     // Lightweight persistent 4-way parallel row executor (3 helper threads + caller).
     void parallelForRows(int totalRows, const std::function<void(int, int)>& fn) const;
@@ -140,20 +142,24 @@ class Imx230Camera {
     mutable int64_t mIspAccumNs = 0;
     mutable int mIspSamples = 0;
 
-    // BU242xx AF / OIS state
+    // BU242xx AF / OIS & AE state
     enum class AfPhase { Idle, CoarseSweep, FineSweep, Locked };
     AfPhase mAfPhase = AfPhase::Idle;
+    uint8_t mAeState = 2;  // ANDROID_CONTROL_AE_STATE_CONVERGED
     uint8_t mAfState = 0;  // ANDROID_CONTROL_AF_STATE_INACTIVE
     bool mLensMoving = false;
     bool mOisEnabled = false;
     int mFocusDac = kFocusInf;
     int mSweepStep = 0;
+    int mAfSettle = 0;
     int mBestDac = kFocusInf;
+    int mFineCenterDac = kFocusInf;
     uint64_t mBestSharpness = 0;
     uint64_t mLockedSharpness = 0;
     int mCafCooldown = 0;
 
     uint8_t mGammaLut[1024];
+    uint16_t mLscLut[65];
 
     // Persistent worker pool for parallel ISP row slices
     static constexpr int kNumHelpers = 3;

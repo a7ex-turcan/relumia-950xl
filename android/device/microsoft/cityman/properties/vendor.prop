@@ -63,3 +63,8 @@ vendor.hwc.drm.scaled_modes=1080x1920
 # Always-on display (#49): the panel's low-power mode switch (kernel patch 0045), which
 # drm_hwcomposer (patch 0003) sets in doze; with it set, the display reports doze support
 vendor.hwc.drm.panel_lpm_path=/sys/bus/mipi-dsi/devices/fd998000.dsi.0/lpm
+
+# Camcorder profiles (#16, #42, #14): load /vendor/etc/media_profiles_V1_0_cityman.xml
+# (1080p/720p/480p H.264 Venus encode + 48 kHz stereo HAAC AAC audio) instead of qcom-common's
+# 480p AMR-NB fallback.
+ro.media.xml_variant.profiles=_V1_0_cityman

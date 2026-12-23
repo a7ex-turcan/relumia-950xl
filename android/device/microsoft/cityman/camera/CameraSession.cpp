@@ -560,7 +560,7 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const int32_t aeComp = getI32Setting(reqSettings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
     const uint8_t aeState = (aeLock == ANDROID_CONTROL_AE_LOCK_ON)
                                     ? ANDROID_CONTROL_AE_STATE_LOCKED
-                                    : ANDROID_CONTROL_AE_STATE_CONVERGED;
+                                    : mCamera.aeState();
     const uint8_t afMode = getU8Setting(reqSettings, ANDROID_CONTROL_AF_MODE,
                                         ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
     const uint8_t afState = mCamera.afState();
@@ -674,8 +674,8 @@ void CameraSession::processOne(PendingRequest& req) {
             (getU8Setting(req.settings, ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
                           ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ==
              ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON);
-    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock, aeReg, afMode, afTrigger, focusDist,
-                     afReg, oisOn);
+    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock, precap, aeReg, afMode, afTrigger,
+                     focusDist, afReg, oisOn);
 
     // Send SHUTTER notify first (required by Camera3 spec).
     NotifyMsg shutterMsg;
