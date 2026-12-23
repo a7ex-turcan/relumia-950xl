@@ -128,11 +128,12 @@ From the kernel #23 native-1440p profiles of 21 Dec (`out/prof/perf-final-1440p-
 
 Ranked by value.
 
-1. **Per-pull `NotificationShade` gralloc churn (`10.8 %` of RenderThread).** `NotificationShade` destroys and re-allocates 3–4 × 15 MiB `BLASTBufferQueue` buffers every open/close cycle (`msm_gem` zeroes + cache-cleans them on RenderThread's first submit). A gralloc/MSM buffer pool or keeping the shade surface's buffer pool warm across visibility changes would save that `10.8 %` RenderThread CPU.
-2. **Power, not speed:** re-test the 388 MHz GPU cap now that the touch boost floors the GPU at 388 MHz; let Android suspend cleanly on the PC (#36).
-3. **With a fresh battery:** lift the A57 cap for sustained loads, and run games or 3D benchmarks in Android.
+1. **Power, not speed:** re-test the 388 MHz GPU cap now that the touch boost floors the GPU at 388 MHz.
+2. **With a fresh battery:** lift the A57 cap for sustained loads, and run games or 3D benchmarks in Android.
 
-*(Completed from previous leads: #42 hardware video decode & encode — closed 22 Dec; #41 idle bus clock scaling — closed 22 Dec.)*
+*(Investigated and closed 23 Dec: per-pull `NotificationShade` `4 × 15 MiB` gralloc churn (`NotificationShadeWindowControllerImpl.applyVisibility()` sets `View.INVISIBLE` → WMS destroys the `SurfaceControl` → `ViewRootImpl.destroySurface()` tears down `BLASTBufferQueue` + `minigbm` GEM buffers). Keeping `45–60 MiB` of unswappable GPU-mapped shmem pinned permanently on a 3 GB RAM phone (already carrying ~300 MiB zram at idle) would increase zram/GC pressure on SystemUI's UI thread (which causes 73/78 late shade frames) merely to save ~0.12 % of all-CPU time (`10.8 %` of RenderThread's `1.11 %`, with 0 GPU-late frames). Left untouched by design.)*
+
+*(Completed from previous leads: #42 hardware video decode & encode — closed 22 Dec; #41 idle bus clock scaling — closed 22 Dec; #49 Glance AOD & real `s2idle` suspend — closed 22 Dec.)*
 
 Not examined yet: drm_hwcomposer waits for the previous frame's present fence before each commit, and in command mode that fence signals at the end of the panel transfer, ~15 ms after kickoff (log, 17 Dec 22:35). Whether this costs frames has not been measured.
 
