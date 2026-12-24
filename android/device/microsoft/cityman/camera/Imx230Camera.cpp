@@ -101,11 +101,12 @@ constexpr CcmNode kCcmNodes[] = {
 };
 constexpr int kCcmNodeCount = static_cast<int>(sizeof(kCcmNodes) / sizeof(kCcmNodes[0]));
 
-// Wide 7-step coarse sweep covering true infinity/hyperfocal (~190..265) through close macro (~800).
+// Smooth 7-step coarse sweep strictly inside factory NVM optical travel (rest=630, inf=900,
+// 10 cm macro=1161, near_end=1457) so the Hall VCM never slams against the bottom mechanical stop.
 // W10M 0AEACA05.dcc AF settling time is ~55 ms + ~1-2 frames V4L2 latency -> 3 frames @ 31.71 fps.
-constexpr int kCoarseSweep[] = {190, 265, 350, 450, 560, 680, 800};
+constexpr int kCoarseSweep[] = {870, 920, 980, 1050, 1130, 1220, 1320};
 constexpr int kCoarseCount = sizeof(kCoarseSweep) / sizeof(kCoarseSweep[0]);
-constexpr int kFineStepDac = 28;
+constexpr int kFineStepDac = 18;
 constexpr int kAfSettleFrames = 3;
 
 int xioctl(int fd, unsigned long req, void* arg) {

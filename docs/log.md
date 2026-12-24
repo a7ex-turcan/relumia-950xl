@@ -3499,3 +3499,19 @@ Owner's OK for PMI8994 LAB/IBB writes (21 Dec, "sure, let's go"); the charger an
 - **Build, Flash & Live Verification (Android `#54`, `XBOOTLDR` `450b3e14…`, `super` `94a7d9f2…`, *Live*):**
   - Synced `XBOOTLDR` (`Image` `450b3e14…`, `vmlinuz.efi` `db824298…`, `cityman.dtb` `6af17160…`, `ramdisk.img` `64944289…`, `cmdline.txt` `eefae434…`, all readback-verified) and delta-flashed `super.img` (`94a7d9f22c6eef0da62040de2bdcf4db0dd4136b395498045520e6b22e11c4e3`, 66 MiB / 45 ranges, 3 s write, full 6 GiB readback matched, `~/super-live.img` updated).
   - Verified live in LineageOS `#54`: `qrtr_lines=0` at `92.5 s` uptime; Aperture HW PIX preview locked at `31.71 fps` (`copy/isp=5.0–10.5 ms`), completely smooth 10-bit gradients, flat `iso=298` and `cct=3781K` (`±0 K`), single macro CDAF lock (`dac=828`, `scores=65/72/79, settled=83`) with zero focus-breathing waves, and 4 consecutive native 20 MP (`5344×4008`) `PIX → RDI0 → PIX` still captures (`100–104 ms` PIX stop, `~330 ms` 32 MB RAW12P capture, `~5.6 MB` JPEG saved) with zero hangs or watchdog resets.
+
+### 14:45–15:42: Factory IMX230 NVM AF Calibration & BU242xx 12-Bit Focus Range Fix (`#16`, `XBOOTLDR` `753cceda…`, `super` `a0046c8e…`)
+
+- **Root Cause (Live IMX230 NVM Dump + W10M `qccamrearsensor_primarySMIApp8994.sys` Disassembly):**
+  - Handheld Aperture testing reported lens buzzing/vibration during focus sweeps and soft room focus with CDAF pegging at `dac=828` (`scores=7908/8056/11833` still rising).
+  - Read all 32 SMIA++ NVM pages (`2,048 B`, 4-byte CCI bursts via `0x0A00..0x0A43`) from live IMX230 (`7-0010`) and decoded the AF block at `af_addr = 0x266` using the exact W10M `cam_drv_SMIApp_parse_nvm_af_data` (`0x41a900`) and `cam_drv_calculate_af_details` (`0x41c508`) bit-field layout:
+    - `position.rest` (bottom mechanical hard stop) = **`630`** (`0x0276`)
+    - `position.far_end / infinity / hyperfocal` = **`900`** (`0x0384`)
+    - `position.macro` (10 cm) = **`1161`** (`0x0489`, `900 + 261`)
+    - `position.near_end` (top mechanical hard stop) = **`1457`** (`0x05B1`, `1271 + 186`)
+  - The previous `150..850` clamp could never even reach infinity (`900`), and every open, coarse sweep (`190..560`), and soft-park (`150 → 1`) drove the closed-loop Hall VCM 70–629 counts past its `630` bottom hard stop, saturating the coil and buzzing/heating the actuator.
+- **Fix & Live Verification (*Live*):**
+  - Verified `630 → 900 → 1050 → 1161 → 1300 → 1450 → 630` directly on `7-003e` over `/dev/i2c-7` (all read back exact with `0x05F3 = 0x00`).
+  - Updated `tools/linux/patches/0806-media-i2c-add-rohm-bu242xx-ois-af-driver.patch` (`BU_FOCUS_MIN=500`, `BU_FOCUS_INF=900`, `BU_FOCUS_MAX=1550`, `BU_FOCUS_PARK=630`, smooth `1100 → 900 → 630` soft-park) and `android/device/microsoft/cityman/camera/Imx230Camera.{h,cpp}` (`kFocusMin=630`, `kFocusInf=900`, `kFocusMacro=1161`, `kFocusMax=1450`, `kCoarseSweep={870, 920, 980, 1050, 1130, 1220, 1320}`, `kFineStepDac=18`).
+  - Rebuilt Android + shell kernels, synced `XBOOTLDR` (`Image` `753cceda…`, `vmlinuz.efi` `e18a0a9f…`, `cityman.dtb` `6af17160…`), and delta-flashed `super.img` (`a0046c8e98294fa63e95b2ecc7a713ac2720c75dc987d976e35c4082f136701a`, 94 MiB / 44 ranges, 3 s write, full 6 GiB readback matched, `~/super-live.img` updated).
+  - Cold-booted LineageOS (`rohm-bu242xx 7-003e: ROHM BU242xx OIS+AF actuator registered (focus 500..1550)`, 0 `QRTR` errors): Aperture locked cleanly on the first sweep at **`dac=922`** (`center=920, scores=9919/11409/10529, settled=11437`), delivering a razor-sharp `31.71 fps` (`copy/isp=4.97 ms`) preview with flat `iso`/`cct` and a clean `7.76 MB` native 20 MP (`5344×4016`) still (`102 ms` PIX stop, `343 ms` RAW12P capture, 0 errors).

@@ -48,11 +48,12 @@ class Imx230Camera {
     static constexpr int kPixH = 960;
     static constexpr int kNumBufs = 4;
 
-    // ROHM BU242xx focus DAC range (from W10M qccamrearsensor_primarySMIApp8994.sys)
-    static constexpr int kFocusMin = 150;
-    static constexpr int kFocusInf = 265;
-    static constexpr int kFocusMacro = 670;
-    static constexpr int kFocusMax = 850;
+    // ROHM BU242xx 12-bit focus DAC range (verified from live IMX230 factory NVM via W10M
+    // cam_drv_calculate_af_details: rest=630, far_end/infinity=900, macro=1161, near_end=1457).
+    static constexpr int kFocusMin = 630;
+    static constexpr int kFocusInf = 900;
+    static constexpr int kFocusMacro = 1161;
+    static constexpr int kFocusMax = 1450;
 
     Imx230Camera();
     ~Imx230Camera();

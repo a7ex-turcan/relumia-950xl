@@ -10,15 +10,16 @@ Protocol verified from W10M qccamrearsensor_primarySMIApp8994.sys and
 - Powered by LDO29_A (2.85 V) + LVS1_A (1.80 V), 25 ms MCU boot delay.
 - Ready barrier: poll 0x0524 != 0 (1 ms, up to 100 ms).
 - Init: 0x0520=0x01, poll 0x0524, 0x05F2=0x02 (AF enable).
-- Focus move (150..850, infinity=300, macro=650): poll 0x05F3 & 0x01 == 0,
-  write 0x05F0=pos>>8, 0x05F1=pos&0xFF, 0x05F2=0x02, 0x05F3=0x01.
+- Focus move (500..1550; live IMX230 NVM: rest=630, infinity=900, macro=1161,
+  near_end=1457): poll 0x05F3 & 0x01 == 0, write 0x05F0=pos>>8, 0x05F1=pos&0xFF,
+  0x05F2=0x02, 0x05F3=0x01.
 - OIS: 0x0520=0x01, 0x0525=0xE0, 0x0521=0x02 (still) / 0x06 (video),
   0x0520=0x02 (each followed by 0x0524 ready poll).
-- Soft-park + deinit: step cur->300->150->1 (500 us/step), 0x0520=0x01,
+- Soft-park + deinit: step cur->1100->900->630 (500 us/step), 0x0520=0x01,
   0x0520=0x00, 0x0550=0x01, 0x0C00..0x0C03=00 D0 00 74,
   0xD000..0xD003=00 00 00 02, enforcing >= 700 ms from init before power-off.
 
-Exposes V4L2_CID_FOCUS_ABSOLUTE (150..850, def 300),
+Exposes V4L2_CID_FOCUS_ABSOLUTE (500..1550, def 900),
 V4L2_CID_IMAGE_STABILIZATION (0=off, 1=on), and sysfs ois_mode (0/1/2).
 
 ---
@@ -99,10 +100,10 @@ diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
 +#define BU_REG_MEM_ADDR_0	0x0C00
 +#define BU_REG_MEM_DATA_0	0xD000
 +
-+#define BU_FOCUS_MIN		150
-+#define BU_FOCUS_INF		300
-+#define BU_FOCUS_MAX		850
-+#define BU_FOCUS_PARK		1
++#define BU_FOCUS_MIN		500
++#define BU_FOCUS_INF		900
++#define BU_FOCUS_MAX		1550
++#define BU_FOCUS_PARK		630
 +
 +#define BU_OIS_OFF		0
 +#define BU_OIS_STILL		1
@@ -289,13 +290,13 @@ diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
 +		return 0;
 +	}
 +
-+	/* Soft-park lens to avoid mechanical slam */
-+	if (bu->focus_pos > BU_FOCUS_INF) {
-+		bu_move_lens_locked(bu, BU_FOCUS_INF);
++	/* Soft-park lens smoothly to factory NVM rest position (630) without slam */
++	if (bu->focus_pos > 1100) {
++		bu_move_lens_locked(bu, 1100);
 +		usleep_range(500, 800);
 +	}
-+	if (bu->focus_pos > BU_FOCUS_MIN) {
-+		bu_move_lens_locked(bu, BU_FOCUS_MIN);
++	if (bu->focus_pos > BU_FOCUS_INF) {
++		bu_move_lens_locked(bu, BU_FOCUS_INF);
 +		usleep_range(500, 800);
 +	}
 +	bu_move_lens_locked(bu, BU_FOCUS_PARK);
