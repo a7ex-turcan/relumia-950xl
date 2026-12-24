@@ -13,11 +13,35 @@
 # - Opens DATA5_CNTL via DPM and transitions MSS from boot mode 5 ("shutting down") to mode 1
 #   ("low power": cellular TX/RX off, GNSS engine active without a SIM).
 
+# - Opt-in via persist.debug.cityman.modem=1 so MSS stays off at idle unless GPS/modem is wanted.
+# - Spawns cityman-rmtfs via its own init service (vendor.cityman.rmtfs=1) so init's oneshot
+#   cleanup never SIGKILLs rmtfs after this script exits.
+
 D=/metadata/cityman
 G=$D/modem-state
 EFS=/dev/efs
 BYNAME=/dev/block/platform/soc@0/f9824900.mmc/by-name
 log() { echo "cityman-modem: $*" > /dev/kmsg; }
+
+find_mss_rproc() {
+	for r in /sys/class/remoteproc/remoteproc*; do
+		case "$(readlink -f "$r/device" 2>/dev/null)" in
+		*fc880000*) echo "$r"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+if [ "${1:-start}" = stop ]; then
+	R=$(find_mss_rproc || true)
+	if [ -n "$R" ] && [ "$(cat "$R/state" 2>/dev/null)" = running ]; then
+		log "stopping MSS ($R)"
+		echo stop > "$R/state" 2>/dev/null || log "MSS stop write failed"
+	fi
+	setprop vendor.cityman.modem.ready 0
+	setprop vendor.cityman.rmtfs 0
+	exit 0
+fi
 
 if [ -e $D/modem-off ]; then
 	log "off ($D/modem-off)"
@@ -73,10 +97,12 @@ for pair in MODEM_FS1:modem_fs1 MODEM_FS2:modem_fs2 MODEM_FSG:modem_fsg MODEM_FS
 	fi
 done
 
-if ! pidof cityman-rmtfs >/dev/null 2>&1; then
-	/vendor/bin/cityman-rmtfs -o $EFS >/dev/null 2>&1 &
-	sleep 1
-fi
+setprop vendor.cityman.rmtfs 1
+i=0
+while [ $i -lt 10 ] && ! pidof cityman-rmtfs >/dev/null 2>&1; do
+	sleep 0.5
+	i=$((i + 1))
+done
 if ! pidof cityman-rmtfs >/dev/null 2>&1; then
 	log "cityman-rmtfs failed to start"
 	echo rmtfs_fail > $G
@@ -84,12 +110,7 @@ if ! pidof cityman-rmtfs >/dev/null 2>&1; then
 	exit 1
 fi
 
-R=""
-for r in /sys/class/remoteproc/remoteproc*; do
-	case "$(readlink -f "$r/device" 2>/dev/null)" in
-	*fc880000*) R="$r"; break ;;
-	esac
-done
+R=$(find_mss_rproc || true)
 if [ -z "$R" ]; then
 	log "no MSS remoteproc@fc880000 found"
 	echo norproc > $G

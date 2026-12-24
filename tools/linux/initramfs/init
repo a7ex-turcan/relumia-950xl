@@ -50,8 +50,9 @@ sleep 2
 #    needed) writes it, and it is cleared here. boot-recovery (a recovery or factory-reset request;
 #    there is no recovery yet) stays in the shell too, and is left for whoever reads it;
 #  - XBOOTLDR holds /cityman/boot-shell-once (removed here);
-#  - the last reset was a PMIC watchdog bite (PON POFF_REASON1 0x04: a panic or a hang), so a
-#    crashing Android cannot loop;
+#  - the last reset was a PMIC watchdog bite (PON POFF_REASON1 0x04: a panic or a hang), a battery
+#    UVLO (POFF_REASON2 0x20), or a thermal trip (POFF_REASON2 0x10/0x40), so a crashing or
+#    browning-out Android cannot boot-loop;
 #  - the battery is below ANDROID_MIN_PCT (#45: at low charge Android's own boot resets in a loop);
 #  - anything is missing or fails.
 ANDROID_MSG=""
@@ -88,10 +89,16 @@ boot_android() {
         sync; umount $X
         ANDROID_MSG="boot-shell-once (removed)"; return 1
     fi
-    # PM8994 PON POFF_REASON1, one register line only (never read the whole regmap file)
+    # PM8994 PON POFF_REASON1 (0x80c) and POFF_REASON2 (0x80d), two register lines only
+    # (never read the whole regmap file). Stay in the low-power Linux shell on a watchdog bite
+    # (POFF1 0x04), battery UVLO (POFF2 0x20), or thermal trip (POFF2 0x10/0x40) so an aged/warm
+    # cell or crashing boot never enters an Android boot loop.
     mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
     R=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x80c)) count=1 2>/dev/null | cut -d' ' -f2)
-    if [ "$R" = 04 ]; then umount $X; ANDROID_MSG="last reset was a PMIC watchdog bite"; return 1; fi
+    R2=$(dd if=/sys/kernel/debug/regmap/0-00/registers bs=9 skip=$((0x80d)) count=1 2>/dev/null | cut -d' ' -f2)
+    if [ "$R" = 04 ]; then umount $X; ANDROID_MSG="last reset was a PMIC watchdog bite (POFF1 0x04)"; return 1; fi
+    if [ "$R2" = 20 ]; then umount $X; ANDROID_MSG="last reset was a battery UVLO (POFF2 0x20)"; return 1; fi
+    if [ "$R2" = 10 ] || [ "$R2" = 40 ]; then umount $X; ANDROID_MSG="last reset was a thermal trip (POFF2 0x$R2)"; return 1; fi
     # Too little charge for Android's boot (#45, 20 Dec: at 15 % and 20 % Android's early boot pulled
     # the battery under its undervoltage lockout within ~10 s, over and over, until it was flat):
     # stay in the shell, which boots lighter and keeps USB. BATT is read before log_reset, below.

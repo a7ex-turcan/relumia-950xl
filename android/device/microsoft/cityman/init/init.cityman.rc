@@ -84,10 +84,24 @@ on post-fs
     start cityman_btaddr
     # The loudspeaker (#14): the ADSP, its audio services and the card, before the audio HAL starts
     start cityman_audio
-    # Hardware GPS/GNSS (#18): MSS in RAM-only EFS low-power mode (waits >=25 s & >=3650 mV)
-    start cityman_modem
     start cityman_logcat
     trigger start_all_remoteproc
+
+# Hardware GPS/GNSS (#18): opt-in via persist.debug.cityman.modem=1 so the Hexagon MSS DSP
+# does not burn idle heat/battery when GPS is not needed. Toggle live from adb shell with:
+#   setprop persist.debug.cityman.modem 1   (boots MSS in RAM-only EFS low-power mode)
+#   setprop persist.debug.cityman.modem 0   (stops MSS + cityman_rmtfs cleanly)
+on property:persist.debug.cityman.modem=1
+    start cityman_modem
+
+on property:persist.debug.cityman.modem=0
+    start cityman_modem_stop
+
+on property:vendor.cityman.rmtfs=1
+    start cityman_rmtfs
+
+on property:vendor.cityman.rmtfs=0
+    stop cityman_rmtfs
 
 on post-fs-data
     # NFC (#15): NXP's HAL keeps its config state here (nfc/Nfc.h)
@@ -295,9 +309,24 @@ service cityman_audio /vendor/bin/cityman-audio.sh
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
 
-# Boots the MSS in safe RAM-only EFS low-power mode for hardware GPS/GNSS (#18): started at
-# post-fs (waits >=25 s and >=3650 mV). Guard state: /metadata/cityman/modem-state
-service cityman_modem /vendor/bin/cityman-modem.sh
+# Dedicated long-lived RAM-only rmtfs daemon for MSS (#18): runs in its own init cgroup so
+# cityman_modem exiting never SIGKILLs it. Started/stopped by cityman-modem.sh via vendor.cityman.rmtfs.
+service cityman_rmtfs /vendor/bin/cityman-rmtfs -o /dev/efs
+    user root
+    group root
+    disabled
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+# Boots the MSS in safe RAM-only EFS low-power mode for hardware GPS/GNSS (#18): opt-in via
+# persist.debug.cityman.modem=1 (waits >=25 s and >=3650 mV). Guard state: /metadata/cityman/modem-state
+service cityman_modem /vendor/bin/cityman-modem.sh start
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+service cityman_modem_stop /vendor/bin/cityman-modem.sh stop
     user root
     group root
     disabled
