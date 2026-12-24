@@ -101,9 +101,9 @@ constexpr CcmNode kCcmNodes[] = {
 };
 constexpr int kCcmNodeCount = static_cast<int>(sizeof(kCcmNodes) / sizeof(kCcmNodes[0]));
 
-// Wide 6-step coarse sweep covering true infinity/hyperfocal (~190..265) through close macro (~670).
+// Wide 7-step coarse sweep covering true infinity/hyperfocal (~190..265) through close macro (~800).
 // W10M 0AEACA05.dcc AF settling time is ~55 ms + ~1-2 frames V4L2 latency -> 3 frames @ 31.71 fps.
-constexpr int kCoarseSweep[] = {190, 265, 345, 435, 540, 670};
+constexpr int kCoarseSweep[] = {190, 265, 350, 450, 560, 680, 800};
 constexpr int kCoarseCount = sizeof(kCoarseSweep) / sizeof(kCoarseSweep[0]);
 constexpr int kFineStepDac = 28;
 constexpr int kAfSettleFrames = 3;
@@ -1264,6 +1264,7 @@ bool Imx230Camera::start() {
     mSceneChanged = false;
     mSceneStableFrames = 0;
     mCafCooldown = 0;
+    mAeSkipFrames = 0;
 
     if (!discoverTopology()) {
         stop();
@@ -1310,8 +1311,11 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
     if (!mStreaming) return false;
     const bool wasHwIsp = mUseHwIsp;
     const int64_t prevLineNs = mLineNs;
+    const int64_t tStart = bootTimeNs();
     LOG(INFO) << "switching IMX230 to native 20 MP (" << kFullW << "x" << kFullH << ") for still";
     stopStreamOnly();
+    const int64_t tStopped = bootTimeNs();
+    LOG(INFO) << "20 MP switch: PIX stopped in " << ((tStopped - tStart) / 1000000LL) << " ms";
 
     const int savedExp = mExposure;
     const int savedGain = mGain;
@@ -1543,8 +1547,8 @@ void Imx230Camera::computeLumaGridRaw(const uint8_t* raw, int bpl, float outGrid
 
 uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
                                             const MeteringRegion& afRegion) const {
-    int x0 = (mPixW * 5) / 16, x1 = (mPixW * 11) / 16;
-    int y0 = (mPixH * 5) / 16, y1 = (mPixH * 11) / 16;
+    int x0 = (mPixW * 4) / 16, x1 = (mPixW * 12) / 16;
+    int y0 = (mPixH * 4) / 16, y1 = (mPixH * 12) / 16;
     if (afRegion.weight > 0 && afRegion.x1 > afRegion.x0 && afRegion.y1 > afRegion.y0) {
         x0 = std::clamp((afRegion.x0 * mPixW) / kFullW, 4, mPixW - 12);
         x1 = std::clamp((afRegion.x1 * mPixW) / kFullW, x0 + 8, mPixW - 4);
@@ -1553,7 +1557,7 @@ uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
     }
 
     // Noise-thresholded 2-pixel Brenner/Tenengrad gradient on hardware-demosaiced Y plane.
-    const int noiseFloor = 24 + (iso() / 32);
+    const int noiseFloor = 8 + (iso() / 64);
     uint64_t gradSum = 0;
     uint64_t lumaSum = 0;
     for (int y = y0; y < y1 - 2; y += 2) {
@@ -1572,7 +1576,7 @@ uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
             lumaSum += static_cast<uint64_t>(c);
         }
     }
-    return (gradSum << 6) / std::max<uint64_t>(lumaSum, 4096ULL);
+    return (gradSum << 12) / std::max<uint64_t>(lumaSum, 4096ULL);
 }
 
 uint64_t Imx230Camera::computeSharpnessRaw(const uint8_t* raw, int bpl,
@@ -1693,7 +1697,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                         setLensFocus(kCoarseSweep[mSweepStep]);
                         mAfSettle = kAfSettleFrames;
                     } else {
-                        const uint64_t minSignal = mUseHwIsp ? 40ULL : 90ULL;
+                        const uint64_t minSignal = mUseHwIsp ? 64ULL : 90ULL;
                         if (mBestSharpness < minSignal ||
                             (mWorstSharpness < UINT64_MAX &&
                              mBestSharpness * 100 <
@@ -1787,11 +1791,23 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                             setLensFocus(kCoarseSweep[0]);
                             mAfSettle = kAfSettleFrames;
                         } else {
+                            // Compare exposure-normalized 8x6 grids so AE brightness adjustments
+                            // never falsely trigger CDAF focus-hunting waves.
+                            float curMean = 0.0f, lockMean = 0.0f, prevMean = 0.0f;
+                            for (int i = 0; i < 48; i++) {
+                                curMean += curGrid[i];
+                                lockMean += mLockedLumaGrid[i];
+                                prevMean += mPrevLumaGrid[i];
+                            }
+                            const float curScale = 128.0f / std::max(12.0f, curMean / 48.0f);
+                            const float lockScale = 128.0f / std::max(12.0f, lockMean / 48.0f);
+                            const float prevScale = 128.0f / std::max(12.0f, prevMean / 48.0f);
                             float lockDiff = 0.0f;
                             float frameDiff = 0.0f;
                             for (int i = 0; i < 48; i++) {
-                                lockDiff += std::abs(curGrid[i] - mLockedLumaGrid[i]);
-                                frameDiff += std::abs(curGrid[i] - mPrevLumaGrid[i]);
+                                const float c = curGrid[i] * curScale;
+                                lockDiff += std::abs(c - mLockedLumaGrid[i] * lockScale);
+                                frameDiff += std::abs(c - mPrevLumaGrid[i] * prevScale);
                             }
                             lockDiff /= 48.0f;
                             frameDiff /= 48.0f;
@@ -1914,6 +1930,10 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
         }
 
         if (aeLock) return;
+        if (mAeSkipFrames > 0) {
+            mAeSkipFrames--;
+            return;
+        }
 
         float aeY = static_cast<float>(yWeighted / yWeightSum);
         if (aeRegion.weight > 0 && aeRegion.x1 > aeRegion.x0 && aeRegion.y1 > aeRegion.y0) {
@@ -1959,7 +1979,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                            ? ANDROID_CONTROL_AE_STATE_PRECAPTURE
                            : ANDROID_CONTROL_AE_STATE_SEARCHING;
 
-        float step = std::clamp(1.0f + (ratio - 1.0f) * 0.55f, 0.38f, 2.2f);
+        float step = std::clamp(1.0f + (ratio - 1.0f) * 0.48f, 0.42f, 2.0f);
         float curAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(mGain));
         float curDg = static_cast<float>(mDigitalGain) / 256.0f;
         float totalExp = static_cast<float>(mExposure) * curAg * curDg * step;
@@ -1991,6 +2011,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
         mGain = std::clamp(static_cast<int>(512.0f - 512.0f / newAg + 0.5f), 0, 448);
         mDigitalGain = std::clamp(static_cast<int>(newDg * 256.0f + 0.5f), 256, 640);
         applyExposureAndGain();
+        mAeSkipFrames = 2;
         return;
     }
 

@@ -193,9 +193,8 @@ void QmiLocClient::readerLoop() {
             break;
         }
         if (pr == 0) {
-            if (!mConnected.load()) {
-                sendLookup();
-            }
+            // QRTR_TYPE_NEW_LOOKUP is a persistent subscription in net/qrtr/ns.c;
+            // never re-send on timeout or the kernel hits QRTR_MAX_LOOKUPS spam.
             continue;
         }
 

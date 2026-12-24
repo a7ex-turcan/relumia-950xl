@@ -39,7 +39,7 @@ bit-shift.
  extern const struct vfe_hw_ops vfe_ops_170;
 --- /dev/null
 +++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
-@@ -0,0 +1,2333 @@
+@@ -0,0 +1,2345 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * camss-vfe-4-6.c
@@ -155,6 +155,9 @@ bit-shift.
 +#define VFE_0_BUS_CMD_Mx_RLD_CMD(x)	BIT(x)
 +
 +#define VFE_0_BUS_CFG			0x084
++#define VFE_0_BUS_IO_FORMAT_CFG		0x088
++/* Bits [13:12] = 3 (W10M qccamisp8994.sys 0x0041fa7e): full 12/14-bit PIX path */
++#define VFE_0_BUS_IO_FORMAT_CFG_PIX_FULL	0x00003000
 +
 +#define VFE_0_BUS_XBAR_CFG_x(x)		(0x90 + 0x4 * ((x) / 2))
 +#define VFE_0_BUS_XBAR_CFG_x_M_PAIR_STREAM_EN			BIT(2)
@@ -1927,6 +1930,15 @@ bit-shift.
 +
 +	val = VFE_0_RDI_CFG_x_MIPI_EN_BITS;
 +	vfe_reg_set(vfe, VFE_0_RDI_CFG_x(0), val);
++
++	/*
++	 * VFE 4.6 resets BUS_IO_FORMAT_CFG (0x088) to 0, which truncates the
++	 * PIX Bayer front-end to 8 bits (dropping bits [3:0] before DEMUX).
++	 * W10M qccamisp8994.sys (0x0041fa7e) unconditionally sets bits [13:12]=3
++	 * (0x3000) to preserve full 12/14-bit sensor precision.
++	 */
++	writel_relaxed(VFE_0_BUS_IO_FORMAT_CFG_PIX_FULL,
++		       vfe->base + VFE_0_BUS_IO_FORMAT_CFG);
 +
 +	val = VFE_0_CAMIF_CFG_VFE_OUTPUT_EN;
 +	writel_relaxed(val, vfe->base + VFE_0_CAMIF_CFG);

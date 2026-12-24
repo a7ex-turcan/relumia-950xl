@@ -214,6 +214,7 @@ class Imx230Camera {
     bool mSceneChanged = false;
     int mSceneStableFrames = 0;
     int mCafCooldown = 0;
+    int mAeSkipFrames = 0;
 
     uint8_t mGammaLut[1024];
     uint16_t mLscLut[65];
