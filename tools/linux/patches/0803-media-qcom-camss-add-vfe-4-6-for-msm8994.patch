@@ -39,7 +39,7 @@ bit-shift.
  extern const struct vfe_hw_ops vfe_ops_170;
 --- /dev/null
 +++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
-@@ -0,0 +1,2279 @@
+@@ -0,0 +1,2333 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * camss-vfe-4-6.c
@@ -765,6 +765,16 @@ bit-shift.
 +	writel_relaxed(bits | set_bits, vfe->base + reg);
 +}
 +
++static void vfe46_clear_active_pix(struct vfe_device *vfe)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe46_isp.lock, flags);
++	if (vfe46_isp.active_pix_vfe == vfe)
++		vfe46_isp.active_pix_vfe = NULL;
++	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
++}
++
 +static void vfe_global_reset(struct vfe_device *vfe)
 +{
 +	u32 reset_bits = VFE_0_GLOBAL_RESET_CMD_IDLE_CGC	|
@@ -778,6 +788,7 @@ bit-shift.
 +			 VFE_0_GLOBAL_RESET_CMD_CAMIF		|
 +			 VFE_0_GLOBAL_RESET_CMD_CORE;
 +
++	vfe46_clear_active_pix(vfe);
 +	writel_relaxed(BIT(31), vfe->base + VFE_0_IRQ_MASK_0);
 +
 +	/* Enforce barrier between IRQ mask setup and global reset */
@@ -787,6 +798,7 @@ bit-shift.
 +
 +static void vfe_halt_request(struct vfe_device *vfe)
 +{
++	vfe46_clear_active_pix(vfe);
 +	writel_relaxed(VFE_0_BUS_BDG_CMD_HALT_REQ,
 +		       vfe->base + VFE_0_BUS_BDG_CMD);
 +}
@@ -1236,8 +1248,10 @@ bit-shift.
 +/*
 + * Program VFE 4.6 LINEARIZATION (0x408..0x448 + DMI 0x01/0x02) for front-end
 + * black-level subtraction BEFORE DEMUX and MESH_ROLLOFF so neither WB gains
-+ * nor radial LSC lift dark corners. Register & DMI layout verified from W10M
-+ * qccamisp8994.sys (0x00420ac8..0x00420f40) & qccamcore8994.sys (Q9 slope=512).
++ * nor radial LSC lift dark corners. Register, DMI layout, and VFE 4.6 Q11
++ * slope format (hw_ver == 0x60000000 -> 14-bit 0x3fff, Q11 = 2048 = 1.0x)
++ * verified from W10M qccamisp8994.sys (0x00420ac8..0x00420f40) and
++ * qccamcore8994.sys (0x00528a08..0x00528a26, 0x005292f0..0x005293d8).
 + */
 +static void vfe46_write_linearization(struct vfe_device *vfe, bool bank, u16 blc)
 +{
@@ -1246,23 +1260,23 @@ bit-shift.
 +	u32 dmi_bank = bank ? VFE_0_DMI_BANK_LINEAR_B1 : VFE_0_DMI_BANK_LINEAR_B0;
 +	int ch, seg;
 +
-+	if (blc > 1024)
-+		blc = 1024;
-+	/* Segment 0: [0..blc] -> 0; Segments 1..8: stretch [blc..4095] -> [0..4095] */
-+	{
-+		u32 span = 4095U - blc;
-+		u32 slope_q9 = (4095U * 512U + span / 2) / span;
-+		x[0] = blc;
-+		y[0] = 0;
-+		s[0] = 0;
-+		for (seg = 1; seg < 8; seg++) {
-+			x[seg] = (u16)(blc + ((u32)seg * (4096U - blc)) / 8U);
-+			y[seg] = (u16)(((u32)(x[seg - 1] - blc) * 4095U) / span);
-+			s[seg] = slope_q9;
-+		}
-+		y[8] = (u16)(((u32)(x[7] - blc) * 4095U) / span);
-+		s[8] = slope_q9;
++	if (blc > 4096)
++		blc = 4096;
++	/*
++	 * Segment 0: [0..blc] -> 0; Segments 1..8: exact 1:1 BLC subtraction
++	 * (slope = 1.0x = 2048 in Q11) across the entire 14-bit [blc..16383]
++	 * range so there is zero segment-boundary discontinuity or gain drift.
++	 */
++	x[0] = blc;
++	y[0] = 0;
++	s[0] = 0;
++	for (seg = 1; seg < 8; seg++) {
++		x[seg] = (u16)(blc + ((u32)seg * (16384U - blc)) / 8U);
++		y[seg] = (u16)(x[seg - 1] - blc);
++		s[seg] = 2048U; /* 1.0x exact in VFE 4.6 Q11 */
 +	}
++	y[8] = (u16)(x[7] - blc);
++	s[8] = 2048U;
 +
 +	/* Write identical 8 knee points (4 regs per channel) for all 4 Bayer channels */
 +	for (ch = 0; ch < 4; ch++) {
@@ -1463,7 +1477,7 @@ bit-shift.
 + * where base is 14-bit [0..16383] and delta = clamp(next - base, -8192, 8191).
 + */
 +static void vfe46_write_rgb_gamma(struct vfe_device *vfe, bool bank,
-+				  u8 in_shift, u16 blc)
++				  u8 in_shift, u16 blc, bool lin_active)
 +{
 +	static const u8 bank_ids[2][3] = {
 +		{ VFE_0_DMI_BANK_RGBLUT_CH0_B0, VFE_0_DMI_BANK_RGBLUT_CH1_B0,
@@ -1484,9 +1498,14 @@ bit-shift.
 +	range = full_in - blc_scaled;
 +
 +	for (i = 0; i <= 512; i++) {
-+		/* Each LUT entry spans 32 units in 14-bit domain (512 * 32 = 16384) */
++		/*
++		 * Each LUT entry spans 32 units in 14-bit domain (512 * 32 = 16384).
++		 * When front-end LINEARIZATION already subtracted blc (1:1 Q11 slope),
++		 * input arrives in [0..full_in - blc] with 0 already at true black.
++		 */
 +		u32 x_in = i * 32U;
-+		u32 x_lin = (x_in > blc_scaled) ? (x_in - blc_scaled) : 0;
++		u32 x_lin = lin_active ? x_in
++				       : ((x_in > blc_scaled) ? (x_in - blc_scaled) : 0);
 +
 +		y[i] = vfe46_eval_srgb14(x_lin, range);
 +	}
@@ -1636,7 +1655,7 @@ bit-shift.
 +		/* Program hardware Bayer ISP blocks: DEMOSAICV4 -> CCM -> RGB_GAMMA -> CHROMA_ENHAN */
 +		vfe46_write_demosaic(vfe);
 +		vfe46_write_ccm(vfe, ccm, wb_r, wb_g, wb_b, use_lin ? 0 : blc);
-+		vfe46_write_rgb_gamma(vfe, false, in_shift, use_lin ? 0 : blc);
++		vfe46_write_rgb_gamma(vfe, false, in_shift, blc, use_lin);
 +		vfe46_write_chroma_enhan(vfe);
 +
 +		/*
@@ -1935,7 +1954,6 @@ bit-shift.
 +{
 +	u32 val_zoom = VFE_0_MODULE_ZOOM_EN_SCALE_ENC |
 +		       VFE_0_MODULE_ZOOM_EN_CROP_ENC;
-+	unsigned long flags;
 +
 +	if (enable) {
 +		/*
@@ -1944,10 +1962,7 @@ bit-shift.
 +		 */
 +		vfe_reg_set(vfe, VFE_0_MODULE_ZOOM_EN, val_zoom);
 +	} else {
-+		spin_lock_irqsave(&vfe46_isp.lock, flags);
-+		if (vfe46_isp.active_pix_vfe == vfe)
-+			vfe46_isp.active_pix_vfe = NULL;
-+		spin_unlock_irqrestore(&vfe46_isp.lock, flags);
++		vfe46_clear_active_pix(vfe);
 +
 +		writel_relaxed(0, vfe->base + VFE_0_MODULE_LENS_EN);
 +		writel_relaxed(0, vfe->base + VFE_0_MODULE_COLOR_EN);
@@ -2045,6 +2060,27 @@ bit-shift.
 +}
 +
 +/*
++ * Safe PIX register-update trigger for sysfs param writes (called under
++ * vfe46_isp.lock without racing on vfe->reg_update / vfe->output_lock).
++ */
++static inline void vfe46_pix_reg_update_nolock(struct vfe_device *vfe)
++{
++	wmb();
++	writel_relaxed(VFE_0_REG_UPDATE_line_n(VFE_LINE_PIX),
++		       vfe->base + VFE_0_REG_UPDATE);
++	wmb();
++}
++
++static inline struct vfe_device *vfe46_get_live_pix_vfe_locked(void)
++{
++	struct vfe_device *vfe = vfe46_isp.active_pix_vfe;
++
++	if (!vfe || vfe->power_count <= 0 || vfe->stream_count <= 0)
++		return NULL;
++	return vfe;
++}
++
++/*
 + * Live module parameters for hardware ISP 3A updates:
 + *   /sys/module/qcom_camss/parameters/vfe46_wb    ("r,g,b" in Q7, 128=1.0)
 + *   /sys/module/qcom_camss/parameters/vfe46_ccm   ("c0,c1,c2,c3,c4,c5,c6,c7,c8" in Q8)
@@ -2052,6 +2088,7 @@ bit-shift.
 + */
 +static int vfe46_param_wb_set(const char *val, const struct kernel_param *kp)
 +{
++	struct vfe_device *vfe;
 +	unsigned int r, g, b;
 +	unsigned long flags;
 +
@@ -2064,12 +2101,13 @@ bit-shift.
 +	vfe46_isp.wb_r_q7 = r;
 +	vfe46_isp.wb_g_q7 = g;
 +	vfe46_isp.wb_b_q7 = b;
-+	if (vfe46_isp.active_pix_vfe) {
++	vfe = vfe46_get_live_pix_vfe_locked();
++	if (vfe) {
 +		bool use_lin = (vfe46_isp.lsc_mode != 0 && vfe46_isp.gamma_blc > 0);
-+		vfe46_write_wb_gains(vfe46_isp.active_pix_vfe, r, g, b);
-+		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
++		vfe46_write_wb_gains(vfe, r, g, b);
++		vfe46_write_ccm(vfe, vfe46_isp.ccm_q8,
 +				r, g, b, use_lin ? 0 : vfe46_isp.gamma_blc);
-+		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
++		vfe46_pix_reg_update_nolock(vfe);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
 +	return 0;
@@ -2096,6 +2134,7 @@ bit-shift.
 +
 +static int vfe46_param_ccm_set(const char *val, const struct kernel_param *kp)
 +{
++	struct vfe_device *vfe;
 +	int c[9], i;
 +	unsigned long flags;
 +
@@ -2111,12 +2150,13 @@ bit-shift.
 +	spin_lock_irqsave(&vfe46_isp.lock, flags);
 +	for (i = 0; i < 9; i++)
 +		vfe46_isp.ccm_q8[i] = (s16)c[i];
-+	if (vfe46_isp.active_pix_vfe) {
++	vfe = vfe46_get_live_pix_vfe_locked();
++	if (vfe) {
 +		bool use_lin = (vfe46_isp.lsc_mode != 0 && vfe46_isp.gamma_blc > 0);
-+		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
++		vfe46_write_ccm(vfe, vfe46_isp.ccm_q8,
 +				vfe46_isp.wb_r_q7, vfe46_isp.wb_g_q7,
 +				vfe46_isp.wb_b_q7, use_lin ? 0 : vfe46_isp.gamma_blc);
-+		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
++		vfe46_pix_reg_update_nolock(vfe);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
 +	return 0;
@@ -2142,6 +2182,7 @@ bit-shift.
 +
 +static int vfe46_param_gamma_set(const char *val, const struct kernel_param *kp)
 +{
++	struct vfe_device *vfe;
 +	unsigned int shift, blc;
 +	unsigned long flags;
 +
@@ -2153,25 +2194,24 @@ bit-shift.
 +	spin_lock_irqsave(&vfe46_isp.lock, flags);
 +	vfe46_isp.gamma_in_shift = shift;
 +	vfe46_isp.gamma_blc = blc;
-+	if (vfe46_isp.active_pix_vfe) {
++	vfe = vfe46_get_live_pix_vfe_locked();
++	if (vfe) {
 +		bool use_lin = (vfe46_isp.lsc_mode != 0 && blc > 0);
 +		vfe46_isp.gamma_bank = !vfe46_isp.gamma_bank;
 +		if (use_lin) {
 +			vfe46_isp.lin_bank = !vfe46_isp.lin_bank;
-+			vfe46_write_linearization(vfe46_isp.active_pix_vfe,
-+						  vfe46_isp.lin_bank, blc);
-+			vfe_reg_set(vfe46_isp.active_pix_vfe, VFE_0_MODULE_LENS_EN,
++			vfe46_write_linearization(vfe, vfe46_isp.lin_bank, blc);
++			vfe_reg_set(vfe, VFE_0_MODULE_LENS_EN,
 +				    VFE_0_MODULE_LENS_EN_LINEARIZATION);
 +		} else {
-+			vfe_reg_clr(vfe46_isp.active_pix_vfe, VFE_0_MODULE_LENS_EN,
++			vfe_reg_clr(vfe, VFE_0_MODULE_LENS_EN,
 +				    VFE_0_MODULE_LENS_EN_LINEARIZATION);
 +		}
-+		vfe46_write_ccm(vfe46_isp.active_pix_vfe, vfe46_isp.ccm_q8,
++		vfe46_write_ccm(vfe, vfe46_isp.ccm_q8,
 +				vfe46_isp.wb_r_q7, vfe46_isp.wb_g_q7,
 +				vfe46_isp.wb_b_q7, use_lin ? 0 : blc);
-+		vfe46_write_rgb_gamma(vfe46_isp.active_pix_vfe,
-+				      vfe46_isp.gamma_bank, shift, use_lin ? 0 : blc);
-+		vfe_reg_update(vfe46_isp.active_pix_vfe, VFE_LINE_PIX);
++		vfe46_write_rgb_gamma(vfe, vfe46_isp.gamma_bank, shift, blc, use_lin);
++		vfe46_pix_reg_update_nolock(vfe);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
 +	return 0;
@@ -2198,6 +2238,7 @@ bit-shift.
 +
 +static int vfe46_param_lsc_set(const char *val, const struct kernel_param *kp)
 +{
++	struct vfe_device *vfe;
 +	unsigned int mode;
 +	unsigned long flags;
 +
@@ -2208,8 +2249,8 @@ bit-shift.
 +
 +	spin_lock_irqsave(&vfe46_isp.lock, flags);
 +	vfe46_isp.lsc_mode = (u8)mode;
-+	if (vfe46_isp.active_pix_vfe && vfe46_isp.active_pix_w && vfe46_isp.active_pix_h) {
-+		struct vfe_device *vfe = vfe46_isp.active_pix_vfe;
++	vfe = vfe46_get_live_pix_vfe_locked();
++	if (vfe && vfe46_isp.active_pix_w && vfe46_isp.active_pix_h) {
 +		bool use_lin = (mode != 0 && vfe46_isp.gamma_blc > 0);
 +		bool lsc_ok = false;
 +
@@ -2236,8 +2277,8 @@ bit-shift.
 +				vfe46_isp.wb_g_q7, vfe46_isp.wb_b_q7,
 +				use_lin ? 0 : vfe46_isp.gamma_blc);
 +		vfe46_write_rgb_gamma(vfe, vfe46_isp.gamma_bank, vfe46_isp.gamma_in_shift,
-+				      use_lin ? 0 : vfe46_isp.gamma_blc);
-+		vfe_reg_update(vfe, VFE_LINE_PIX);
++				      vfe46_isp.gamma_blc, use_lin);
++		vfe46_pix_reg_update_nolock(vfe);
 +	}
 +	spin_unlock_irqrestore(&vfe46_isp.lock, flags);
 +	return 0;
@@ -2297,6 +2338,19 @@ bit-shift.
 +	.wm_set_ub_cfg = vfe_wm_set_ub_cfg,
 +};
 +
++static int vfe46_disable(struct vfe_line *line)
++{
++	if (line->id == VFE_LINE_PIX)
++		vfe46_clear_active_pix(to_vfe(line));
++	return vfe_gen1_disable(line);
++}
++
++static void vfe46_pm_domain_off(struct vfe_device *vfe)
++{
++	vfe46_clear_active_pix(vfe);
++	vfe_pm_domain_off(vfe);
++}
++
 +static void vfe_subdev_init(struct device *dev, struct vfe_device *vfe)
 +{
 +	vfe->isr_ops = vfe_isr_ops_gen1;
@@ -2309,12 +2363,12 @@ bit-shift.
 +	.hw_version = vfe_hw_version,
 +	.isr_read = vfe_isr_read,
 +	.isr = vfe_isr,
-+	.pm_domain_off = vfe_pm_domain_off,
++	.pm_domain_off = vfe46_pm_domain_off,
 +	.pm_domain_on = vfe_pm_domain_on,
 +	.reg_update_clear = vfe_reg_update_clear,
 +	.reg_update = vfe_reg_update,
 +	.subdev_init = vfe_subdev_init,
-+	.vfe_disable = vfe_gen1_disable,
++	.vfe_disable = vfe46_disable,
 +	.vfe_enable = vfe_gen1_enable,
 +	.vfe_halt = vfe_gen1_halt,
 +	.violation_read = vfe_violation_read,
