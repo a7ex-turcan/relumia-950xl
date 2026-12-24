@@ -1647,10 +1647,14 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
     };
 
     float curGrid[48];
-    if (mUseHwIsp) {
-        computeLumaGridNv12(frame, curGrid);
-    } else {
-        computeLumaGridRaw(frame, bpl, curGrid);
+    const bool needGrid = (mAfPhase == AfPhase::SettleLock) || !mHasLockedGrid || mSceneChanged ||
+                          (mCafCooldown == 0 && (mFrameCount & 3) == 0);
+    if (needGrid) {
+        if (mUseHwIsp) {
+            computeLumaGridNv12(frame, curGrid);
+        } else {
+            computeLumaGridRaw(frame, bpl, curGrid);
+        }
     }
 
     // --- Zero-Wave Scene-Change-Gated CDAF on ROHM BU242xx ---
@@ -1698,11 +1702,11 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                         setLensFocus(kCoarseSweep[mSweepStep]);
                         mAfSettle = kAfSettleFrames;
                     } else {
-                        const uint64_t minSignal = mUseHwIsp ? 64ULL : 90ULL;
+                        const uint64_t minSignal = mUseHwIsp ? 140ULL : 90ULL;
                         if (mBestSharpness < minSignal ||
                             (mWorstSharpness < UINT64_MAX &&
                              mBestSharpness * 100 <
-                                     std::max<uint64_t>(mWorstSharpness, 1ULL) * 115)) {
+                                     std::max<uint64_t>(mWorstSharpness, 1ULL) * 125)) {
                             mBestDac = kFocusInf;
                         }
                         mFineCenterDac = mBestDac;
@@ -1791,7 +1795,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                             mLensMoving = true;
                             setLensFocus(kCoarseSweep[0]);
                             mAfSettle = kAfSettleFrames;
-                        } else {
+                        } else if (needGrid) {
                             // Compare exposure-normalized 8x6 grids so AE brightness adjustments
                             // never falsely trigger CDAF focus-hunting waves.
                             float curMean = 0.0f, lockMean = 0.0f, prevMean = 0.0f;
@@ -1858,12 +1862,14 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                            : ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
         mLensMoving = false;
     }
-    memcpy(mPrevLumaGrid, curGrid, sizeof(mPrevLumaGrid));
+    if (needGrid) {
+        memcpy(mPrevLumaGrid, curGrid, sizeof(mPrevLumaGrid));
+    }
 
     // Hold AE/AWB briefly only while actively sweeping focus (never during SettleLock/Locked).
     if (mAfPhase == AfPhase::CoarseSweep || mAfPhase == AfPhase::FineSweep) return;
 
-    if (mAeState == ANDROID_CONTROL_AE_STATE_CONVERGED && (mFrameCount & 1) != 0) return;
+    if (mAeState == ANDROID_CONTROL_AE_STATE_CONVERGED && (mFrameCount & 3) != 0) return;
     if (aeLock) {
         mAeState = ANDROID_CONTROL_AE_STATE_LOCKED;
     }
@@ -2162,63 +2168,70 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
     const bool fullCrop = (activeCrop.x == 0 && activeCrop.y == 0 && activeCrop.w == kFullW &&
                            activeCrop.h == kFullH);
 
-    // Zero-math 3-way parallel 1:1 fast copy path (1280x960 photo / 1920x1080 or 1280x720 video).
+    // Single-threaded 1:1 fast copy path (1280x960 photo / 1920x1080 or 1280x720 video).
+    // Avoid waking the 2 helper threads 32x/sec for a ~1.8 MB linear copy so A57s stay idle.
     if (fullCrop && dstW == mPixW && dstH == mPixH) {
         const int srcW = mPixW;
         const int uvH = mPixH / 2;
-        parallelForRows(uvH, [&](int uvStart, int uvEnd) {
-            for (int y = uvStart * 2; y < uvEnd * 2; y++) {
+        if (yStride == static_cast<size_t>(srcW)) {
+            memcpy(yBase, srcY, static_cast<size_t>(srcW) * mPixH);
+        } else {
+            for (int y = 0; y < mPixH; y++) {
                 memcpy(yBase + y * yStride, srcY + y * srcW, srcW);
             }
-            if (cStep == 2 && crBase == cbBase + 1) {
-                for (int y = uvStart; y < uvEnd; y++) {
+        }
+        if (cStep == 2 && crBase == cbBase + 1) {
+            if (cStride == static_cast<size_t>(srcW)) {
+                memcpy(cbBase, srcUv, static_cast<size_t>(srcW) * uvH);
+            } else {
+                for (int y = 0; y < uvH; y++) {
                     memcpy(cbBase + y * cStride, srcUv + y * srcW, srcW);
                 }
-            } else if (cStep == 2 && cbBase == crBase + 1) {
-                for (int y = uvStart; y < uvEnd; y++) {
-                    const uint8_t* s = srcUv + y * srcW;
-                    uint8_t* d = crBase + y * cStride;
-                    int x = 0;
+            }
+        } else if (cStep == 2 && cbBase == crBase + 1) {
+            for (int y = 0; y < uvH; y++) {
+                const uint8_t* s = srcUv + y * srcW;
+                uint8_t* d = crBase + y * cStride;
+                int x = 0;
 #if defined(__aarch64__)
-                    for (; x + 16 <= srcW; x += 16) {
-                        vst1q_u8(d + x, vrev16q_u8(vld1q_u8(s + x)));
-                    }
-#endif
-                    for (; x + 1 < srcW; x += 2) {
-                        d[x] = s[x + 1];
-                        d[x + 1] = s[x];
-                    }
+                for (; x + 16 <= srcW; x += 16) {
+                    vst1q_u8(d + x, vrev16q_u8(vld1q_u8(s + x)));
                 }
-            } else if (cStep == 1) {
-                for (int y = uvStart; y < uvEnd; y++) {
-                    const uint8_t* s = srcUv + y * srcW;
-                    uint8_t* cb = cbBase + y * cStride;
-                    uint8_t* cr = crBase + y * cStride;
-                    int x = 0;
-#if defined(__aarch64__)
-                    for (; x + 16 <= srcW / 2; x += 16) {
-                        uint8x16x2_t v = vld2q_u8(s + x * 2);
-                        vst1q_u8(cb + x, v.val[0]);
-                        vst1q_u8(cr + x, v.val[1]);
-                    }
 #endif
-                    for (; x < srcW / 2; x++) {
-                        cb[x] = s[x * 2];
-                        cr[x] = s[x * 2 + 1];
-                    }
-                }
-            } else {
-                for (int y = uvStart; y < uvEnd; y++) {
-                    const uint8_t* s = srcUv + y * srcW;
-                    uint8_t* cb = cbBase + y * cStride;
-                    uint8_t* cr = crBase + y * cStride;
-                    for (int x = 0; x < srcW / 2; x++) {
-                        cb[x * cStep] = s[x * 2];
-                        cr[x * cStep] = s[x * 2 + 1];
-                    }
+                for (; x + 1 < srcW; x += 2) {
+                    d[x] = s[x + 1];
+                    d[x + 1] = s[x];
                 }
             }
-        });
+        } else if (cStep == 1) {
+            for (int y = 0; y < uvH; y++) {
+                const uint8_t* s = srcUv + y * srcW;
+                uint8_t* cb = cbBase + y * cStride;
+                uint8_t* cr = crBase + y * cStride;
+                int x = 0;
+#if defined(__aarch64__)
+                for (; x + 16 <= srcW / 2; x += 16) {
+                    uint8x16x2_t v = vld2q_u8(s + x * 2);
+                    vst1q_u8(cb + x, v.val[0]);
+                    vst1q_u8(cr + x, v.val[1]);
+                }
+#endif
+                for (; x < srcW / 2; x++) {
+                    cb[x] = s[x * 2];
+                    cr[x] = s[x * 2 + 1];
+                }
+            }
+        } else {
+            for (int y = 0; y < uvH; y++) {
+                const uint8_t* s = srcUv + y * srcW;
+                uint8_t* cb = cbBase + y * cStride;
+                uint8_t* cr = crBase + y * cStride;
+                for (int x = 0; x < srcW / 2; x++) {
+                    cb[x * cStep] = s[x * 2];
+                    cr[x * cStep] = s[x * 2 + 1];
+                }
+            }
+        }
         mIspAccumNs += (bootTimeNs() - t0);
         mIspSamples++;
         return;

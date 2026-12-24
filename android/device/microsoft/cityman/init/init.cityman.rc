@@ -129,6 +129,17 @@ on boot
     # Keep GPU awake across pauses between flings (66 ms default collapsed the GPU + SMMU GDSC
     # mid-interaction, forcing TrustZone restore_sec_cfg + context bank reprogram on the next frame).
     write /sys/class/devfreq/fdb00000.gpu/device/power/autosuspend_delay_ms 250
+    # Mainline defaults sched_util_clamp_min_rt_default=1024 and schedutil/rate_limit_us=412 us,
+    # causing every 60 Hz RT wakeup (SurfaceFlinger/hwc3) to slam CPUs to max turbo and sugov:0
+    # to burn ~13% CPU in 100+ Hz PLL/SPMI transitions. Damp to Android-standard 256 and 4000 us.
+    write /proc/sys/kernel/sched_util_clamp_min_rt_default 256
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us 4000
+
+on property:debug.cityman.rt_uclamp=*
+    write /proc/sys/kernel/sched_util_clamp_min_rt_default ${debug.cityman.rt_uclamp}
+
+on property:debug.cityman.sugov_rate_us=*
+    write /sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us ${debug.cityman.sugov_rate_us}
 
 on property:debug.cityman.thp_shmem=*
     write /sys/kernel/mm/transparent_hugepage/shmem_enabled ${debug.cityman.thp_shmem}

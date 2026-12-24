@@ -202,6 +202,19 @@ combines:
  	case CAMSS_8x96:
  	case CAMSS_660:
  	case CAMSS_845:
+@@ -1023,6 +1023,12 @@
+ 
+ 				if (j == VFE_LINE_PIX) {
+ 					tmp = pixel_clock[j];
++					/* 2x2 binned viewfinder halves active pixels/line on the
++					 * CSI bus vs the sensor's unbinned pixel-array clock.
++					 */
++					if (vfe->camss->res->version == CAMSS_8x94 &&
++					    vfe->line[j].fmt[MSM_VFE_PAD_SINK].width <= 2672)
++						tmp /= 2;
+ 				} else {
+ 					struct vfe_line *l = &vfe->line[j];
+ 
 --- a/drivers/media/platform/qcom/camss/camss.c
 +++ b/drivers/media/platform/qcom/camss/camss.c
 @@ -152,6 +152,206 @@
@@ -216,7 +229,7 @@ combines:
 +		.clock_rate = { { 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 200000000 } },
++				{ 100000000, 200000000 } },
 +		.reg = { "csiphy0", "csiphy0_clk_mux" },
 +		.interrupt = { "csiphy0" },
 +		.csiphy = {
@@ -232,7 +245,7 @@ combines:
 +		.clock_rate = { { 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 200000000 } },
++				{ 100000000, 200000000 } },
 +		.reg = { "csiphy1", "csiphy1_clk_mux" },
 +		.interrupt = { "csiphy1" },
 +		.csiphy = {
@@ -248,7 +261,7 @@ combines:
 +		.clock_rate = { { 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 200000000 } },
++				{ 100000000, 200000000 } },
 +		.reg = { "csiphy2", "csiphy2_clk_mux" },
 +		.interrupt = { "csiphy2" },
 +		.csiphy = {
@@ -268,7 +281,7 @@ combines:
 +				{ 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 266670000 },
++				{ 100000000, 240000000, 266670000 },
 +				{ 0 },
 +				{ 0 },
 +				{ 0 } },
@@ -290,7 +303,7 @@ combines:
 +				{ 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 266670000 },
++				{ 100000000, 240000000, 266670000 },
 +				{ 0 },
 +				{ 0 },
 +				{ 0 } },
@@ -312,7 +325,7 @@ combines:
 +				{ 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 266670000 },
++				{ 100000000, 240000000, 266670000 },
 +				{ 0 },
 +				{ 0 },
 +				{ 0 } },
@@ -334,7 +347,7 @@ combines:
 +				{ 0 },
 +				{ 0 },
 +				{ 0 },
-+				{ 266670000 },
++				{ 100000000, 240000000, 266670000 },
 +				{ 0 },
 +				{ 0 },
 +				{ 0 } },
@@ -368,7 +381,7 @@ combines:
 +			   "vfe_ahb", "vfe_axi" },
 +		.clock_rate = { { 0 },
 +				{ 0 },
-+				{ 400000000, 480000000,
++				{ 320000000, 400000000, 480000000,
 +				  533330000, 600000000 },
 +				{ 0 },
 +				{ 0 },
@@ -391,7 +404,7 @@ combines:
 +			   "vfe_ahb", "vfe_axi" },
 +		.clock_rate = { { 0 },
 +				{ 0 },
-+				{ 400000000, 480000000,
++				{ 320000000, 400000000, 480000000,
 +				  533330000, 600000000 },
 +				{ 0 },
 +				{ 0 },

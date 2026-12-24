@@ -51,6 +51,16 @@
 		tsens_s14: s14@d9 { reg = <0xd9 0x1>; bits = <4 4>; };
 		tsens_s15: s15@da { reg = <0xda 0x1>; bits = <0 4>; };
 		tsens_mode: mode@da { reg = <0xda 0x1>; bits = <4 3>; };
+
+		/*
+		 * Factory CPR open-loop initial voltage offset fuses (decoded from W10M
+		 * QCpep8994.sys 0x489c78: offsets 0x4450..0x4458 from 0xfc4b8000 = +0x450..+0x458
+		 * in the corrected region 0xfc4bc000). Never dump the whole 4 KiB qfprom0: rows
+		 * outside these known HLOS-readable cells hit TZ XPU protection and reset the SoC.
+		 */
+		cpr_apc0: cpr-apc0@450 { reg = <0x450 0x4>; };
+		cpr_apc1_lo: cpr-apc1-lo@454 { reg = <0x454 0x4>; };
+		cpr_apc1_hi: cpr-apc1-hi@458 { reg = <0x458 0x4>; };
 	};
 
 	cityman_tsens: thermal-sensor@fc4a9000 {

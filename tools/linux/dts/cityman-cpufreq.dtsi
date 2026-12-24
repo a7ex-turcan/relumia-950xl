@@ -13,13 +13,13 @@
  */
 &pm8994_spmi_regulators {
 	cityman_apc0_vreg: s8 {
-		regulator-min-microvolt = <1000000>;
+		regulator-min-microvolt = <850000>;
 		regulator-max-microvolt = <1180000>;
 		regulator-always-on;
 	};
 
 	cityman_apc1_vreg: s11 {
-		regulator-min-microvolt = <900000>;
+		regulator-min-microvolt = <750000>;
 		regulator-max-microvolt = <1225000>;
 		regulator-always-on;
 	};
@@ -44,6 +44,8 @@
 		#clock-cells = <1>;
 		power-domains = <&rpmpd MSM8994_VDDMX_AO>;
 		required-opps = <&rpmpd_opp_nom>;
+		nvmem-cells = <&cpr_apc0>, <&cpr_apc1_lo>, <&cpr_apc1_hi>;
+		nvmem-cell-names = "cpr_apc0", "cpr_apc1_lo", "cpr_apc1_hi";
 	};
 };
 
