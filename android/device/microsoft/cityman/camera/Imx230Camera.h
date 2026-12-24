@@ -47,6 +47,8 @@ class Imx230Camera {
     static constexpr int kPixW = 1280;        // VFE 4.6 hardware Bayer->NV12 output
     static constexpr int kPixH = 960;
     static constexpr int kNumBufs = 4;
+    static constexpr int kNumScratchDmabufs = 2;
+    static constexpr int kMaxDmabufSlots = 10;  // 0..1 = internal scratch, 2..9 = Camera3 preview buffers
 
     // ROHM BU242xx 12-bit focus DAC range (verified from live IMX230 factory NVM via W10M
     // cam_drv_calculate_af_details: rest=630, far_end/infinity=900, macro=1161, near_end=1457).
@@ -69,11 +71,22 @@ class Imx230Camera {
     void stop();
     bool isRunning() const { return mStreaming; }
     bool isHwIsp() const { return mUseHwIsp; }
+    bool isDmabuf() const { return mUseDmabuf; }
     bool hasLens() const { return mLensFd >= 0; }
     bool isAfScanning() const {
         return mAfPhase == AfPhase::CoarseSweep || mAfPhase == AfPhase::FineSweep ||
                mAfPhase == AfPhase::SettleLock;
     }
+
+    // Zero-copy V4L2_MEMORY_DMABUF API for 1280x960 NV12 preview directly into gralloc buffers.
+    int queueDmabuf(int64_t bufferId, int dmabufFd);
+    void ensureMinDmabufQueued();
+    int dequeueDmabuf(int64_t* outTimestampNs, int timeoutMs = 2500);
+    const uint8_t* scratchDmabufPtr(int slot) const;
+    void invalidateDmabufId(int64_t bufferId);
+    bool switchDmabufToMmap();
+    bool need3AUpdate(uint8_t afTrigger) const;
+    void noteSkipped3AFrame();
 
     // Acquires the latest frame (NV12 when isHwIsp(), RAW12P otherwise), draining stale buffers.
     int acquireFrame(const uint8_t** outData, size_t* outBytes, int64_t* outTimestampNs,
@@ -123,9 +136,10 @@ class Imx230Camera {
 
     bool discoverTopology();
     bool switchIspifRoute(bool toPix);
-    bool configureAndStartPixStream(int numBufs);
+    bool configureAndStartPixStream(int numBufs, bool tryDmabuf = true);
     bool configureAndStartRdiStream(int w, int h, int numBufs);
     void stopStreamOnly();
+    bool queueScratchSlot(int slot);
     void applyExposureAndGain();
     void applyHwIspParams(bool force = false);
     void updateCcmForCct();
@@ -156,6 +170,7 @@ class Imx230Camera {
     uint32_t mEntVfeRdi = 0, mEntVfePix = 0;
     bool mHwIspAvailable = false;
     bool mUseHwIsp = false;
+    bool mUseDmabuf = false;
     bool mRouteIsPix = false;
 
     int mVideoFd = -1;
@@ -172,6 +187,17 @@ class Imx230Camera {
     bool mVideoOisMode = false;
     int64_t mLineNs = 15058LL;
     MmapBuf mBufs[kNumBufs];
+
+    // Zero-copy DMABUF ring state (slots 0..1 = dma_heap scratch, 2..9 = cached gralloc bufferIds)
+    int mScratchFds[kNumScratchDmabufs] = {-1, -1};
+    void* mScratchPtrs[kNumScratchDmabufs] = {nullptr, nullptr};
+    size_t mDmabufLen = 0;
+    int mDmabufQueued = 0;
+    bool mSlotInVfe[kMaxDmabufSlots] = {false};
+    int64_t mSlotBufId[kMaxDmabufSlots] = {0};
+    int mSlotFd[kMaxDmabufSlots] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    uint64_t mSlotLastUsed[kMaxDmabufSlots] = {0};
+    uint64_t mSlotUseSeq = 0;
 
     // 3A state (4000K-4500K neutral indoor start from 0AEACA05.dcc)
     int mExposure = 1100;
@@ -220,8 +246,8 @@ class Imx230Camera {
     uint8_t mGammaLut[1024];
     uint16_t mLscLut[65];
 
-    // Persistent 3-way worker pool (2 helpers + caller: used for 20 MP JPEG & scaled video)
-    static constexpr int kNumHelpers = 2;
+    // Persistent 4-way worker pool (3 helpers + caller: saturates all 4 A57s on 20 MP capture)
+    static constexpr int kNumHelpers = 3;
     mutable std::mutex mPoolLock;
     mutable std::condition_variable mPoolCv;
     mutable std::condition_variable mPoolDoneCv;

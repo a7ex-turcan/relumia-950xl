@@ -308,6 +308,8 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
     clearBufferCacheLocked();
     mStreams.clear();
     mLastSettings.clear();
+    mDmabufLayoutChecked = false;
+    mDmabufLayoutOk = false;
 
     out->resize(cfg.streams.size());
     int bestYuvW = 0, bestYuvH = 0;
@@ -381,6 +383,7 @@ ndk::ScopedAStatus CameraSession::processCaptureRequest(
         if (sit != mBufferCache.end()) {
             auto bit = sit->second.find(c.bufferId);
             if (bit != sit->second.end()) {
+                mCamera.invalidateDmabufId(c.bufferId);
                 if (bit->second) mImporter.freeBuffer(bit->second);
                 sit->second.erase(bit);
             }
@@ -454,6 +457,21 @@ ndk::ScopedAStatus CameraSession::processCaptureRequest(
             preq.buffers.push_back(pb);
         }
 
+        if (preq.buffers.size() == 1) {
+            const auto& pb = preq.buffers[0];
+            auto sit = mStreams.find(pb.streamId);
+            if (sit != mStreams.end() && sit->second.format != PixelFormat::BLOB &&
+                sit->second.width == Imx230Camera::kPixW &&
+                sit->second.height == Imx230Camera::kPixH && pb.handle &&
+                pb.handle->numFds >= 1 && pb.handle->data[0] >= 0) {
+                const CropRect cr = getCropRegion(preq.settings);
+                if (cr.x == 0 && cr.y == 0 && cr.w == Imx230Camera::kFullW &&
+                    cr.h == Imx230Camera::kFullH) {
+                    preq.dmabufEligible = true;
+                }
+            }
+        }
+
         {
             std::lock_guard<std::mutex> ql(mQueueLock);
             mPending.push_back(std::move(preq));
@@ -478,7 +496,7 @@ ndk::ScopedAStatus CameraSession::flush() {
     for (int i = 0; i < 200; i++) {
         {
             std::lock_guard<std::mutex> ql(mQueueLock);
-            if (mPending.empty()) break;
+            if (mPending.empty() && mInFlightDmabuf == 0) break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -504,8 +522,284 @@ ndk::ScopedAStatus CameraSession::repeatingRequestEnd(int32_t, const std::vector
     return ndk::ScopedAStatus::ok();
 }
 
+void CameraSession::updateFlashFromSettings(const std::vector<uint8_t>& settings) {
+    const uint8_t flashMode = getU8Setting(settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
+    const uint8_t aeMode = getU8Setting(settings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
+    const uint8_t precap = getU8Setting(settings, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+                                        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+    const bool wantTorch =
+            (flashMode == ANDROID_FLASH_MODE_TORCH || flashMode == ANDROID_FLASH_MODE_SINGLE ||
+             (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH &&
+              precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START));
+    if (wantTorch != mTorchActive) {
+        mProvider->setFlashHardware(wantTorch);
+        mTorchActive = wantTorch;
+    }
+}
+
+void CameraSession::run3AFromBuffer(const uint8_t* frame, size_t bytes,
+                                    const std::vector<uint8_t>& settings) {
+    const uint8_t precap = getU8Setting(settings, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
+                                        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+    const int32_t aeComp = getI32Setting(settings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
+    const bool aeLock = (getU8Setting(settings, ANDROID_CONTROL_AE_LOCK,
+                                      ANDROID_CONTROL_AE_LOCK_OFF) == ANDROID_CONTROL_AE_LOCK_ON);
+    const bool awbLock = (getU8Setting(settings, ANDROID_CONTROL_AWB_LOCK,
+                                       ANDROID_CONTROL_AWB_LOCK_OFF) == ANDROID_CONTROL_AWB_LOCK_ON);
+    const MeteringRegion aeReg = getMeteringRegion(settings, ANDROID_CONTROL_AE_REGIONS);
+    const uint8_t afMode = getU8Setting(settings, ANDROID_CONTROL_AF_MODE,
+                                        ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+    const uint8_t afTrigger = getU8Setting(settings, ANDROID_CONTROL_AF_TRIGGER,
+                                           ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    const float focusDist = getFloatSetting(settings, ANDROID_LENS_FOCUS_DISTANCE, 0.0f);
+    const MeteringRegion afReg = getMeteringRegion(settings, ANDROID_CONTROL_AF_REGIONS);
+    const bool oisOn =
+            (getU8Setting(settings, ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
+                          ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ==
+             ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON);
+    int32_t minFps = 10;
+    if (!settings.empty()) {
+        const camera_metadata_t* rm = reinterpret_cast<const camera_metadata_t*>(settings.data());
+        camera_metadata_ro_entry_t fe {};
+        if (find_camera_metadata_ro_entry(rm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
+            fe.count >= 2) {
+            minFps = fe.data.i32[0];
+        }
+    }
+    mCamera.update3A(frame, bytes, aeComp, aeLock, awbLock, precap, aeReg, afMode, afTrigger,
+                     focusDist, afReg, oisOn, minFps);
+}
+
+bool CameraSession::isDmabufPreviewReq(const PendingRequest& req, int* outPreviewIdx) const {
+    if (!mCamera.isDmabuf() || !req.dmabufEligible) return false;
+    if (outPreviewIdx) *outPreviewIdx = 0;
+    return true;
+}
+
+bool CameraSession::verifyDmabufLayout(buffer_handle_t handle, int w, int h) {
+    if (mDmabufLayoutChecked) return mDmabufLayoutOk;
+    mDmabufLayoutChecked = true;
+    ::android::Rect rect(w, h);
+    const uint64_t cpuRead = static_cast<uint64_t>(BufferUsage::CPU_READ_OFTEN);
+    android_ycbcr ycbcr = mImporter.lockYCbCr(handle, cpuRead, rect);
+    if (ycbcr.y && ycbcr.cb && ycbcr.cr) {
+        const auto* yPtr = static_cast<const uint8_t*>(ycbcr.y);
+        const auto* cbPtr = static_cast<const uint8_t*>(ycbcr.cb);
+        const auto* crPtr = static_cast<const uint8_t*>(ycbcr.cr);
+        const bool exactNv12 =
+                (ycbcr.ystride == static_cast<size_t>(w) &&
+                 ycbcr.cstride == static_cast<size_t>(w) && ycbcr.chroma_step == 2 &&
+                 cbPtr == yPtr + static_cast<size_t>(w) * h && crPtr == cbPtr + 1);
+        mDmabufLayoutOk = exactNv12;
+        LOG(INFO) << "gralloc 1280x960 layout check: yStride=" << ycbcr.ystride
+                  << " cStride=" << ycbcr.cstride << " cStep=" << ycbcr.chroma_step
+                  << " uvOff=" << (cbPtr - yPtr) << " zeroCopy=" << (exactNv12 ? "YES" : "NO");
+        int rf = mImporter.unlock(handle);
+        if (rf >= 0) mImporter.closeFence(rf);
+    } else {
+        mDmabufLayoutOk = false;
+    }
+    return mDmabufLayoutOk;
+}
+
+void CameraSession::completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs) {
+    const uint8_t afTrigger = getU8Setting(inf.req.settings, ANDROID_CONTROL_AF_TRIGGER,
+                                           ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    auto& pb = inf.req.buffers[inf.previewIdx];
+    if (mCamera.need3AUpdate(afTrigger) && pb.handle) {
+        ::android::Rect rect(Imx230Camera::kPixW, Imx230Camera::kPixH);
+        const uint64_t cpuRead = static_cast<uint64_t>(BufferUsage::CPU_READ_OFTEN);
+        android_ycbcr ycbcr = mImporter.lockYCbCr(pb.handle, cpuRead, rect);
+        if (ycbcr.y) {
+            run3AFromBuffer(static_cast<const uint8_t*>(ycbcr.y),
+                            static_cast<size_t>(Imx230Camera::kPixW) * Imx230Camera::kPixH * 3 / 2,
+                            inf.req.settings);
+            int rf = mImporter.unlock(pb.handle);
+            if (rf >= 0) mImporter.closeFence(rf);
+        } else {
+            mCamera.noteSkipped3AFrame();
+        }
+    } else {
+        mCamera.noteSkipped3AFrame();
+    }
+
+    NotifyMsg shutterMsg;
+    ShutterMsg sm;
+    sm.frameNumber = inf.req.frameNumber;
+    sm.timestamp = tsNs;
+    shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
+    mCallback->notify({shutterMsg});
+
+    CaptureResult res;
+    res.frameNumber = inf.req.frameNumber;
+    res.inputBuffer.streamId = -1;
+    res.partialResult = 1;
+    StreamBuffer outBuf;
+    outBuf.streamId = pb.streamId;
+    outBuf.bufferId = pb.bufferId;
+    outBuf.status = BufferStatus::OK;
+    res.outputBuffers.push_back(std::move(outBuf));
+
+    const uint8_t flashState =
+            mTorchActive ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;
+    std::vector<uint8_t> resMeta = buildResultMetadata(inf.req.settings, tsNs, flashState);
+    {
+        std::lock_guard<std::mutex> rl(mResultQueueLock);
+        if (!resMeta.empty() &&
+            mResultQueue->write(reinterpret_cast<const int8_t*>(resMeta.data()), resMeta.size())) {
+            res.fmqResultSize = static_cast<int64_t>(resMeta.size());
+        } else {
+            res.fmqResultSize = 0;
+            res.result.metadata = std::move(resMeta);
+        }
+        std::vector<CaptureResult> results;
+        results.push_back(std::move(res));
+        mCallback->processCaptureResult(results);
+    }
+}
+
+void CameraSession::drainDmabufInFlight(std::deque<InFlightDmabuf>& inFlight) {
+    while (!inFlight.empty()) {
+        mCamera.ensureMinDmabufQueued();
+        int64_t tsNs = 0;
+        int slot = mCamera.dequeueDmabuf(&tsNs, 1500);
+        if (slot < 0) {
+            while (!inFlight.empty()) {
+                failRequest(inFlight.front().req);
+                inFlight.pop_front();
+            }
+            return;
+        }
+        if (slot < Imx230Camera::kNumScratchDmabufs) continue;
+        if (slot == inFlight.front().slot) {
+            completeDmabufReq(inFlight.front(), tsNs);
+            inFlight.pop_front();
+        } else {
+            // Find matching slot if out-of-order (should not happen on FIFO VFE queue)
+            for (auto it = inFlight.begin(); it != inFlight.end(); ++it) {
+                if (it->slot == slot) {
+                    completeDmabufReq(*it, tsNs);
+                    inFlight.erase(it);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 void CameraSession::workerLoop() {
+    std::deque<InFlightDmabuf> inFlight;
     for (;;) {
+        // 1. Pipeline up to 3 compatible zero-copy DMABUF preview requests straight into VFE 4.6
+        // (Ping + Pong + 1 pending so VFE never drops a frame at 31.71 fps sensor rate).
+        if (mCamera.isDmabuf()) {
+            while (inFlight.size() < 3) {
+                PendingRequest cand;
+                bool haveCand = false;
+                bool stopping = false;
+                {
+                    std::unique_lock<std::mutex> ql(mQueueLock);
+                    if (inFlight.empty()) {
+                        mQueueCv.wait(ql, [this] { return mWorkerStop || !mPending.empty(); });
+                    } else if (inFlight.size() == 1 && mPending.empty() && !mFlushing &&
+                               !mWorkerStop) {
+                        // Brief 2 ms wait so Aperture's next preview request fills the 2nd ping-pong slot.
+                        mQueueCv.wait_for(ql, std::chrono::milliseconds(2),
+                                          [this] { return mWorkerStop || mFlushing || !mPending.empty(); });
+                    }
+                    stopping = mFlushing || mWorkerStop;
+                    if (!stopping && !mPending.empty()) {
+                        int pidx = -1;
+                        if (isDmabufPreviewReq(mPending.front(), &pidx)) {
+                            cand = std::move(mPending.front());
+                            mPending.pop_front();
+                            haveCand = true;
+                        }
+                    }
+                }
+                if (stopping || !haveCand) break;
+
+                auto& pb = cand.buffers[0];
+                if (pb.acquireFence >= 0) {
+                    sync_wait(pb.acquireFence, 1000);
+                    mImporter.closeFence(pb.acquireFence);
+                    pb.acquireFence = -1;
+                }
+                if (!verifyDmabufLayout(pb.handle, Imx230Camera::kPixW, Imx230Camera::kPixH)) {
+                    drainDmabufInFlight(inFlight);
+                    mCamera.switchDmabufToMmap();
+                    processOne(cand);
+                    break;
+                }
+                updateFlashFromSettings(cand.settings);
+                int slot = mCamera.queueDmabuf(pb.bufferId, pb.handle->data[0]);
+                if (slot < 0) {
+                    drainDmabufInFlight(inFlight);
+                    mCamera.switchDmabufToMmap();
+                    processOne(cand);
+                    break;
+                }
+                InFlightDmabuf inf;
+                inf.req = std::move(cand);
+                inf.slot = slot;
+                inf.previewIdx = 0;
+                inFlight.push_back(std::move(inf));
+                {
+                    std::lock_guard<std::mutex> ql(mQueueLock);
+                    mInFlightDmabuf = inFlight.size();
+                }
+            }
+
+            if (!inFlight.empty()) {
+                mCamera.ensureMinDmabufQueued();
+                int64_t tsNs = 0;
+                int slot = mCamera.dequeueDmabuf(&tsNs, 2500);
+                if (slot < 0) {
+                    LOG(ERROR) << "dequeueDmabuf failed; failing in-flight preview";
+                    while (!inFlight.empty()) {
+                        failRequest(inFlight.front().req);
+                        inFlight.pop_front();
+                    }
+                } else if (slot >= Imx230Camera::kNumScratchDmabufs) {
+                    if (slot == inFlight.front().slot) {
+                        completeDmabufReq(inFlight.front(), tsNs);
+                        inFlight.pop_front();
+                    } else {
+                        for (auto it = inFlight.begin(); it != inFlight.end(); ++it) {
+                            if (it->slot == slot) {
+                                completeDmabufReq(*it, tsNs);
+                                inFlight.erase(it);
+                                break;
+                            }
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> ql(mQueueLock);
+                    mInFlightDmabuf = inFlight.size();
+                }
+                // Check if next queued request is non-DMABUF (e.g. 20 MP capture or zoom) or flushing.
+                bool needNonDmabuf = false;
+                {
+                    std::lock_guard<std::mutex> ql(mQueueLock);
+                    if (mFlushing || mWorkerStop) {
+                        needNonDmabuf = true;
+                    } else if (!mPending.empty()) {
+                        int pidx = -1;
+                        if (!isDmabufPreviewReq(mPending.front(), &pidx)) {
+                            needNonDmabuf = true;
+                        }
+                    }
+                }
+                if (!needNonDmabuf) continue;
+                drainDmabufInFlight(inFlight);
+                {
+                    std::lock_guard<std::mutex> ql(mQueueLock);
+                    mInFlightDmabuf = inFlight.size();
+                }
+            }
+        }
+
         PendingRequest req;
         bool shouldFail = false;
         {
@@ -646,70 +940,7 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
 
 void CameraSession::processOne(PendingRequest& req) {
     // Handle flash/torch requested by the capture request (including precapture flash).
-    const uint8_t flashMode = getU8Setting(req.settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
-    const uint8_t aeMode = getU8Setting(req.settings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
-    const uint8_t precap = getU8Setting(req.settings, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
-                                        ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
-    const bool wantTorch =
-            (flashMode == ANDROID_FLASH_MODE_TORCH || flashMode == ANDROID_FLASH_MODE_SINGLE ||
-             (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH &&
-              precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START));
-    if (wantTorch != mTorchActive) {
-        mProvider->setFlashHardware(wantTorch);
-        mTorchActive = wantTorch;
-    }
-
-    const uint8_t* raw = nullptr;
-    size_t rawBytes = 0;
-    int64_t tsNs = 0;
-    int bufIdx = mCamera.acquireFrame(&raw, &rawBytes, &tsNs, 2500);
-    if (bufIdx < 0 || !raw) {
-        LOG(ERROR) << "acquireFrame failed on frame " << req.frameNumber;
-        failRequest(req);
-        return;
-    }
-
-    // Update AE, AWB, and ROHM BU242xx AF/OIS from the live raw frame.
-    const int32_t aeComp = getI32Setting(req.settings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
-    const bool aeLock = (getU8Setting(req.settings, ANDROID_CONTROL_AE_LOCK,
-                                      ANDROID_CONTROL_AE_LOCK_OFF) == ANDROID_CONTROL_AE_LOCK_ON);
-    const bool awbLock = (getU8Setting(req.settings, ANDROID_CONTROL_AWB_LOCK,
-                                       ANDROID_CONTROL_AWB_LOCK_OFF) == ANDROID_CONTROL_AWB_LOCK_ON);
-    const MeteringRegion aeReg = getMeteringRegion(req.settings, ANDROID_CONTROL_AE_REGIONS);
-    const uint8_t afMode = getU8Setting(req.settings, ANDROID_CONTROL_AF_MODE,
-                                        ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-    const uint8_t afTrigger = getU8Setting(req.settings, ANDROID_CONTROL_AF_TRIGGER,
-                                           ANDROID_CONTROL_AF_TRIGGER_IDLE);
-    const float focusDist = getFloatSetting(req.settings, ANDROID_LENS_FOCUS_DISTANCE, 0.0f);
-    const MeteringRegion afReg = getMeteringRegion(req.settings, ANDROID_CONTROL_AF_REGIONS);
-    const bool oisOn =
-            (getU8Setting(req.settings, ANDROID_LENS_OPTICAL_STABILIZATION_MODE,
-                          ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON) ==
-             ANDROID_LENS_OPTICAL_STABILIZATION_MODE_ON);
-    int32_t minFps = 10;
-    if (!req.settings.empty()) {
-        const camera_metadata_t* rm =
-                reinterpret_cast<const camera_metadata_t*>(req.settings.data());
-        camera_metadata_ro_entry_t fe {};
-        if (find_camera_metadata_ro_entry(rm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
-            fe.count >= 2) {
-            minFps = fe.data.i32[0];
-        }
-    }
-    mCamera.update3A(raw, rawBytes, aeComp, aeLock, awbLock, precap, aeReg, afMode, afTrigger,
-                     focusDist, afReg, oisOn, minFps);
-
-    // Send SHUTTER notify first (required by Camera3 spec).
-    NotifyMsg shutterMsg;
-    ShutterMsg sm;
-    sm.frameNumber = req.frameNumber;
-    sm.timestamp = tsNs;
-    shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
-    mCallback->notify({shutterMsg});
-
-    const uint8_t jpegQuality = getU8Setting(req.settings, ANDROID_JPEG_QUALITY, 95);
-    const int32_t jpegOrient = getI32Setting(req.settings, ANDROID_JPEG_ORIENTATION, 0);
-    const CropRect activeCrop = getCropRegion(req.settings);
+    updateFlashFromSettings(req.settings);
 
     // Check whether any requested BLOB stream needs native 20 MP (5344x4016) capture.
     const int previewSrcW = mCamera.isHwIsp() ? mCamera.pixWidth() : Imx230Camera::kRawW;
@@ -727,10 +958,23 @@ void CameraSession::processOne(PendingRequest& req) {
         }
     }
 
+    // If running in DMABUF mode and this is NOT a 20 MP capture (e.g. digital zoom or video snapshot),
+    // switch smoothly to MMAP so arbitrary crop/resize works cleanly.
+    if (mCamera.isDmabuf() && !needFull20MP) {
+        mCamera.switchDmabufToMmap();
+    }
+
+    const uint8_t* raw = nullptr;
+    size_t rawBytes = 0;
+    int64_t tsNs = 0;
+    int bufIdx = -1;
     std::vector<uint8_t> fullResRaw;
     bool releasedEarly = false;
-    if (needFull20MP) {
-        // Fill any YCbCr preview buffer from the already-acquired preview frame first.
+
+    if (mCamera.isDmabuf() && needFull20MP) {
+        // Zero-copy DMABUF path for a 20 MP still capture: fill any accompanying 1280x960 preview
+        // buffer directly via VFE DMABUF first, finish any active CDAF sweep on scratch buffers,
+        // then switch to native 20 MP RDI0.
         for (auto& pb : req.buffers) {
             Stream stream {};
             {
@@ -744,36 +988,117 @@ void CameraSession::processOne(PendingRequest& req) {
                 mImporter.closeFence(pb.acquireFence);
                 pb.acquireFence = -1;
             }
-            if (stream.width > 0 && stream.height > 0 && pb.handle) {
-                ::android::Rect rect(stream.width, stream.height);
-                const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
-                android_ycbcr ycbcr = mImporter.lockYCbCr(pb.handle, cpuWrite, rect);
-                if (ycbcr.y && ycbcr.cb && ycbcr.cr) {
-                    mCamera.renderToYCbCr(raw, ycbcr, stream.width, stream.height, activeCrop);
-                    int rf = mImporter.unlock(pb.handle);
-                    if (rf >= 0) mImporter.closeFence(rf);
+            if (pb.handle && pb.handle->numFds >= 1 && pb.handle->data[0] >= 0 &&
+                stream.width == Imx230Camera::kPixW && stream.height == Imx230Camera::kPixH &&
+                verifyDmabufLayout(pb.handle, stream.width, stream.height)) {
+                int slot = mCamera.queueDmabuf(pb.bufferId, pb.handle->data[0]);
+                if (slot >= 0) {
+                    mCamera.ensureMinDmabufQueued();
+                    for (int tries = 0; tries < 6; tries++) {
+                        int dq = mCamera.dequeueDmabuf(&tsNs, 1500);
+                        if (dq < 0) break;
+                        if (dq == slot) break;
+                    }
                 }
             }
         }
-        mCamera.releaseFrame(bufIdx);
+        if (tsNs == 0) {
+            mCamera.ensureMinDmabufQueued();
+            mCamera.dequeueDmabuf(&tsNs, 1000);
+        }
         releasedEarly = true;
 
-        // If BU242xx CDAF is mid-sweep, finish locking (up to ~0.8 s) before switching to 20 MP.
+        // Send SHUTTER notify immediately.
+        NotifyMsg shutterMsg;
+        ShutterMsg sm;
+        sm.frameNumber = req.frameNumber;
+        sm.timestamp = tsNs;
+        shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
+        mCallback->notify({shutterMsg});
+
+        // Finish active BU242xx CDAF sweep using scratch DMABUF pointers before 20 MP switch.
         for (int waitF = 0; waitF < 25 && mCamera.isAfScanning(); waitF++) {
-            const uint8_t* wf = nullptr;
-            size_t wb = 0;
+            mCamera.ensureMinDmabufQueued();
             int64_t wts = 0;
-            int widx = mCamera.acquireFrame(&wf, &wb, &wts, 100);
-            if (widx < 0 || !wf) break;
-            mCamera.update3A(wf, wb, aeComp, aeLock, awbLock, precap, aeReg, afMode,
-                             ANDROID_CONTROL_AF_TRIGGER_IDLE, focusDist, afReg, oisOn, minFps);
-            mCamera.releaseFrame(widx);
+            int dq = mCamera.dequeueDmabuf(&wts, 100);
+            if (dq < 0) break;
+            const uint8_t* sp = mCamera.scratchDmabufPtr(dq);
+            if (sp) {
+                run3AFromBuffer(sp,
+                                static_cast<size_t>(Imx230Camera::kPixW) * Imx230Camera::kPixH * 3 / 2,
+                                req.settings);
+            }
         }
 
         if (!mCamera.captureFullResFrame(fullResRaw)) {
-            LOG(WARNING) << "20 MP switch failed; falling back to next preview frame";
+            LOG(WARNING) << "20 MP switch failed in DMABUF mode";
+        }
+    } else {
+        bufIdx = mCamera.acquireFrame(&raw, &rawBytes, &tsNs, 2500);
+        if (bufIdx < 0 || !raw) {
+            LOG(ERROR) << "acquireFrame failed on frame " << req.frameNumber;
+            failRequest(req);
+            return;
+        }
+
+        run3AFromBuffer(raw, rawBytes, req.settings);
+
+        // Send SHUTTER notify first (required by Camera3 spec).
+        NotifyMsg shutterMsg;
+        ShutterMsg sm;
+        sm.frameNumber = req.frameNumber;
+        sm.timestamp = tsNs;
+        shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
+        mCallback->notify({shutterMsg});
+
+        const CropRect activeCrop = getCropRegion(req.settings);
+        if (needFull20MP) {
+            for (auto& pb : req.buffers) {
+                Stream stream {};
+                {
+                    std::lock_guard<std::mutex> l(mLock);
+                    auto it = mStreams.find(pb.streamId);
+                    if (it != mStreams.end()) stream = it->second;
+                }
+                if (stream.format == PixelFormat::BLOB) continue;
+                if (pb.acquireFence >= 0) {
+                    sync_wait(pb.acquireFence, 1000);
+                    mImporter.closeFence(pb.acquireFence);
+                    pb.acquireFence = -1;
+                }
+                if (stream.width > 0 && stream.height > 0 && pb.handle) {
+                    ::android::Rect rect(stream.width, stream.height);
+                    const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
+                    android_ycbcr ycbcr = mImporter.lockYCbCr(pb.handle, cpuWrite, rect);
+                    if (ycbcr.y && ycbcr.cb && ycbcr.cr) {
+                        mCamera.renderToYCbCr(raw, ycbcr, stream.width, stream.height, activeCrop);
+                        int rf = mImporter.unlock(pb.handle);
+                        if (rf >= 0) mImporter.closeFence(rf);
+                    }
+                }
+            }
+            mCamera.releaseFrame(bufIdx);
+            releasedEarly = true;
+
+            for (int waitF = 0; waitF < 25 && mCamera.isAfScanning(); waitF++) {
+                const uint8_t* wf = nullptr;
+                size_t wb = 0;
+                int64_t wts = 0;
+                int widx = mCamera.acquireFrame(&wf, &wb, &wts, 100);
+                if (widx < 0 || !wf) break;
+                run3AFromBuffer(wf, wb, req.settings);
+                mCamera.releaseFrame(widx);
+            }
+
+            if (!mCamera.captureFullResFrame(fullResRaw)) {
+                LOG(WARNING) << "20 MP switch failed; falling back to next preview frame";
+            }
         }
     }
+
+    const uint8_t jpegQuality = getU8Setting(req.settings, ANDROID_JPEG_QUALITY, 95);
+    const int32_t jpegOrient = getI32Setting(req.settings, ANDROID_JPEG_ORIENTATION, 0);
+    const CropRect activeCrop = getCropRegion(req.settings);
 
     CaptureResult res;
     res.frameNumber = req.frameNumber;

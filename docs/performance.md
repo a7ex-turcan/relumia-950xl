@@ -1,6 +1,6 @@
 # Android performance on the 950 XL
 
-Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **23 Dec 2026** (LineageOS `super` `3befe5ef…`, Android kernel `#41`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
+Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **24 Dec 2026** (LineageOS `super` `0e9d1a54…`, Android kernel `#60`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
 
 Every figure below is *Live*, measured on this phone. The full data, with the exact commands, is in [log.md](log.md) under the date given. Related issues: [#9](https://github.com/a7ex-turcan/relumia-950xl/issues/9) (display and GPU), [#19](https://github.com/a7ex-turcan/relumia-950xl/issues/19) (CPU clocks and thermal), [#37](https://github.com/a7ex-turcan/relumia-950xl/issues/37) (battery undervoltage), [#41](https://github.com/a7ex-turcan/relumia-950xl/issues/41) (bus clocks), [#42](https://github.com/a7ex-turcan/relumia-950xl/issues/42) (video decode).
 
@@ -15,7 +15,9 @@ Every figure below is *Live*, measured on this phone. The full data, with the ex
 
 ## Current numbers
 
-Latest verification on **kernel `#41` + `super` `3befe5ef…` (23 Dec 2026, native 1440×2560, `0` client composition frames, `0` `pp done` timeouts across 1,952 frames):** Settings **59.1 fps** (`p50=12 ms`, `-163 mA` mean on 1200 mA USB), Notification shade **53.3 fps** (`201/228` frames at 16 ms), Recents **59.3 fps** (`p50=13 ms`).
+Latest verification on **kernel `#60` + `super` `0e9d1a54…` (24 Dec 2026, native 1440×2560, `0` `pp done` timeouts across all 4 scenarios, W10M-interpolated CPR open-loop OPPs + `rt_uclamp=256`/`sugov=4000 us`):** Settings **60.0 fps** (`p50=9 ms`, **`+135 mA` net charging** on 1200 mA USB vs `-163 mA` on `#41`), App drawer **58.1 fps** (`+254 mA`, `0` client composition), Notification shade **55.4 fps** (`208/228` frames at 16 ms, `p50/p90/p99 21 / 48 / 69 ms`, `+130 mA`, `0` client composition), Recents **58.0 fps** (`0` client composition).
+
+Previous reference on **kernel `#41` + `super` `3befe5ef…` (23 Dec 2026, native 1440×2560, `0` client composition frames, `0` `pp done` timeouts across 1,952 frames):** Settings **59.1 fps** (`p50=12 ms`, `-163 mA` mean on 1200 mA USB), Notification shade **53.3 fps** (`201/228` frames at 16 ms), Recents **59.3 fps** (`p50=13 ms`).
 
 Kernel #23 (`da6764dd…`) + `super` `3f97e380…` (21 Dec 2026), on the PC's USB port, switched live via **Settings → Display → Screen resolution** (`usesDeviceComposition=true`, `clientCompositionFrames=0` in both modes).
 
@@ -77,8 +79,11 @@ Rules that keep the numbers comparable:
 | USAP pre-forked Zygote pool | `device.mk`: `dalvik.vm.usap_pool_enabled=true` | Pre-forks Zygote workers for faster cold app launches | 21 Dec |
 | Mesa damage region | `android/patches/external/mesa/0001` (`debug.mesa.fd.damage=0` turns it off) | Works (skips reloading tiles), but no measurable fps or current change; left on | 17 Dec 19:42, 22:02 |
 | zram, no swap read-ahead | `persist.sys.zram_enabled=1`, `vm.page-cluster 0` (from the Lumia 830) | Memory pressure, not fps; not measured | 18 Dec |
-| Hardware video decode & encode (Venus, #42) | `qcom-venus` (`0600`–`0604`) + `v4l2_codec2` (`0001`–`0003`) | 1080p60 H.264/HEVC & 720p30 VP8 decode at `0.0 %` `media.swcodec` CPU (vs 230–364 % SW); H.264 encode for screenrecord & camera video | 21–22 Dec |
+| Hardware video decode & encode (Venus, #42) | `qcom-venus` (`0600`–`0604`) + `v4l2_codec2` (`0001`–`0004`) | 1080p60 H.264/HEVC & 720p30 VP8 decode at `0.0 %` video SW CPU (vs 230–364 % SW); patch `0004` eliminates `4096×4096` `HW is overloaded` (`510 MHz` turbo slam) and cuts input CMA `64 → 16 MiB`; H.264 encode for screenrecord & camera video | 21–24 Dec |
 | MSM8994 interconnect scaling (#41) | `qnoc-msm8994` (`0700`–`0702`), `cityman-icc.dtsi` | Scales 6 NoCs via SMD-RPM (`mmss_mmssnoc_axi_clk` `300 → 75 MHz`); saves **~130–141 mA** (~550–570 mW) at idle | 22 Dec |
+| QFPROM CPR open-loop voltages + W10M per-frequency interpolation (#19) | `tools/linux/patches/0049`, `cityman-{cpufreq,thermal}.dtsi` | Applies per-chip QFPROM CPR fuses + W10M `QCpep8994.sys` `0x4899e4` linear MHz interpolation (`A53 890..1080 mV`, `A57 830..1125 mV`, retaining `+25..35 mV` open-loop margin); saves `-48..-57 mA` at mid-OPPs, raises heavy-load `VBAT` min by `+245 mV`, and keeps 60 s 8-core `dvfs-torture` below thermal stop (`tmax=88 °C`) | 24 Dec |
+| RT uclamp & schedutil rate-limit tuning | `init.cityman.rc`: `sched_util_clamp_min_rt_default=256`, `schedutil/rate_limit_us=4000` | Eliminates `sugov:0` `12.9 %` RT churn, cuts A53/A57 frequency transitions `2.3×` / `3.7–4.8×`, and saves `-83 mA` settled idle A/B | 24 Dec |
+| Zero-copy DMABUF Camera viewfinder + pure-NEON 20 MP stills (#16) | `android/device/microsoft/cityman/camera/{Imx230Camera,CameraSession}.{h,cpp}` | Imports SurfaceFlinger gralloc NV12 buffers directly into VFE 4.6 PIX (`V4L2_MEMORY_DMABUF`, depth 3): exact `31.71 fps` at `0.00 ms` copy/isp, cutting `camera.provider` CPU `46.8 % → 7.3–8.0 %` (`~6×`); pure-NEON `vqtbl1`/`vqrdmulhq` + 4-thread demosaic cuts 20 MP JPEG capture `2.70 s → 1.42–1.50 s` | 24 Dec |
 | A57s capped at 1536 MHz | `vendor.prop`: `debug.cityman.a57_max=1536000` | Keeps the old battery out of undervoltage resets (#37); costs the UI nothing measurable (see below) | 17 Dec 21:52 |
 
 For switching between 1440p and 1080p, see the next section.

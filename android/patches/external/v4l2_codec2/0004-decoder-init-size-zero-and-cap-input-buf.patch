@@ -1,0 +1,31 @@
+From: relumia-950xl
+Subject: [PATCH 0004] v4l2_codec2: pass 0x0 initial input size and cap MMAP input buffer to 2 MiB
+
+V4L2Decoder::setupInputFormat() calls mInputQueue->setFormat() with a
+default-constructed ui::Size() whose width and height are -1 (INVALID_SIZE).
+buildV4L2Format() copies -1 into v4l2_pix_format_mplane.width/height as
+uint32_t (0xffffffff), which qcom-venus clamps to 4096x4096. When
+mInputQueue->streamon() runs before SOURCE_CHANGE, Venus computes a load of
+1,966,080 MB/s (> 1,281,600 max), logs "HW is overloaded", and slams
+vcodec0_clk_src to 510 MHz / VDDCX turbo on every playback start.
+
+Also cap non-secure MMAP inputBufferSize to 2 MiB (instead of 16 MiB clamped
+to 8 MiB by Venus), reducing contiguous DMA allocation from 64 MiB (8x8 MiB)
+to 16 MiB (8x2 MiB) per decoder instance while remaining ample for 4K frames.
+---
+--- a/v4l2/V4L2Decoder.cpp
++++ b/v4l2/V4L2Decoder.cpp
+@@ -234,8 +234,11 @@ bool V4L2Decoder::setupInputFormat(const uint32_t inputPixelFormat, const size_t
+         return false;
+     }
+ 
+-    // Setup the input format.
+-    auto format = mInputQueue->setFormat(inputPixelFormat, ui::Size(), inputBufferSize, 0);
++    // Setup the input format with 0x0 (clamped to min resolution until SOURCE_CHANGE)
++    // instead of ui::Size() (-1x-1 -> 0xffffffff -> 4096x4096 overload on qcom-venus).
++    const size_t cappedInputSize =
++            mIsSecure ? inputBufferSize : std::min<size_t>(inputBufferSize, 2 * 1024 * 1024);
++    auto format = mInputQueue->setFormat(inputPixelFormat, ui::Size(0, 0), cappedInputSize, 0);
+     if (!format) {
+         ALOGE("Failed to call IOCTL to set input format.");
+         return false;
