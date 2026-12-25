@@ -85,6 +85,7 @@ class CameraSession : public BnCameraDeviceSession {
         std::vector<uint8_t> settings;
         std::vector<PendingBuffer> buffers;
         bool dmabufEligible = false;
+        int dmabufIdx = -1;
     };
 
     struct InFlightDmabuf {
@@ -96,10 +97,10 @@ class CameraSession : public BnCameraDeviceSession {
     void workerLoop();
     void processOne(PendingRequest& req);
     bool isDmabufPreviewReq(const PendingRequest& req, int* outPreviewIdx) const;
-    bool verifyDmabufLayout(buffer_handle_t handle, int w, int h);
+    bool verifyDmabufLayout(int32_t streamId, buffer_handle_t handle, int w, int h);
     void completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs);
     void drainDmabufInFlight(std::deque<InFlightDmabuf>& inFlight);
-    void updateFlashFromSettings(const std::vector<uint8_t>& settings);
+    void updateFlashFromSettings(const std::vector<uint8_t>& settings, bool isStillCapture = false);
     void run3AFromBuffer(const uint8_t* frame, size_t bytes,
                          const std::vector<uint8_t>& settings);
     void failRequest(PendingRequest& req);
@@ -124,8 +125,11 @@ class CameraSession : public BnCameraDeviceSession {
     std::unordered_map<int32_t, std::unordered_map<int64_t, buffer_handle_t>> mBufferCache;
     std::vector<uint8_t> mLastSettings;
     bool mTorchActive = false;
+    bool mFlashArmedForStill = false;
+    int mFlashArmedFrames = 0;
     bool mDmabufLayoutChecked = false;
     bool mDmabufLayoutOk = false;
+    int32_t mDmabufCheckedStreamId = -1;
 
     // Worker queue
     std::mutex mQueueLock;

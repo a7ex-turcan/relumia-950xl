@@ -424,7 +424,25 @@ combines:
  static const struct camss_subdev_resources csiphy_res_8x96[] = {
  	/* CSIPHY0 */
  	{
-@@ -2236,6 +2432,7 @@
+@@ -1643,6 +1843,8 @@
+ static int vfe_parent_dev_ops_get(struct camss *camss, int id)
+ {
+ 	int ret = -EINVAL;
++	if (camss->res->version == CAMSS_8x94 && id >= camss->res->vfe_num)
++		id %= camss->res->vfe_num;
+ 
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+@@ -1655,6 +1857,8 @@
+ 
+ static int vfe_parent_dev_ops_put(struct camss *camss, int id)
+ {
++	if (camss->res->version == CAMSS_8x94 && id >= camss->res->vfe_num)
++		id %= camss->res->vfe_num;
+ 	if (id < camss->res->vfe_num) {
+ 		struct vfe_device *vfe = &camss->vfe[id];
+ 
+@@ -2236,6 +2436,7 @@
  		return -ENOMEM;
  
  	if (camss->res->version == CAMSS_8x16 ||

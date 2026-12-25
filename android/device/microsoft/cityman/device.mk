@@ -96,6 +96,12 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml
 
+# Windows Hello 850 nm NIR Iris Biometric HAL: AIDL IFace V5 backed by Siiri (0x0861) + eye-safe PMI8994 IR LED
+PRODUCT_PACKAGES += \
+    android.hardware.biometrics.face-service.cityman
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.biometrics.face.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.biometrics.face.xml
+
 # NFC (#15): NXP's pn8x HAL for the PN547 behind an AIDL service (nfc/Nfc.h), on /dev/pn54x
 # (the pn54x_i2c module); reader mode, host card emulation and MIFARE Classic
 PRODUCT_PACKAGES += \

@@ -48,7 +48,7 @@ class Imx230Camera {
     static constexpr int kPixH = 960;
     static constexpr int kNumBufs = 4;
     static constexpr int kNumScratchDmabufs = 2;
-    static constexpr int kMaxDmabufSlots = 10;  // 0..1 = internal scratch, 2..9 = Camera3 preview buffers
+    static constexpr int kMaxDmabufSlots = 14;  // 0..1 = internal scratch, 2..13 = Camera3 buffers
 
     // ROHM BU242xx 12-bit focus DAC range (verified from live IMX230 factory NVM via W10M
     // cam_drv_calculate_af_details: rest=630, far_end/infinity=900, macro=1161, near_end=1457).

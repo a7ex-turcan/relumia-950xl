@@ -72,13 +72,17 @@ log "governor up: battery limits $(($(cat $P/constant_charge_current_max) / 1000
 	"$(($(cat $P/constant_charge_voltage_max) / 1000)) mV; $(cat $REGS)"
 HOT=0; n=0
 while :; do
-	t=$(cat $P/temp); v=$(cat $P/voltage_now); h=$(cat $P/health)
-	on=$(cat $U/online); type=$(sed -n 's/.*\[\(.*\)\].*/\1/p' $U/usb_type)
+	read -r t < $P/temp 2>/dev/null || t=
+	read -r v < $P/voltage_now 2>/dev/null || v=
+	read -r h < $P/health 2>/dev/null || h=
+	read -r on < $U/online 2>/dev/null || on=
+	read -r utype < $U/usb_type 2>/dev/null || utype=
+	type=${utype#*[}; type=${type%]*}
 	{ [ -z "$t" ] || [ -z "$v" ] || [ -z "$h" ] || [ -z "$on" ]; } && give_up "a reading failed"
 	[ "$v" -gt 4400000 ] && give_up "battery $((v / 1000)) mV > 4400"
-	r=$(cat $REGS)
-	fc=$(echo "$r" | sed -n 's/.*FCC_CFG \(..\).*/\1/p')
-	fv=$(echo "$r" | sed -n 's/.*FV_CFG \(..\).*/\1/p')
+	read -r r < $REGS 2>/dev/null || r=
+	case "$r" in *"FCC_CFG "*) fc=${r#*FCC_CFG }; fc=${fc%% *} ;; *) fc= ;; esac
+	case "$r" in *"FV_CFG "*) fv=${r#*FV_CFG }; fv=${fv%% *} ;; *) fv= ;; esac
 	case "$h" in
 	Good) ;;
 	Warm|Cool) [ $HOT = 0 ] && log "health $h, $t dC: backing off"; HOT=1 ;;
@@ -128,7 +132,7 @@ while :; do
 	[ $HOT = 1 ] && { want=500; why="hot"; }
 	# IL_CFG's code (bits 4:0) against the limit set: something else rewriting it is logged and
 	# undone (#51 asks what moved the input limit in Android)
-	c=$(echo "$r" | sed -n 's/.*IL_CFG \(..\).*/\1/p')
+	case "$r" in *"IL_CFG "*) c=${r#*IL_CFG }; c=${c%% *} ;; *) c= ;; esac
 	case "$LIM" in 500) e=4 ;; 900) e=9 ;; 1200) e=13 ;; *) e= ;; esac
 	if [ -n "$e" ] && [ -n "$c" ] && [ $((16#$c & 31)) != "$e" ]; then
 		log "IL_CFG is $c, not code $e ($LIM mA): $r"; LIM=0

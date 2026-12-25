@@ -8,6 +8,9 @@
 # the rear flash's torch (#17, kernel patch 0300) and rear 20 MP IMX230 CAMSS (#16)
 # /dev/video* is shared by Qualcomm Venus (c2-service-v4l2, user media) and CAMSS (group camera)
 /sys/class/leds/white:torch  brightness  0664  cameraserver  camera
+/sys/class/leds/ir:iris      brightness  0664  system        system
+/sys/class/leds/blue:indicator brightness 0664 system        system
+/sys/class/leds/red:indicator  brightness 0664 system        system
 /dev/media*                  0660  cameraserver  camera
 /dev/video*                  0660  media         camera
 /dev/v4l-subdev*             0660  cameraserver  camera

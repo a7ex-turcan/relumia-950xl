@@ -310,6 +310,7 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
     mLastSettings.clear();
     mDmabufLayoutChecked = false;
     mDmabufLayoutOk = false;
+    mDmabufCheckedStreamId = -1;
 
     out->resize(cfg.streams.size());
     int bestYuvW = 0, bestYuvH = 0;
@@ -457,18 +458,35 @@ ndk::ScopedAStatus CameraSession::processCaptureRequest(
             preq.buffers.push_back(pb);
         }
 
-        if (preq.buffers.size() == 1) {
-            const auto& pb = preq.buffers[0];
+        bool hasBlob = false;
+        int bestDmabufIdx = -1;
+        bool bestIsEncoder = false;
+        const int pixW = mCamera.pixWidth();
+        const int pixH = mCamera.pixHeight();
+        for (size_t i = 0; i < preq.buffers.size(); i++) {
+            const auto& pb = preq.buffers[i];
             auto sit = mStreams.find(pb.streamId);
-            if (sit != mStreams.end() && sit->second.format != PixelFormat::BLOB &&
-                sit->second.width == Imx230Camera::kPixW &&
-                sit->second.height == Imx230Camera::kPixH && pb.handle &&
+            if (sit == mStreams.end()) continue;
+            if (sit->second.format == PixelFormat::BLOB) {
+                hasBlob = true;
+                break;
+            }
+            if (sit->second.width == pixW && sit->second.height == pixH && pb.handle &&
                 pb.handle->numFds >= 1 && pb.handle->data[0] >= 0) {
-                const CropRect cr = getCropRegion(preq.settings);
-                if (cr.x == 0 && cr.y == 0 && cr.w == Imx230Camera::kFullW &&
-                    cr.h == Imx230Camera::kFullH) {
-                    preq.dmabufEligible = true;
+                const bool isEnc = (static_cast<int64_t>(sit->second.usage) &
+                                    static_cast<int64_t>(BufferUsage::VIDEO_ENCODER)) != 0;
+                if (bestDmabufIdx < 0 || (isEnc && !bestIsEncoder)) {
+                    bestDmabufIdx = static_cast<int>(i);
+                    bestIsEncoder = isEnc;
                 }
+            }
+        }
+        if (!hasBlob && bestDmabufIdx >= 0) {
+            const CropRect cr = getCropRegion(preq.settings);
+            if (cr.x == 0 && cr.y == 0 && cr.w == Imx230Camera::kFullW &&
+                cr.h == Imx230Camera::kFullH) {
+                preq.dmabufEligible = true;
+                preq.dmabufIdx = bestDmabufIdx;
             }
         }
 
@@ -522,15 +540,32 @@ ndk::ScopedAStatus CameraSession::repeatingRequestEnd(int32_t, const std::vector
     return ndk::ScopedAStatus::ok();
 }
 
-void CameraSession::updateFlashFromSettings(const std::vector<uint8_t>& settings) {
+void CameraSession::updateFlashFromSettings(const std::vector<uint8_t>& settings,
+                                            bool isStillCapture) {
     const uint8_t flashMode = getU8Setting(settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
     const uint8_t aeMode = getU8Setting(settings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
     const uint8_t precap = getU8Setting(settings, ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER,
                                         ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+    const bool flashRequired =
+            (aeMode == ANDROID_CONTROL_AE_MODE_ON_ALWAYS_FLASH ||
+             (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH && mCamera.iso() >= 600));
+
+    if (precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL) {
+        mFlashArmedForStill = false;
+        mFlashArmedFrames = 0;
+    } else if (precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START && flashRequired) {
+        mFlashArmedForStill = true;
+        mFlashArmedFrames = 90;  // ~3 s timeout if app never submits still capture
+    } else if (isStillCapture && flashRequired) {
+        mFlashArmedForStill = true;
+        mFlashArmedFrames = 10;
+    } else if (mFlashArmedForStill && !isStillCapture) {
+        if (--mFlashArmedFrames <= 0) mFlashArmedForStill = false;
+    }
+
     const bool wantTorch =
             (flashMode == ANDROID_FLASH_MODE_TORCH || flashMode == ANDROID_FLASH_MODE_SINGLE ||
-             (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH &&
-              precap == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START));
+             mFlashArmedForStill);
     if (wantTorch != mTorchActive) {
         mProvider->setFlashHardware(wantTorch);
         mTorchActive = wantTorch;
@@ -571,14 +606,18 @@ void CameraSession::run3AFromBuffer(const uint8_t* frame, size_t bytes,
 }
 
 bool CameraSession::isDmabufPreviewReq(const PendingRequest& req, int* outPreviewIdx) const {
-    if (!mCamera.isDmabuf() || !req.dmabufEligible) return false;
-    if (outPreviewIdx) *outPreviewIdx = 0;
+    if (!mCamera.isDmabuf() || !req.dmabufEligible || req.dmabufIdx < 0 ||
+        req.dmabufIdx >= static_cast<int>(req.buffers.size())) {
+        return false;
+    }
+    if (outPreviewIdx) *outPreviewIdx = req.dmabufIdx;
     return true;
 }
 
-bool CameraSession::verifyDmabufLayout(buffer_handle_t handle, int w, int h) {
-    if (mDmabufLayoutChecked) return mDmabufLayoutOk;
+bool CameraSession::verifyDmabufLayout(int32_t streamId, buffer_handle_t handle, int w, int h) {
+    if (mDmabufLayoutChecked && mDmabufCheckedStreamId == streamId) return mDmabufLayoutOk;
     mDmabufLayoutChecked = true;
+    mDmabufCheckedStreamId = streamId;
     ::android::Rect rect(w, h);
     const uint64_t cpuRead = static_cast<uint64_t>(BufferUsage::CPU_READ_OFTEN);
     android_ycbcr ycbcr = mImporter.lockYCbCr(handle, cpuRead, rect);
@@ -591,7 +630,7 @@ bool CameraSession::verifyDmabufLayout(buffer_handle_t handle, int w, int h) {
                  ycbcr.cstride == static_cast<size_t>(w) && ycbcr.chroma_step == 2 &&
                  cbPtr == yPtr + static_cast<size_t>(w) * h && crPtr == cbPtr + 1);
         mDmabufLayoutOk = exactNv12;
-        LOG(INFO) << "gralloc 1280x960 layout check: yStride=" << ycbcr.ystride
+        LOG(INFO) << "gralloc " << w << "x" << h << " layout check: yStride=" << ycbcr.ystride
                   << " cStride=" << ycbcr.cstride << " cStep=" << ycbcr.chroma_step
                   << " uvOff=" << (cbPtr - yPtr) << " zeroCopy=" << (exactNv12 ? "YES" : "NO");
         int rf = mImporter.unlock(handle);
@@ -605,15 +644,57 @@ bool CameraSession::verifyDmabufLayout(buffer_handle_t handle, int w, int h) {
 void CameraSession::completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs) {
     const uint8_t afTrigger = getU8Setting(inf.req.settings, ANDROID_CONTROL_AF_TRIGGER,
                                            ANDROID_CONTROL_AF_TRIGGER_IDLE);
+    const int pixW = mCamera.pixWidth();
+    const int pixH = mCamera.pixHeight();
+    const bool hasSiblings = inf.req.buffers.size() > 1;
+    const bool need3A = mCamera.need3AUpdate(afTrigger);
     auto& pb = inf.req.buffers[inf.previewIdx];
-    if (mCamera.need3AUpdate(afTrigger) && pb.handle) {
-        ::android::Rect rect(Imx230Camera::kPixW, Imx230Camera::kPixH);
+
+    std::vector<BufferStatus> bufStatus(inf.req.buffers.size(), BufferStatus::ERROR);
+    bufStatus[inf.previewIdx] = BufferStatus::OK;
+
+    if ((need3A || hasSiblings) && pb.handle) {
+        ::android::Rect rect(pixW, pixH);
         const uint64_t cpuRead = static_cast<uint64_t>(BufferUsage::CPU_READ_OFTEN);
-        android_ycbcr ycbcr = mImporter.lockYCbCr(pb.handle, cpuRead, rect);
-        if (ycbcr.y) {
-            run3AFromBuffer(static_cast<const uint8_t*>(ycbcr.y),
-                            static_cast<size_t>(Imx230Camera::kPixW) * Imx230Camera::kPixH * 3 / 2,
-                            inf.req.settings);
+        android_ycbcr srcYcbcr = mImporter.lockYCbCr(pb.handle, cpuRead, rect);
+        if (srcYcbcr.y) {
+            const auto* nv12Src = static_cast<const uint8_t*>(srcYcbcr.y);
+            const size_t nv12Bytes = static_cast<size_t>(pixW) * pixH * 3 / 2;
+            if (need3A) {
+                run3AFromBuffer(nv12Src, nv12Bytes, inf.req.settings);
+            } else {
+                mCamera.noteSkipped3AFrame();
+            }
+            if (hasSiblings) {
+                const CropRect activeCrop = getCropRegion(inf.req.settings);
+                const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
+                for (size_t i = 0; i < inf.req.buffers.size(); i++) {
+                    if (static_cast<int>(i) == inf.previewIdx) continue;
+                    auto& sib = inf.req.buffers[i];
+                    if (sib.acquireFence >= 0) {
+                        sync_wait(sib.acquireFence, 1000);
+                        mImporter.closeFence(sib.acquireFence);
+                        sib.acquireFence = -1;
+                    }
+                    Stream stream {};
+                    {
+                        std::lock_guard<std::mutex> l(mLock);
+                        auto it = mStreams.find(sib.streamId);
+                        if (it != mStreams.end()) stream = it->second;
+                    }
+                    if (stream.width > 0 && stream.height > 0 && sib.handle) {
+                        ::android::Rect drect(stream.width, stream.height);
+                        android_ycbcr dst = mImporter.lockYCbCr(sib.handle, cpuWrite, drect);
+                        if (dst.y && dst.cb && dst.cr) {
+                            mCamera.renderToYCbCr(nv12Src, dst, stream.width, stream.height,
+                                                  activeCrop);
+                            int drf = mImporter.unlock(sib.handle);
+                            if (drf >= 0) mImporter.closeFence(drf);
+                            bufStatus[i] = BufferStatus::OK;
+                        }
+                    }
+                }
+            }
             int rf = mImporter.unlock(pb.handle);
             if (rf >= 0) mImporter.closeFence(rf);
         } else {
@@ -634,11 +715,13 @@ void CameraSession::completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs) {
     res.frameNumber = inf.req.frameNumber;
     res.inputBuffer.streamId = -1;
     res.partialResult = 1;
-    StreamBuffer outBuf;
-    outBuf.streamId = pb.streamId;
-    outBuf.bufferId = pb.bufferId;
-    outBuf.status = BufferStatus::OK;
-    res.outputBuffers.push_back(std::move(outBuf));
+    for (size_t i = 0; i < inf.req.buffers.size(); i++) {
+        StreamBuffer outBuf;
+        outBuf.streamId = inf.req.buffers[i].streamId;
+        outBuf.bufferId = inf.req.buffers[i].bufferId;
+        outBuf.status = bufStatus[i];
+        res.outputBuffers.push_back(std::move(outBuf));
+    }
 
     const uint8_t flashState =
             mTorchActive ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;
@@ -719,13 +802,15 @@ void CameraSession::workerLoop() {
                 }
                 if (stopping || !haveCand) break;
 
-                auto& pb = cand.buffers[0];
+                const int pidx = cand.dmabufIdx;
+                auto& pb = cand.buffers[pidx];
                 if (pb.acquireFence >= 0) {
                     sync_wait(pb.acquireFence, 1000);
                     mImporter.closeFence(pb.acquireFence);
                     pb.acquireFence = -1;
                 }
-                if (!verifyDmabufLayout(pb.handle, Imx230Camera::kPixW, Imx230Camera::kPixH)) {
+                if (!verifyDmabufLayout(pb.streamId, pb.handle, mCamera.pixWidth(),
+                                        mCamera.pixHeight())) {
                     drainDmabufInFlight(inFlight);
                     mCamera.switchDmabufToMmap();
                     processOne(cand);
@@ -742,7 +827,7 @@ void CameraSession::workerLoop() {
                 InFlightDmabuf inf;
                 inf.req = std::move(cand);
                 inf.slot = slot;
-                inf.previewIdx = 0;
+                inf.previewIdx = pidx;
                 inFlight.push_back(std::move(inf));
                 {
                     std::lock_guard<std::mutex> ql(mQueueLock);
@@ -864,9 +949,14 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const uint8_t aeMode = getU8Setting(reqSettings, ANDROID_CONTROL_AE_MODE, ANDROID_CONTROL_AE_MODE_ON);
     const uint8_t aeLock = getU8Setting(reqSettings, ANDROID_CONTROL_AE_LOCK, ANDROID_CONTROL_AE_LOCK_OFF);
     const int32_t aeComp = getI32Setting(reqSettings, ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, 0);
-    const uint8_t aeState = (aeLock == ANDROID_CONTROL_AE_LOCK_ON)
-                                    ? ANDROID_CONTROL_AE_STATE_LOCKED
-                                    : mCamera.aeState();
+    uint8_t aeState = (aeLock == ANDROID_CONTROL_AE_LOCK_ON)
+                              ? ANDROID_CONTROL_AE_STATE_LOCKED
+                              : mCamera.aeState();
+    if (aeLock != ANDROID_CONTROL_AE_LOCK_ON && !mTorchActive &&
+        aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH &&
+        aeState == ANDROID_CONTROL_AE_STATE_CONVERGED && mCamera.iso() >= 600) {
+        aeState = ANDROID_CONTROL_AE_STATE_FLASH_REQUIRED;
+    }
     const uint8_t afMode = getU8Setting(reqSettings, ANDROID_CONTROL_AF_MODE,
                                         ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
     const uint8_t afState = mCamera.afState();
@@ -939,24 +1029,29 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
 }
 
 void CameraSession::processOne(PendingRequest& req) {
-    // Handle flash/torch requested by the capture request (including precapture flash).
-    updateFlashFromSettings(req.settings);
-
     // Check whether any requested BLOB stream needs native 20 MP (5344x4016) capture.
     const int previewSrcW = mCamera.isHwIsp() ? mCamera.pixWidth() : Imx230Camera::kRawW;
     const int previewSrcH = mCamera.isHwIsp() ? mCamera.pixHeight() : Imx230Camera::kRawH;
+    bool hasBlobStream = false;
     bool needFull20MP = false;
     {
         std::lock_guard<std::mutex> l(mLock);
         for (const auto& pb : req.buffers) {
             auto it = mStreams.find(pb.streamId);
-            if (it != mStreams.end() && it->second.format == PixelFormat::BLOB &&
-                (it->second.width > previewSrcW || it->second.height > previewSrcH)) {
-                needFull20MP = true;
-                break;
+            if (it != mStreams.end() && it->second.format == PixelFormat::BLOB) {
+                hasBlobStream = true;
+                if (it->second.width > previewSrcW || it->second.height > previewSrcH) {
+                    needFull20MP = true;
+                }
             }
         }
     }
+
+    // Handle flash/torch requested by the capture request (including ALWAYS/AUTO flash still).
+    const bool wasTorchActive = mTorchActive;
+    updateFlashFromSettings(req.settings, hasBlobStream);
+    const bool flashJustFired = mTorchActive && !wasTorchActive && hasBlobStream;
+    const bool firedFlashThisStill = mTorchActive && hasBlobStream;
 
     // If running in DMABUF mode and this is NOT a 20 MP capture (e.g. digital zoom or video snapshot),
     // switch smoothly to MMAP so arbitrary crop/resize works cleanly.
@@ -990,7 +1085,7 @@ void CameraSession::processOne(PendingRequest& req) {
             }
             if (pb.handle && pb.handle->numFds >= 1 && pb.handle->data[0] >= 0 &&
                 stream.width == Imx230Camera::kPixW && stream.height == Imx230Camera::kPixH &&
-                verifyDmabufLayout(pb.handle, stream.width, stream.height)) {
+                verifyDmabufLayout(pb.streamId, pb.handle, stream.width, stream.height)) {
                 int slot = mCamera.queueDmabuf(pb.bufferId, pb.handle->data[0]);
                 if (slot >= 0) {
                     mCamera.ensureMinDmabufQueued();
@@ -1016,8 +1111,10 @@ void CameraSession::processOne(PendingRequest& req) {
         shutterMsg.set<NotifyMsg::Tag::shutter>(sm);
         mCallback->notify({shutterMsg});
 
-        // Finish active BU242xx CDAF sweep using scratch DMABUF pointers before 20 MP switch.
-        for (int waitF = 0; waitF < 25 && mCamera.isAfScanning(); waitF++) {
+        // Finish active BU242xx CDAF sweep or flash-lit AE settling on scratch DMABUFs before 20 MP.
+        const int settleTarget = flashJustFired ? 6 : 0;
+        for (int waitF = 0; waitF < 25 && (mCamera.isAfScanning() || waitF < settleTarget);
+             waitF++) {
             mCamera.ensureMinDmabufQueued();
             int64_t wts = 0;
             int dq = mCamera.dequeueDmabuf(&wts, 100);
@@ -1025,13 +1122,23 @@ void CameraSession::processOne(PendingRequest& req) {
             const uint8_t* sp = mCamera.scratchDmabufPtr(dq);
             if (sp) {
                 run3AFromBuffer(sp,
-                                static_cast<size_t>(Imx230Camera::kPixW) * Imx230Camera::kPixH * 3 / 2,
+                                static_cast<size_t>(mCamera.pixWidth()) * mCamera.pixHeight() * 3 / 2,
                                 req.settings);
             }
         }
 
         if (!mCamera.captureFullResFrame(fullResRaw)) {
             LOG(WARNING) << "20 MP switch failed in DMABUF mode";
+        }
+        if (mFlashArmedForStill) {
+            const uint8_t fm =
+                    getU8Setting(req.settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
+            mFlashArmedForStill = false;
+            mFlashArmedFrames = 0;
+            if (fm != ANDROID_FLASH_MODE_TORCH && mTorchActive) {
+                mProvider->setFlashHardware(false);
+                mTorchActive = false;
+            }
         }
     } else {
         bufIdx = mCamera.acquireFrame(&raw, &rawBytes, &tsNs, 2500);
@@ -1209,8 +1316,20 @@ void CameraSession::processOne(PendingRequest& req) {
         mCamera.releaseFrame(bufIdx);
     }
 
-    const uint8_t flashState =
-            mTorchActive ? ANDROID_FLASH_STATE_FIRED : ANDROID_FLASH_STATE_READY;
+    if (hasBlobStream && mFlashArmedForStill) {
+        const uint8_t fm =
+                getU8Setting(req.settings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
+        mFlashArmedForStill = false;
+        mFlashArmedFrames = 0;
+        if (fm != ANDROID_FLASH_MODE_TORCH && mTorchActive) {
+            mProvider->setFlashHardware(false);
+            mTorchActive = false;
+        }
+    }
+
+    const uint8_t flashState = (mTorchActive || firedFlashThisStill)
+                                       ? ANDROID_FLASH_STATE_FIRED
+                                       : ANDROID_FLASH_STATE_READY;
     std::vector<uint8_t> resMeta = buildResultMetadata(req.settings, tsNs, flashState);
 
     {

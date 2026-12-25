@@ -19,16 +19,31 @@
  */
 
 #include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/leds/common.h>
 
 &vreg_lvs1a_1p8 {
 	regulator-enable-ramp-delay = <25000>;
+};
+
+/* Allow PMI8994 BOB1 to step up to 4.0 V while the 850 nm Iris IR LED is active (PEP0 CAMT D0) */
+&vph_pwr_bbyp {
+	regulator-min-microvolt = <3300000>;
+	regulator-max-microvolt = <4000000>;
 };
 
 &tlmm {
 	cityman_cam_mclk0_default: cityman-cam-mclk0-default-state {
 		pins = "gpio13";
 		function = "cam_mclk0";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cityman_cam_mclk1_default: cityman-cam-mclk1-default-state {
+		pins = "gpio14";
+		function = "cam_mclk1";
 		drive-strength = <2>;
 		bias-disable;
 	};
@@ -183,7 +198,77 @@
 					remote-endpoint = <&imx230_ep>;
 				};
 			};
+
+			/* CSIPHY2 in 2+1 combo mode -> CSID3 for Iris NIR camera (CAMT, 1 lane) */
+			port@2 {
+				reg = <2>;
+				csiphy2_ep: endpoint {
+					clock-lanes = <3>;
+					data-lanes = <4>;
+					remote-endpoint = <&iris_cam_ep>;
+				};
+			};
 		};
+	};
+};
+
+&cci_i2c0 {
+	iris_cam: camera@36 {
+		compatible = "microsoft,siiri-ir";
+		reg = <0x36>;
+		vana-supply = <&vreg_l17a_2p7>;
+		vio-supply = <&vreg_lvs1a_1p8>;
+		vaux-supply = <&vreg_s3a_1p3>;
+		vcore-supply = <&vreg_l3a_1p2>;
+		clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		clock-frequency = <9600000>;
+		assigned-clocks = <&mmcc MCLK1_CLK_SRC>;
+		assigned-clock-rates = <9600000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_cam_mclk1_default>;
+		reset-gpios = <&tlmm 102 GPIO_ACTIVE_LOW>;
+
+		port {
+			iris_cam_ep: endpoint {
+				clock-lanes = <0>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <350400000>;
+				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&spmi_bus {
+	pmic@3 {
+		pmi8994_ir_led: ir-flash@d300 {
+			compatible = "qcom,pmi8994-ir-flash";
+			reg = <0xd300>;
+			vph-bbyp-supply = <&vph_pwr_bbyp>;
+		};
+	};
+};
+
+&pmi8994_lpg {
+	status = "okay";
+	qcom,power-source = <1>;
+
+	led@1 {
+		reg = <1>;
+		color = <LED_COLOR_ID_BLUE>;
+		function = LED_FUNCTION_INDICATOR;
+	};
+
+	led@2 {
+		reg = <2>;
+		color = <LED_COLOR_ID_GREEN>;
+		function = LED_FUNCTION_INDICATOR;
+	};
+
+	led@3 {
+		reg = <3>;
+		color = <LED_COLOR_ID_RED>;
+		function = LED_FUNCTION_INDICATOR;
 	};
 };
 

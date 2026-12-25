@@ -1,0 +1,439 @@
+From: relumia-950xl
+Subject: [PATCH 0809] leds: add eye-safe PMI8994 850 nm IR illuminator driver (cityman FLHT)
+
+Adds a dedicated, eye-safety-hardened LED driver for the PMI8994 integrated
+Flash LED peripheral (SPMI SID 3, 0xD300, type=0x18 subtype=0x01) wired to
+the Lumia 950 XL (cityman) 850 nm Windows Hello Iris IR illuminator (FLHT).
+
+Mainline leds-qcom-flash.c only supports newer PMI8998/PM8150 subtypes
+(0x03/0x04/0x07), not PMI8994 subtype 0x01. This driver implements the
+exact W10M qccamflash8994.sys + qcpmic8994.sys continuous IR assist
+register sequence with non-bypassable hardware and kernel eye-safety
+interlocks:
+- LED1 <= 0x0A (137.5 mA), LED2 <= 0x0B (150.0 mA), 287.5 mA combined max.
+- Hardware safety cutoff timer 0xD340 = 0x15 (220 ms) + hardware watchdog
+  ALWAYS enabled: if the kernel hangs or panics, PMI8994 cuts power in
+  <= 220 ms automatically.
+- Kernel watchdog petter (0xD35A = 0x80 every 100 ms) strictly capped at
+  1800 ms continuous ON (below W10M's 2000 ms limit), followed by a
+  mandatory cooldown >= max(200 ms, on_ms) (2000 ms after full 1800 ms
+  burst -> <= 47% duty cycle).
+---
+ drivers/leds/Kconfig                  |  11 ++
+ drivers/leds/Makefile                 |   1 +
+ drivers/leds/leds-qcom-pmi8994-ir.c   | 354 ++++++++++++++++++++++++++++++++++
+ 3 files changed, 366 insertions(+)
+
+diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -519,6 +519,16 @@ config LEDS_MS_HILL
+ 	  950 XL, a Microsoft "Hill" flash IC on the camera's I2C bus, as a
+ 	  torch LED ("white:torch").
+ 
++config LEDS_QCOM_PMI8994_IR
++	tristate "Eye-safe PMI8994 850 nm Iris IR illuminator LED driver"
++	depends on LEDS_CLASS && MFD_SPMI_PMIC && OF
++	help
++	  Say Y or M here for the PMI8994 flash LED peripheral (0xD300,
++	  subtype 0x01) driving the 850 nm Windows Hello Iris IR illuminator
++	  on the Microsoft Lumia 950 XL ("ir:iris"). Enforces hardware 220 ms
++	  safety timer, <= 287.5 mA assist ceiling, <= 1800 ms continuous ON,
++	  and mandatory duty-cycle cooldown.
++
+ config LEDS_CLEVO_MAIL
+ 	tristate "Mail LED on Clevo notebook"
+ 	depends on LEDS_CLASS && BROKEN
+diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -58,6 +58,7 @@ obj-$(CONFIG_LEDS_LP8501)		+= leds-lp8501.o
+ obj-$(CONFIG_LEDS_LP8788)		+= leds-lp8788.o
+ obj-$(CONFIG_LEDS_LP8860)		+= leds-lp8860.o
+ obj-$(CONFIG_LEDS_MS_HILL)		+= leds-ms-hill.o
++obj-$(CONFIG_LEDS_QCOM_PMI8994_IR)	+= leds-qcom-pmi8994-ir.o
+ obj-$(CONFIG_LEDS_LT3593)		+= leds-lt3593.o
+ obj-$(CONFIG_LEDS_MAX5970)		+= leds-max5970.o
+ obj-$(CONFIG_LEDS_MAX77650)		+= leds-max77650.o
+diff --git a/drivers/leds/leds-qcom-pmi8994-ir.c b/drivers/leds/leds-qcom-pmi8994-ir.c
+--- /dev/null
++++ b/drivers/leds/leds-qcom-pmi8994-ir.c
+@@ -0,0 +1,378 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Eye-safe PMI8994 850 nm Iris IR illuminator driver (Lumia 950 XL FLHT).
++ *
++ * PMI8994 SPMI SID 3 peripheral 0xD300 (type=0x18, subtype=0x01).
++ * Current scaling: I_mA = (code + 1) * 12.5 mA.
++ * Safety timer scaling: T_ms = (code + 1) * 10 ms.
++ *
++ * Hard eye-safety limits (strictly matching or tighter than W10M
++ * qccamflash8994.sys 0x00bd40 / 0x00c184):
++ *   - LED1 <= 0x0A (137.5 mA), LED2 <= 0x0B (150.0 mA), combined <= 287.5 mA
++ *   - HW safety cutoff 0xD340 = 0x15 (220 ms) + HW watchdog ALWAYS armed
++ *   - Max continuous ON = 1800 ms (W10M cap is 2000 ms), then forced OFF
++ *   - Mandatory cooldown >= max(200 ms, on_ms) (2000 ms after 1800 ms burst)
++ */
++#include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/leds.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++
++#define PMI_FLASH_TYPE			0x04
++#define PMI_FLASH_SUBTYPE		0x05
++#define PMI_FLASH_STATUS1		0x08
++#define PMI_FLASH_SAFETY_TIMER		0x40
++#define PMI_FLASH_MAX_CURR		0x41
++#define PMI_FLASH_LED1_CURR		0x42
++#define PMI_FLASH_LED2_CURR		0x43
++#define PMI_FLASH_CLAMP_CURR		0x44
++#define PMI_FLASH_ENABLE_CTRL		0x46
++#define PMI_FLASH_STROBE_CTRL		0x47
++#define PMI_FLASH_TMR_CTRL		0x48
++#define PMI_FLASH_HEADROOM		0x49
++#define PMI_FLASH_STARTUP_DELAY		0x4a
++#define PMI_FLASH_MASK_ENABLE		0x4b
++#define PMI_FLASH_VREG_OK_FORCE		0x4c
++#define PMI_FLASH_LED1_TMR		0x4d
++#define PMI_FLASH_LED2_TMR		0x4e
++#define PMI_FLASH_CURRENT_RAMP		0x4f
++#define PMI_FLASH_VPH_DROOP		0x52
++#define PMI_FLASH_THERM_DERATE		0x55
++#define PMI_FLASH_WDOG_PET		0x5a
++#define PMI_FLASH_SEC_ACCESS		0xd0
++#define PMI_FLASH_TORCH_ENABLE		0xe4
++
++#define PMI_FLASH_TYPE_VAL		0x18
++#define PMI_FLASH_SUBTYPE_PMI8994	0x01
++
++#define PMI_IR_MAX_BRIGHTNESS		10
++#define PMI_IR_LED1_MAX_CODE		0x0a /* 137.5 mA */
++#define PMI_IR_LED2_MAX_CODE		0x0b /* 150.0 mA */
++#define PMI_IR_HW_SAFETY_CODE		0x15 /* 220 ms HW cutoff */
++#define PMI_IR_WDOG_PET_MS		100
++#define PMI_IR_MAX_ON_MS		1800
++#define PMI_IR_MIN_COOLDOWN_MS		200
++#define PMI_IR_FULL_COOLDOWN_MS		2000
++
++struct pmi_ir_led {
++	struct device *dev;
++	struct regmap *regmap;
++	struct regulator *vph_bbyp;
++	struct led_classdev cdev;
++	struct delayed_work pet_work;
++	struct mutex lock;
++	u32 base;
++	bool active;
++	bool bbyp_on;
++	unsigned long on_jiffies;
++	unsigned long cooldown_until;
++	u8 last_fault;
++};
++
++static int pmi_ir_write(struct pmi_ir_led *ir, u16 reg, u8 val)
++{
++	return regmap_write(ir->regmap, ir->base + reg, val);
++}
++
++static int pmi_ir_read(struct pmi_ir_led *ir, u16 reg, u8 *val)
++{
++	unsigned int v = 0;
++	int ret = regmap_read(ir->regmap, ir->base + reg, &v);
++
++	if (!ret)
++		*val = v & 0xff;
++	return ret;
++}
++
++static void pmi_ir_bbyp_set(struct pmi_ir_led *ir, bool on)
++{
++	if (!ir->vph_bbyp || ir->bbyp_on == on)
++		return;
++	if (on) {
++		if (regulator_set_voltage(ir->vph_bbyp, 4000000, 4000000))
++			dev_warn(ir->dev, "failed to raise vph_bbyp to 4.0 V\n");
++		if (!regulator_enable(ir->vph_bbyp))
++			ir->bbyp_on = true;
++	} else {
++		regulator_disable(ir->vph_bbyp);
++		regulator_set_voltage(ir->vph_bbyp, 3300000, 4000000);
++		ir->bbyp_on = false;
++	}
++}
++
++static void pmi_ir_hw_off_locked(struct pmi_ir_led *ir)
++{
++	u8 status = 0;
++	unsigned int on_ms = 0;
++	unsigned int cd_ms;
++
++	if (!pmi_ir_read(ir, PMI_FLASH_STATUS1, &status))
++		ir->last_fault = status;
++
++	pmi_ir_write(ir, PMI_FLASH_STROBE_CTRL, 0x00);
++	pmi_ir_write(ir, PMI_FLASH_ENABLE_CTRL, 0x00);
++	pmi_ir_write(ir, PMI_FLASH_TMR_CTRL, 0x00);
++	pmi_ir_write(ir, PMI_FLASH_SEC_ACCESS, 0xa5);
++	pmi_ir_write(ir, PMI_FLASH_TORCH_ENABLE, 0x00);
++
++	pmi_ir_bbyp_set(ir, false);
++
++	if (ir->active) {
++		on_ms = jiffies_to_msecs(jiffies - ir->on_jiffies);
++		cd_ms = on_ms >= PMI_IR_MAX_ON_MS ?
++			PMI_IR_FULL_COOLDOWN_MS :
++			max_t(unsigned int, PMI_IR_MIN_COOLDOWN_MS, on_ms + 150);
++		ir->cooldown_until = jiffies + msecs_to_jiffies(cd_ms);
++		ir->active = false;
++		ir->cdev.brightness = LED_OFF;
++	}
++}
++
++static void pmi_ir_pet_work(struct work_struct *work)
++{
++	struct pmi_ir_led *ir = container_of(work, struct pmi_ir_led,
++					     pet_work.work);
++	unsigned int elapsed_ms;
++
++	mutex_lock(&ir->lock);
++	if (!ir->active) {
++		mutex_unlock(&ir->lock);
++		return;
++	}
++
++	elapsed_ms = jiffies_to_msecs(jiffies - ir->on_jiffies);
++	if (elapsed_ms >= PMI_IR_MAX_ON_MS) {
++		dev_info(ir->dev, "eye-safety cutoff after %u ms ON (cooldown %u ms)\n",
++			 elapsed_ms, PMI_IR_FULL_COOLDOWN_MS);
++		pmi_ir_hw_off_locked(ir);
++		mutex_unlock(&ir->lock);
++		return;
++	}
++
++	/* Pet PMI8994 HW watchdog so 220 ms hardware cutoff stays armed */
++	pmi_ir_write(ir, PMI_FLASH_WDOG_PET, 0x80);
++	schedule_delayed_work(&ir->pet_work, msecs_to_jiffies(PMI_IR_WDOG_PET_MS));
++	mutex_unlock(&ir->lock);
++}
++
++static int pmi_ir_hw_init_locked(struct pmi_ir_led *ir)
++{
++	int ret = 0;
++
++	ret |= pmi_ir_write(ir, PMI_FLASH_STROBE_CTRL, 0x00);
++	ret |= pmi_ir_write(ir, PMI_FLASH_ENABLE_CTRL, 0x00);
++	ret |= pmi_ir_write(ir, PMI_FLASH_TMR_CTRL, 0x00);
++	ret |= pmi_ir_write(ir, PMI_FLASH_STARTUP_DELAY, 0x02);
++	ret |= pmi_ir_write(ir, PMI_FLASH_MASK_ENABLE, 0x01);
++	ret |= pmi_ir_write(ir, PMI_FLASH_VREG_OK_FORCE, 0x20);
++	ret |= pmi_ir_write(ir, PMI_FLASH_LED1_TMR, 0x00);
++	ret |= pmi_ir_write(ir, PMI_FLASH_LED2_TMR, 0x00);
++	ret |= pmi_ir_write(ir, PMI_FLASH_CURRENT_RAMP, 0x40);
++	ret |= pmi_ir_write(ir, PMI_FLASH_VPH_DROOP, 0x87);
++	ret |= pmi_ir_write(ir, PMI_FLASH_THERM_DERATE, 0x20);
++	return ret;
++}
++
++static int pmi_ir_brightness_set(struct led_classdev *cdev,
++				 enum led_brightness level)
++{
++	struct pmi_ir_led *ir = container_of(cdev, struct pmi_ir_led, cdev);
++	u8 led1_code, led2_code;
++	int ret = 0;
++
++	if (level == LED_OFF) {
++		cancel_delayed_work_sync(&ir->pet_work);
++		mutex_lock(&ir->lock);
++		pmi_ir_hw_off_locked(ir);
++		mutex_unlock(&ir->lock);
++		return 0;
++	}
++
++	mutex_lock(&ir->lock);
++
++	if (!ir->active && time_before(jiffies, ir->cooldown_until)) {
++		mutex_unlock(&ir->lock);
++		return -EBUSY;
++	}
++
++	/* Clamp strictly to W10M assist ceiling: LED1 <= 0x0A, LED2 <= 0x0B */
++	if (level > PMI_IR_MAX_BRIGHTNESS)
++		level = PMI_IR_MAX_BRIGHTNESS;
++	led1_code = min_t(u8, level, PMI_IR_LED1_MAX_CODE);
++	led2_code = min_t(u8, level + 1, PMI_IR_LED2_MAX_CODE);
++
++	pmi_ir_bbyp_set(ir, true);
++
++	ret |= pmi_ir_write(ir, PMI_FLASH_LED1_CURR, led1_code);
++	ret |= pmi_ir_write(ir, PMI_FLASH_LED2_CURR, led2_code);
++	ret |= pmi_ir_write(ir, PMI_FLASH_SAFETY_TIMER, PMI_IR_HW_SAFETY_CODE);
++	ret |= pmi_ir_write(ir, PMI_FLASH_MAX_CURR, 0x4f);
++	ret |= pmi_ir_write(ir, PMI_FLASH_CLAMP_CURR, 0x0f);
++	ret |= pmi_ir_write(ir, PMI_FLASH_HEADROOM, 0x02);
++	ret |= pmi_ir_write(ir, PMI_FLASH_STROBE_CTRL, 0x00);
++	if (ret)
++		goto err_off;
++
++	usleep_range(1000, 1500);
++
++	ret |= pmi_ir_write(ir, PMI_FLASH_SEC_ACCESS, 0xa5);
++	ret |= pmi_ir_write(ir, PMI_FLASH_TORCH_ENABLE, 0x01);
++	/* Module enable + LED1/LED2 torch mode */
++	ret |= pmi_ir_write(ir, PMI_FLASH_ENABLE_CTRL, 0xe0);
++	/* Arm BOTH 220 ms HW safety timer (bit 7) and HW watchdog (bit 6) */
++	ret |= pmi_ir_write(ir, PMI_FLASH_TMR_CTRL, 0xc0);
++	/* SW strobe LED1 + LED2 */
++	ret |= pmi_ir_write(ir, PMI_FLASH_STROBE_CTRL, 0xc0);
++	if (ret)
++		goto err_off;
++
++	if (!ir->active) {
++		ir->active = true;
++		ir->on_jiffies = jiffies;
++		schedule_delayed_work(&ir->pet_work,
++				      msecs_to_jiffies(PMI_IR_WDOG_PET_MS));
++	}
++
++	mutex_unlock(&ir->lock);
++	return 0;
++
++err_off:
++	pmi_ir_hw_off_locked(ir);
++	mutex_unlock(&ir->lock);
++	return ret;
++}
++
++static ssize_t fault_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct led_classdev *cdev = dev_get_drvdata(dev);
++	struct pmi_ir_led *ir = container_of(cdev, struct pmi_ir_led, cdev);
++	u8 status = 0;
++
++	mutex_lock(&ir->lock);
++	if (!pmi_ir_read(ir, PMI_FLASH_STATUS1, &status))
++		ir->last_fault = status;
++	status = ir->last_fault;
++	mutex_unlock(&ir->lock);
++	return sysfs_emit(buf, "0x%02x\n", status);
++}
++static DEVICE_ATTR_RO(fault);
++
++static ssize_t cooldown_ms_show(struct device *dev,
++				struct device_attribute *attr, char *buf)
++{
++	struct led_classdev *cdev = dev_get_drvdata(dev);
++	struct pmi_ir_led *ir = container_of(cdev, struct pmi_ir_led, cdev);
++	unsigned int rem = 0;
++
++	mutex_lock(&ir->lock);
++	if (!ir->active && time_before(jiffies, ir->cooldown_until))
++		rem = jiffies_to_msecs(ir->cooldown_until - jiffies);
++	mutex_unlock(&ir->lock);
++	return sysfs_emit(buf, "%u\n", rem);
++}
++static DEVICE_ATTR_RO(cooldown_ms);
++
++static struct attribute *pmi_ir_attrs[] = {
++	&dev_attr_fault.attr,
++	&dev_attr_cooldown_ms.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(pmi_ir);
++
++static int pmi_ir_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct pmi_ir_led *ir;
++	u8 type = 0, subtype = 0;
++	int ret;
++
++	ir = devm_kzalloc(dev, sizeof(*ir), GFP_KERNEL);
++	if (!ir)
++		return -ENOMEM;
++
++	ir->dev = dev;
++	ir->regmap = dev_get_regmap(dev->parent, NULL);
++	if (!ir->regmap)
++		return -ENODEV;
++
++	ret = of_property_read_u32(dev->of_node, "reg", &ir->base);
++	if (ret)
++		return ret;
++
++	ret = pmi_ir_read(ir, PMI_FLASH_TYPE, &type);
++	ret |= pmi_ir_read(ir, PMI_FLASH_SUBTYPE, &subtype);
++	if (ret || type != PMI_FLASH_TYPE_VAL ||
++	    subtype != PMI_FLASH_SUBTYPE_PMI8994) {
++		dev_err(dev, "unexpected flash peripheral type=0x%02x subtype=0x%02x\n",
++			type, subtype);
++		return -ENODEV;
++	}
++
++	ir->vph_bbyp = devm_regulator_get_optional(dev, "vph-bbyp");
++	if (IS_ERR(ir->vph_bbyp)) {
++		if (PTR_ERR(ir->vph_bbyp) == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++		ir->vph_bbyp = NULL;
++	}
++
++	mutex_init(&ir->lock);
++	INIT_DELAYED_WORK(&ir->pet_work, pmi_ir_pet_work);
++	ir->cooldown_until = jiffies;
++
++	mutex_lock(&ir->lock);
++	ret = pmi_ir_hw_init_locked(ir);
++	mutex_unlock(&ir->lock);
++	if (ret)
++		return ret;
++
++	ir->cdev.name = "ir:iris";
++	ir->cdev.max_brightness = PMI_IR_MAX_BRIGHTNESS;
++	ir->cdev.brightness_set_blocking = pmi_ir_brightness_set;
++	ir->cdev.groups = pmi_ir_groups;
++
++	platform_set_drvdata(pdev, ir);
++	ret = devm_led_classdev_register(dev, &ir->cdev);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "PMI8994 850nm IR illuminator ready (base=0x%04x, max=%u ms, HW cutoff=220 ms)\n",
++		 ir->base, PMI_IR_MAX_ON_MS);
++	return 0;
++}
++
++static void pmi_ir_remove(struct platform_device *pdev)
++{
++	struct pmi_ir_led *ir = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&ir->pet_work);
++	mutex_lock(&ir->lock);
++	pmi_ir_hw_off_locked(ir);
++	mutex_unlock(&ir->lock);
++}
++
++static const struct of_device_id pmi_ir_of_match[] = {
++	{ .compatible = "qcom,pmi8994-ir-flash" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, pmi_ir_of_match);
++
++static struct platform_driver pmi_ir_driver = {
++	.driver = {
++		.name = "qcom-pmi8994-ir-flash",
++		.of_match_table = pmi_ir_of_match,
++	},
++	.probe = pmi_ir_probe,
++	.remove = pmi_ir_remove,
++	.shutdown = pmi_ir_remove,
++};
++module_platform_driver(pmi_ir_driver);
++
++MODULE_DESCRIPTION("Eye-safe PMI8994 850nm Iris IR illuminator driver");
++MODULE_LICENSE("GPL");

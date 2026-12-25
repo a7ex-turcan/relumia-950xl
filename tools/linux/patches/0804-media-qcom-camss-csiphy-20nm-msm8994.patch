@@ -3,13 +3,32 @@ Subject: [PATCH 0804] media: qcom: camss: program 20nm CSIPHY v3.1.1 and CSID v3
 
 MSM8994 uses 20nm CSIPHY v3.1.1 (qcom,csiphy-v3.1.1) and CSID v3.1.
 Match Windows 10 Mobile's exact qccamrearsensor_primarySMIApp8994.sys
-programming sequence:
+and qccamsensor_tertiarySMIApp8994.sys programming sequence:
+- Use lane_cfg->clk.pos in csiphy_get_lane_mask() and csiphy_lanes_disable()
+  so 2+1 combo mode on CSIPHY2 (clock-lanes=<3>, data-lanes=<4>, lane_mask=0x18)
+  powers and configures lanes 3 & 4 instead of hardcoded lane 1.
+- Set cfg->combo_mode = 1 on CAMSS_8x94 when lane_mask == 0x18 so
+  csiphy_stream_on() routes csiphy2_clk_mux[7:4] to CSID3, GLBL_RESET
+  writes 0x10, and LN3/4_MISC1 OR in bit 1 (0x06 / 0x0a) matching W10M
+  0x01dbb4/0x01e9ae bit-for-bit.
 - Program LNn_MISC1 (+0x28), LNn_CFG1..5 (0x00, 0x3f, settle_cnt, 0xff,
   0x22) BEFORE enabling GLBL_PWR_CFG, then GLBL_T_INIT_CFG0 = 1 and
   LNn_TEST_IMP (+0x1c) = 0x17.
 - Set CSID CORE_CTRL_1 = (csiphy_id << 17) | 0x1000f on MSM8994 (matching
   both W10M 0x1000f and downstream angler msm_csid 0xf).
 ---
+--- a/drivers/media/platform/qcom/camss/camss-csiphy.c
++++ b/drivers/media/platform/qcom/camss/camss-csiphy.c
+@@ -267,6 +267,9 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (csiphy->camss->res->version == CAMSS_8x94)
++		cfg->combo_mode = ((lane_mask & 0x1f) == 0x18) ? 1 : 0;
++
+ 	if (csiphy->base_clk_mux) {
+ 		val = readl_relaxed(csiphy->base_clk_mux);
+ 		if (cfg->combo_mode && (lane_mask & 0x18) == 0x18) {
 --- a/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
 +++ b/drivers/media/platform/qcom/camss/camss-csiphy-2ph-1-0.c
 @@ -9,14 +9,20 @@
@@ -33,7 +52,16 @@ programming sequence:
  #define		CAMSS_CSI_PHY_LN_CLK		1
  #define CAMSS_CSI_PHY_GLBL_RESET		0x140
  #define CAMSS_CSI_PHY_GLBL_PWR_CFG		0x144
-@@ -106,6 +112,50 @@
+@@ -34,7 +40,7 @@
+ 	u8 lane_mask;
+ 	int i;
+ 
+-	lane_mask = 1 << CAMSS_CSI_PHY_LN_CLK;
++	lane_mask = 1 << lane_cfg->clk.pos;
+ 
+ 	for (i = 0; i < lane_cfg->num_data; i++)
+ 		lane_mask |= 1 << lane_cfg->data[i].pos;
+@@ -106,6 +112,52 @@
  
  	settle_cnt = csiphy_settle_cnt_calc(link_freq, csiphy->timer_clk_rate);
  
@@ -56,6 +84,8 @@ programming sequence:
 +				if (cfg->combo_mode && curr_lane == 0 &&
 +				    (lane_mask & 0x18) == 0x18)
 +					lane_val = 0x4;
++				if (cfg->combo_mode && (lane_mask & 0x18) == 0x18 && j >= 3)
++					lane_val |= 0x2;
 +				writel_relaxed(lane_val, csiphy->base + CAMSS_CSI_PHY_LNn_MISC1(j));
 +				writel_relaxed(0x00, csiphy->base + CAMSS_CSI_PHY_LNn_CFG1(j));
 +				writel_relaxed(0x3f, csiphy->base + CAMSS_CSI_PHY_LNn_CFG2(j));
@@ -84,6 +114,15 @@ programming sequence:
  	writel_relaxed(0x1, csiphy->base +
  		       CAMSS_CSI_PHY_GLBL_T_INIT_CFG0);
  	writel_relaxed(0x1, csiphy->base +
+@@ -140,7 +192,7 @@
+ 
+ 	for (i = 0; i <= c->num_data; i++) {
+ 		if (i == c->num_data)
+-			l = CAMSS_CSI_PHY_LN_CLK;
++			l = c->clk.pos;
+ 		else
+ 			l = c->data[i].pos;
+ 
 --- a/drivers/media/platform/qcom/camss/camss-csid-4-1.c
 +++ b/drivers/media/platform/qcom/camss/camss-csid-4-1.c
 @@ -101,7 +101,10 @@

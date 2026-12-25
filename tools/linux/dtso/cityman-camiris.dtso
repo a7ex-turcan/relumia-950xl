@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Lumia 950 XL (cityman): Windows Hello Iris NIR camera (ACPI \_SB.CAMT,
+ * Siiri 0x0C/0x0861 at 7-bit I2C 0x36 on CCI master 0) — RAM-only power-up
+ * overlay for tools/phone/kmod/cam_power + I2C identification.
+ *
+ * PEP0 \_SB.CAMT D0 (dsdt.dsl): LDO17 2.8 V, LVS1 1.8 V, SMPS3 1.3 V,
+ * LDO3 1.2 V, CAMSS_MCLK1 9.6 MHz on TLMM GPIO 14 (func cam_mclk1), then
+ * TLMM GPIO 102 HIGH (XSHUTDOWN), 3 ms settle.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/gpio/gpio.h>
+
+&tlmm {
+	cityman_cam_mclk1_default: cityman-cam-mclk1-default-state {
+		pins = "gpio14";
+		function = "cam_mclk1";
+		drive-strength = <2>;
+		bias-disable;
+	};
+};
+
+&{/} {
+	cityman-cam-iris {
+		compatible = "cityman,cam-power";
+		supply-names = "l17", "lvs1", "s3", "l3";
+		l17-supply = <&vreg_l17a_2p7>;
+		lvs1-supply = <&vreg_lvs1a_1p8>;
+		s3-supply = <&vreg_s3a_1p3>;
+		l3-supply = <&vreg_l3a_1p2>;
+		power-domains = <&mmcc CAMSS_TOP_GDSC>;
+		clocks = <&mmcc CAMSS_TOP_AHB_CLK>,
+			 <&mmcc CAMSS_AHB_CLK>,
+			 <&mmcc CAMSS_MCLK1_CLK>;
+		clock-names = "camss_top_ahb", "camss_ahb", "mclk";
+		assigned-clocks = <&mmcc MCLK1_CLK_SRC>;
+		assigned-clock-rates = <9600000>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cityman_cam_mclk1_default>;
+		enable-gpios = <&tlmm 102 GPIO_ACTIVE_HIGH>;
+		settle-ms = <10>;
+	};
+};

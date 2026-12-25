@@ -1,0 +1,644 @@
+From: relumia-950xl
+Subject: [PATCH 0808] media: i2c: add Microsoft Siiri (0x0861) Iris NIR camera driver
+
+Adds a dedicated V4L2 subdevice driver for the Microsoft Lumia 950 XL
+(cityman) Windows Hello near-infrared (850 nm) Iris camera ("Siiri",
+model_id 0x0861 at 7-bit I2C 0x36 on CCI master 0).
+
+The sensor does not expose standard SMIA++ manufacturer/capability
+registers (0x0002..0x001f read zero on silicon), so mainline ccs.ko
+rejects it with -ENODEV. Register tables (87 MSR writes + 30 mode writes)
+come verbatim from W10M 0C086101.dcc and output 1920x1088 RAW10
+(MEDIA_BUS_FMT_Y10_1X10) at 29.90 fps over 1 MIPI CSI-2 lane (700.8 Mbps,
+350.4 MHz link frequency, 9.6 MHz EXTCLK).
+---
+ drivers/media/i2c/Kconfig    |  13 ++
+ drivers/media/i2c/Makefile   |   1 +
+ drivers/media/i2c/siiri-ir.c | 456 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 470 insertions(+)
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -772,6 +772,20 @@ config VIDEO_ROHM_BU242XX
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called rohm-bu242xx.
+ 
++config VIDEO_SIIRI_IR
++	tristate "Microsoft Siiri (0x0861) Iris NIR camera sensor support"
++	depends on I2C && VIDEO_DEV
++	select MEDIA_CONTROLLER
++	select VIDEO_V4L2_SUBDEV_API
++	select V4L2_ASYNC
++	help
++	  This is a V4L2 subdevice driver for the Microsoft Lumia 950 XL
++	  near-infrared (850 nm) Windows Hello Iris camera sensor ("Siiri",
++	  model ID 0x0861) outputting 1920x1088 RAW10 over 1-lane MIPI CSI-2.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called siiri-ir.
++
+ config VIDEO_DW9719
+ 	tristate "DW9719 lens voice coil support"
+ 	depends on I2C && VIDEO_DEV
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -34,6 +34,7 @@ obj-$(CONFIG_VIDEO_DS90UB953) += ds90ub953.o
+ obj-$(CONFIG_VIDEO_DS90UB960) += ds90ub960.o
+ obj-$(CONFIG_VIDEO_DW9714) += dw9714.o
+ obj-$(CONFIG_VIDEO_ROHM_BU242XX) += rohm-bu242xx.o
++obj-$(CONFIG_VIDEO_SIIRI_IR) += siiri-ir.o
+ obj-$(CONFIG_VIDEO_DW9719) += dw9719.o
+ obj-$(CONFIG_VIDEO_DW9768) += dw9768.o
+ obj-$(CONFIG_VIDEO_DW9807_VCM) += dw9807-vcm.o
+diff --git a/drivers/media/i2c/siiri-ir.c b/drivers/media/i2c/siiri-ir.c
+--- /dev/null
++++ b/drivers/media/i2c/siiri-ir.c
+@@ -0,0 +1,586 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Microsoft Siiri (model ID 0x0861) 850 nm near-infrared Iris camera sensor.
++ *
++ * Found in the Microsoft Lumia 950 XL (cityman, ACPI \_SB.CAMT) on HW CCI
++ * master 0 at 7-bit I2C 0x36, wired to CSIPHY2 (2+1 combo mode, clock lane 3,
++ * data lane 4) -> CSID3 -> ISPIF -> VFE RDI.
++ *
++ * Mode: 1920x1088 RAW10 (MEDIA_BUS_FMT_Y10_1X10), 1-lane MIPI CSI-2,
++ * 350.4 MHz link frequency (700.8 Mbps), 70.08 MHz pixel rate, 29.90 fps.
++ */
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define SIIRI_REG_MODEL_ID		0x0000
++#define SIIRI_MODEL_ID			0x0861
++#define SIIRI_REG_MODE_SELECT		0x0100
++#define SIIRI_REG_FINE_EXPOSURE		0x0200
++#define SIIRI_REG_COARSE_EXPOSURE	0x0202
++#define SIIRI_REG_ANALOGUE_GAIN		0x0204
++#define SIIRI_REG_FRAME_LENGTH_LINES	0x0340
++
++#define SIIRI_WIDTH			1920
++#define SIIRI_HEIGHT			1088
++#define SIIRI_LINE_LENGTH_PCK		2100
++#define SIIRI_MIN_FRAME_LENGTH		1116
++#define SIIRI_MAX_FRAME_LENGTH		32767
++#define SIIRI_HBLANK			(SIIRI_LINE_LENGTH_PCK - SIIRI_WIDTH)
++#define SIIRI_VBLANK_MIN		(SIIRI_MIN_FRAME_LENGTH - SIIRI_HEIGHT)
++#define SIIRI_VBLANK_MAX		(SIIRI_MAX_FRAME_LENGTH - SIIRI_HEIGHT)
++#define SIIRI_PIXEL_RATE		70080000ULL
++#define SIIRI_LINK_FREQ			350400000LL
++
++#define SIIRI_EXP_MIN			1
++#define SIIRI_EXP_MAX_MARGIN		6
++#define SIIRI_EXP_DEF			400
++#define SIIRI_GAIN_MIN			56
++#define SIIRI_GAIN_MAX			448
++#define SIIRI_GAIN_DEF			112
++
++struct siiri_reg {
++	u16 reg;
++	u8 val;
++};
++
++/* Exact 87 MSR writes from W10M 0C086101.dcc block 0x0000 */
++static const struct siiri_reg siiri_msr_regs[] = {
++	{ 0x3000, 0x5b }, { 0x3001, 0x1f }, { 0x3002, 0x0f }, { 0x3039, 0x1c },
++	{ 0x303a, 0x1c }, { 0x303c, 0x03 }, { 0x303d, 0x03 }, { 0x3053, 0xc0 },
++	{ 0x306b, 0x08 }, { 0x3096, 0x9a }, { 0x3097, 0x79 }, { 0x30a0, 0x82 },
++	{ 0x30ab, 0x30 }, { 0x30cf, 0x70 }, { 0x30d2, 0x30 }, { 0x30d6, 0x06 },
++	{ 0x30db, 0x01 }, { 0x314e, 0x6c }, { 0x314f, 0x66 }, { 0x3150, 0x66 },
++	{ 0x3151, 0x60 }, { 0x3152, 0x0f }, { 0x315b, 0x11 }, { 0x315c, 0x11 },
++	{ 0x3169, 0x77 }, { 0x316a, 0x77 }, { 0x3170, 0x44 }, { 0x3171, 0x44 },
++	{ 0x3173, 0x30 }, { 0x31dc, 0xf0 }, { 0x3200, 0x12 }, { 0x3205, 0x80 },
++	{ 0x3284, 0x06 }, { 0x3285, 0x03 }, { 0x3286, 0x02 }, { 0x328a, 0x03 },
++	{ 0x328b, 0x02 }, { 0x3290, 0xa0 }, { 0x32a8, 0x04 }, { 0x32b3, 0x10 },
++	{ 0x32b4, 0x1f }, { 0x32b7, 0x3b }, { 0x32bb, 0x0f }, { 0x32bc, 0x0f },
++	{ 0x32be, 0x04 }, { 0x32bf, 0x0f }, { 0x32c0, 0x0f }, { 0x32f7, 0x03 },
++	{ 0x3307, 0x38 }, { 0x3308, 0x37 }, { 0x3309, 0x0d }, { 0x342a, 0x20 },
++	{ 0x342b, 0x11 }, { 0x3439, 0x11 }, { 0x0801, 0x40 }, { 0x0805, 0x38 },
++	{ 0x0210, 0x01 }, { 0x0211, 0x00 }, { 0x0212, 0x01 }, { 0x0213, 0x02 },
++	{ 0x0214, 0x01 }, { 0x0215, 0x01 }, { 0x0216, 0x01 }, { 0x0217, 0x03 },
++	{ 0x323a, 0x80 }, { 0x323e, 0x02 }, { 0x323f, 0x00 }, { 0x3251, 0x6e },
++	{ 0x3252, 0xa5 }, { 0x3253, 0x78 }, { 0x3254, 0x95 }, { 0x3255, 0x82 },
++	{ 0x3256, 0x49 }, { 0x3257, 0x72 }, { 0x3258, 0x57 }, { 0x3259, 0x1e },
++	{ 0x325a, 0x1e }, { 0x325b, 0x14 }, { 0x325c, 0x14 }, { 0x325d, 0x28 },
++	{ 0x325e, 0x28 }, { 0x325f, 0x3c }, { 0x3260, 0x3c }, { 0x3271, 0xc0 },
++	{ 0x3272, 0x00 }, { 0x3273, 0x40 }, { 0x3237, 0x00 },
++};
++
++/* Exact 30 mode writes from W10M 0C086101.dcc block 0xff00 (1920x1088 RAW10, 1-lane) */
++static const struct siiri_reg siiri_mode_regs[] = {
++	{ 0x0130, 0x09 }, { 0x0131, 0x9a }, { 0x0111, 0x00 }, { 0x0112, 0x0a },
++	{ 0x0113, 0x0a }, { 0x0114, 0x00 }, { 0x0300, 0x00 }, { 0x0301, 0x02 },
++	{ 0x0302, 0x00 }, { 0x0303, 0x0a }, { 0x0304, 0x00 }, { 0x0305, 0x01 },
++	{ 0x0306, 0x00 }, { 0x0307, 0x92 }, { 0x0308, 0x00 }, { 0x0309, 0x08 },
++	{ 0x030a, 0x00 }, { 0x030b, 0x01 }, { 0x034c, 0x07 }, { 0x034d, 0x80 },
++	{ 0x034e, 0x04 }, { 0x034f, 0x40 }, { 0x0342, 0x08 }, { 0x0343, 0x34 },
++	{ 0x0a06, 0x01 }, { 0x0a0a, 0x00 }, { 0x0820, 0x02 }, { 0x0821, 0xbc },
++	{ 0x0822, 0xcc }, { 0x0823, 0xcc },
++};
++
++static const s64 siiri_link_freq_menu[] = {
++	SIIRI_LINK_FREQ,
++};
++
++static const char * const siiri_supply_names[] = {
++	"vana",
++	"vio",
++	"vaux",
++	"vcore",
++};
++
++struct siiri_dev {
++	struct i2c_client *client;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *gain;
++	struct clk *xclk;
++	struct gpio_desc *reset_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(siiri_supply_names)];
++	struct mutex lock;
++	bool streaming;
++};
++
++static inline struct siiri_dev *to_siiri(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct siiri_dev, sd);
++}
++
++static int siiri_write_reg8(struct i2c_client *client, u16 reg, u8 val)
++{
++	u8 buf[3] = { reg >> 8, reg & 0xff, val };
++	int ret = i2c_master_send(client, buf, sizeof(buf));
++
++	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int siiri_write_reg16(struct i2c_client *client, u16 reg, u16 val)
++{
++	u8 buf[4] = { reg >> 8, reg & 0xff, val >> 8, val & 0xff };
++	int ret = i2c_master_send(client, buf, sizeof(buf));
++
++	return ret == sizeof(buf) ? 0 : (ret < 0 ? ret : -EIO);
++}
++
++static int siiri_read_reg16(struct i2c_client *client, u16 reg, u16 *val)
++{
++	u8 addr[2] = { reg >> 8, reg & 0xff };
++	u8 data[2];
++	struct i2c_msg msgs[2] = {
++		{ .addr = client->addr, .flags = 0, .len = 2, .buf = addr },
++		{ .addr = client->addr, .flags = I2C_M_RD, .len = 2, .buf = data },
++	};
++	int ret = i2c_transfer(client->adapter, msgs, 2);
++
++	if (ret != 2)
++		return ret < 0 ? ret : -EIO;
++	*val = ((u16)data[0] << 8) | data[1];
++	return 0;
++}
++
++static int siiri_write_table(struct i2c_client *client,
++			     const struct siiri_reg *regs, size_t n)
++{
++	size_t i;
++	int ret;
++
++	for (i = 0; i < n; i++) {
++		ret = siiri_write_reg8(client, regs[i].reg, regs[i].val);
++		if (ret) {
++			dev_err(&client->dev, "reg 0x%04x=0x%02x failed: %d\n",
++				regs[i].reg, regs[i].val, ret);
++			return ret;
++		}
++	}
++	return 0;
++}
++
++static int siiri_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct siiri_dev *s = to_siiri(sd);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(s->xclk);
++	if (ret) {
++		regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++		return ret;
++	}
++
++	usleep_range(1000, 2000);
++	gpiod_set_value_cansleep(s->reset_gpio, 0); /* deassert active-low reset -> HIGH */
++	usleep_range(5000, 8000);
++	return 0;
++}
++
++static int siiri_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct siiri_dev *s = to_siiri(sd);
++
++	gpiod_set_value_cansleep(s->reset_gpio, 1); /* assert active-low reset -> LOW */
++	usleep_range(1000, 2000);
++	clk_disable_unprepare(s->xclk);
++	usleep_range(2000, 4000);
++	regulator_bulk_disable(ARRAY_SIZE(s->supplies), s->supplies);
++	return 0;
++}
++
++static int siiri_s_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct siiri_dev *s = container_of(ctrl->handler, struct siiri_dev, ctrls);
++	int ret = 0;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		u32 exp_max = SIIRI_HEIGHT + ctrl->val - SIIRI_EXP_MAX_MARGIN;
++
++		__v4l2_ctrl_modify_range(s->exposure, SIIRI_EXP_MIN, exp_max, 1,
++					 min_t(u32, s->exposure->val, exp_max));
++	}
++
++	if (!pm_runtime_get_if_active(&s->client->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_VBLANK:
++		ret = siiri_write_reg16(s->client, SIIRI_REG_FRAME_LENGTH_LINES,
++					SIIRI_HEIGHT + ctrl->val);
++		break;
++	case V4L2_CID_EXPOSURE:
++		ret = siiri_write_reg16(s->client, SIIRI_REG_COARSE_EXPOSURE,
++					ctrl->val);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = siiri_write_reg16(s->client, SIIRI_REG_ANALOGUE_GAIN,
++					ctrl->val);
++		break;
++	default:
++		break;
++	}
++
++	pm_runtime_put(&s->client->dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops siiri_ctrl_ops = {
++	.s_ctrl = siiri_s_ctrl,
++};
++
++static int siiri_start_streaming(struct siiri_dev *s)
++{
++	int ret;
++
++	ret = siiri_write_reg8(s->client, SIIRI_REG_MODE_SELECT, 0x00);
++	if (ret == -ETIMEDOUT) {
++		/* cci_run_queue() already ran cci_reset()+cci_init() with LVS1 high;
++		 * retry immediately without dropping LVS1 (mirrors leds-ms-hill).
++		 */
++		usleep_range(10000, 15000);
++		ret = siiri_write_reg8(s->client, SIIRI_REG_MODE_SELECT, 0x00);
++	}
++	if (ret)
++		return ret;
++
++	ret = siiri_write_table(s->client, siiri_msr_regs,
++				ARRAY_SIZE(siiri_msr_regs));
++	if (ret)
++		return ret;
++
++	ret = siiri_write_table(s->client, siiri_mode_regs,
++				ARRAY_SIZE(siiri_mode_regs));
++	if (ret)
++		return ret;
++
++	ret = siiri_write_reg16(s->client, SIIRI_REG_FINE_EXPOSURE, 0x0000);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_handler_setup(&s->ctrls);
++	if (ret)
++		return ret;
++
++	return siiri_write_reg8(s->client, SIIRI_REG_MODE_SELECT, 0x01);
++}
++
++static int siiri_s_stream(struct v4l2_subdev *sd, int enable)
++{
++	struct siiri_dev *s = to_siiri(sd);
++	int ret = 0;
++
++	mutex_lock(&s->lock);
++	if (s->streaming == !!enable)
++		goto out;
++
++	if (enable) {
++		ret = pm_runtime_resume_and_get(&s->client->dev);
++		if (ret < 0)
++			goto out;
++		ret = siiri_start_streaming(s);
++		if (ret) {
++			pm_runtime_put(&s->client->dev);
++			goto out;
++		}
++	} else {
++		siiri_write_reg8(s->client, SIIRI_REG_MODE_SELECT, 0x00);
++		pm_runtime_put(&s->client->dev);
++	}
++
++	s->streaming = !!enable;
++out:
++	mutex_unlock(&s->lock);
++	return ret;
++}
++
++static void siiri_fill_fmt(struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width = SIIRI_WIDTH;
++	fmt->height = SIIRI_HEIGHT;
++	fmt->code = MEDIA_BUS_FMT_Y10_1X10;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int siiri_init_state(struct v4l2_subdev *sd,
++			    struct v4l2_subdev_state *state)
++{
++	siiri_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	return 0;
++}
++
++static int siiri_enum_mbus_code(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index > 0)
++		return -EINVAL;
++	code->code = MEDIA_BUS_FMT_Y10_1X10;
++	return 0;
++}
++
++static int siiri_enum_frame_size(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index > 0 || fse->code != MEDIA_BUS_FMT_Y10_1X10)
++		return -EINVAL;
++	fse->min_width = SIIRI_WIDTH;
++	fse->max_width = SIIRI_WIDTH;
++	fse->min_height = SIIRI_HEIGHT;
++	fse->max_height = SIIRI_HEIGHT;
++	return 0;
++}
++
++static int siiri_set_fmt(struct v4l2_subdev *sd,
++			 struct v4l2_subdev_state *state,
++			 struct v4l2_subdev_format *format)
++{
++	struct v4l2_mbus_framefmt *fmt = v4l2_subdev_state_get_format(state, 0);
++
++	siiri_fill_fmt(fmt);
++	format->format = *fmt;
++	return 0;
++}
++
++static int siiri_get_selection(struct v4l2_subdev *sd,
++			       struct v4l2_subdev_state *state,
++			       struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = SIIRI_WIDTH;
++		sel->r.height = SIIRI_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct v4l2_subdev_video_ops siiri_video_ops = {
++	.s_stream = siiri_s_stream,
++};
++
++static const struct v4l2_subdev_pad_ops siiri_pad_ops = {
++	.enum_mbus_code = siiri_enum_mbus_code,
++	.enum_frame_size = siiri_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = siiri_set_fmt,
++	.get_selection = siiri_get_selection,
++};
++
++static const struct v4l2_subdev_ops siiri_subdev_ops = {
++	.video = &siiri_video_ops,
++	.pad = &siiri_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops siiri_internal_ops = {
++	.init_state = siiri_init_state,
++};
++
++static int siiri_init_controls(struct siiri_dev *s)
++{
++	struct v4l2_ctrl_handler *hdl = &s->ctrls;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(hdl, 6);
++	hdl->lock = &s->lock;
++
++	ctrl = v4l2_ctrl_new_int_menu(hdl, &siiri_ctrl_ops, V4L2_CID_LINK_FREQ,
++				      ARRAY_SIZE(siiri_link_freq_menu) - 1, 0,
++				      siiri_link_freq_menu);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	ctrl = v4l2_ctrl_new_std(hdl, &siiri_ctrl_ops, V4L2_CID_PIXEL_RATE,
++				 SIIRI_PIXEL_RATE, SIIRI_PIXEL_RATE, 1,
++				 SIIRI_PIXEL_RATE);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	ctrl = v4l2_ctrl_new_std(hdl, &siiri_ctrl_ops, V4L2_CID_HBLANK,
++				 SIIRI_HBLANK, SIIRI_HBLANK, 1, SIIRI_HBLANK);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	s->vblank = v4l2_ctrl_new_std(hdl, &siiri_ctrl_ops, V4L2_CID_VBLANK,
++				      SIIRI_VBLANK_MIN, SIIRI_VBLANK_MAX, 1,
++				      SIIRI_VBLANK_MIN);
++	s->exposure = v4l2_ctrl_new_std(hdl, &siiri_ctrl_ops, V4L2_CID_EXPOSURE,
++					SIIRI_EXP_MIN,
++					SIIRI_MIN_FRAME_LENGTH - SIIRI_EXP_MAX_MARGIN,
++					1, SIIRI_EXP_DEF);
++	s->gain = v4l2_ctrl_new_std(hdl, &siiri_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
++				    SIIRI_GAIN_MIN, SIIRI_GAIN_MAX, 1,
++				    SIIRI_GAIN_DEF);
++
++	if (hdl->error) {
++		ret = hdl->error;
++		v4l2_ctrl_handler_free(hdl);
++		return ret;
++	}
++
++	s->sd.ctrl_handler = hdl;
++	return 0;
++}
++
++static int siiri_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct siiri_dev *s;
++	u16 model_id = 0;
++	u32 freq = 9600000;
++	int i, ret;
++
++	s = devm_kzalloc(dev, sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++
++	s->client = client;
++	mutex_init(&s->lock);
++
++	for (i = 0; i < ARRAY_SIZE(siiri_supply_names); i++)
++		s->supplies[i].supply = siiri_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(s->supplies), s->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get supplies\n");
++
++	s->xclk = devm_clk_get(dev, NULL);
++	if (IS_ERR(s->xclk))
++		return dev_err_probe(dev, PTR_ERR(s->xclk), "failed to get mclk\n");
++
++	of_property_read_u32(dev->of_node, "clock-frequency", &freq);
++	ret = clk_set_rate(s->xclk, freq);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to set mclk rate %u\n", freq);
++
++	s->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(s->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(s->reset_gpio), "failed to get reset gpio\n");
++
++	v4l2_i2c_subdev_init(&s->sd, client, &siiri_subdev_ops);
++	s->sd.internal_ops = &siiri_internal_ops;
++	s->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	s->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	s->pad.flags = MEDIA_PAD_FL_SOURCE;
++
++	ret = siiri_power_on(dev);
++	if (ret)
++		return ret;
++
++	ret = siiri_read_reg16(client, SIIRI_REG_MODEL_ID, &model_id);
++	if (ret == -ETIMEDOUT) {
++		/* cci_run_queue() already ran cci_reset()+cci_init() with LVS1 high;
++		 * retry immediately with LVS1 still powered (mirrors leds-ms-hill).
++		 */
++		usleep_range(10000, 15000);
++		ret = siiri_read_reg16(client, SIIRI_REG_MODEL_ID, &model_id);
++	}
++	if (ret || model_id != SIIRI_MODEL_ID) {
++		dev_err(dev, "unexpected model ID 0x%04x (ret=%d)\n", model_id, ret);
++		siiri_power_off(dev);
++		return ret ? ret : -ENODEV;
++	}
++
++	dev_info(dev, "Siiri NIR Iris camera (0x%04x) detected\n", model_id);
++
++	ret = siiri_init_controls(s);
++	if (ret)
++		goto err_power;
++
++	ret = media_entity_pads_init(&s->sd.entity, 1, &s->pad);
++	if (ret)
++		goto err_ctrls;
++
++	s->sd.state_lock = &s->lock;
++	ret = v4l2_subdev_init_finalize(&s->sd);
++	if (ret)
++		goto err_entity;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_idle(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&s->sd);
++	if (ret)
++		goto err_pm;
++
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	v4l2_subdev_cleanup(&s->sd);
++err_entity:
++	media_entity_cleanup(&s->sd.entity);
++err_ctrls:
++	v4l2_ctrl_handler_free(&s->ctrls);
++err_power:
++	siiri_power_off(dev);
++	return ret;
++}
++
++static void siiri_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct siiri_dev *s = to_siiri(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&s->ctrls);
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		siiri_power_off(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static const struct dev_pm_ops siiri_pm_ops = {
++	SET_RUNTIME_PM_OPS(siiri_power_off, siiri_power_on, NULL)
++};
++
++static const struct of_device_id siiri_of_match[] = {
++	{ .compatible = "microsoft,siiri-ir" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, siiri_of_match);
++
++static struct i2c_driver siiri_i2c_driver = {
++	.driver = {
++		.name = "siiri-ir",
++		.of_match_table = siiri_of_match,
++		.pm = &siiri_pm_ops,
++	},
++	.probe = siiri_probe,
++	.remove = siiri_remove,
++};
++module_i2c_driver(siiri_i2c_driver);
++
++MODULE_DESCRIPTION("Microsoft Siiri (0x0861) Iris NIR camera sensor driver");
++MODULE_LICENSE("GPL");

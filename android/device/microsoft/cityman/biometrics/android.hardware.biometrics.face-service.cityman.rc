@@ -1,0 +1,5 @@
+service vendor.face-cityman /vendor/bin/hw/android.hardware.biometrics.face-service.cityman
+    class hal
+    user system
+    group system camera
+    interface aidl android.hardware.biometrics.face.IFace/default

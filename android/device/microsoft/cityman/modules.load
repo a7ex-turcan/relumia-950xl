@@ -18,5 +18,8 @@ venus-enc
 i2c-qcom-cci
 ccs
 rohm-bu242xx
+siiri-ir
 qcom-camss
 leds-ms-hill
+leds-qcom-pmi8994-ir
+leds-qcom-lpg

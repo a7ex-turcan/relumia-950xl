@@ -70,6 +70,13 @@ on post-fs
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_gamma
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_lsc
     chmod 0664 /sys/bus/i2c/devices/7-003e/ois_mode
+    # Let the Iris biometric HAL (user system, group camera) drive the eye-safe 850 nm IR LED and scanning indicator
+    chown system system /sys/class/leds/ir:iris/brightness
+    chown system system /sys/class/leds/blue:indicator/brightness
+    chown system system /sys/class/leds/red:indicator/brightness
+    chmod 0664 /sys/class/leds/ir:iris/brightness
+    chmod 0664 /sys/class/leds/blue:indicator/brightness
+    chmod 0664 /sys/class/leds/red:indicator/brightness
     # The PMIC watchdog from here on (#46, cityman-wdfeed.c): until now the kernel fed it, for at
     # most watchdog.open_timeout s (the command line), so a boot stuck before this line (the module
     # load above included) resets the phone into the Linux shell
@@ -107,6 +114,8 @@ on post-fs-data
     # NFC (#15): NXP's HAL keeps its config state here (nfc/Nfc.h)
     mkdir /data/vendor/nfc 0770 nfc nfc
     mkdir /data/vendor/nfc/param 0770 nfc nfc
+    # Iris biometric templates (private to Face HAL, mode 0700)
+    mkdir /data/vendor/cityman_iris 0700 system system
 
 on boot
     # Cpusets for the 4+4 big.LITTLE (#9): CPUs 0-3 are the A53s, 4-7 the A57s. init.rc gives

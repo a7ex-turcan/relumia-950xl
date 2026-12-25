@@ -1165,10 +1165,10 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
         return false;
     }
 
-    // Attempt true zero-copy V4L2_MEMORY_DMABUF for standard 1280x960 NV12 photo preview so VFE
-    // 4.6 writes directly into Aperture's gralloc buffers (0.00 ms copy vs 12.5 ms CPU memcpy).
+    // Attempt true zero-copy V4L2_MEMORY_DMABUF for HW PIX NV12 streams (both 1280x960 Photo
+    // preview and 1920x1080 Full HD Video) so VFE 4.6 writes directly into gralloc/encoder buffers.
     const size_t nv12Bytes = static_cast<size_t>(mPixW) * mPixH * 3 / 2;
-    if (tryDmabuf && mPixW == kPixW && mPixH == kPixH && !mVideoOisMode) {
+    if (tryDmabuf && (mPixW % 16 == 0) && (mPixH % 16 == 0)) {
         bool dmabufOk = true;
         for (int i = 0; i < kNumScratchDmabufs; i++) {
             mScratchFds[i] = allocSystemDmabuf(nv12Bytes);
