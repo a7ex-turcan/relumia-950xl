@@ -1,0 +1,778 @@
+From: relumia-950xl
+Subject: [PATCH 0410] ASoC: qcom: qdsp6: add MSM8994 Q6Voice CVD driver (MVM/CVS/CVP)
+
+Implements the exact APPS <-> LPASS Core Voice Driver protocol decoded from
+W10M qcadcm8994.sys and qcadsp8994.mbn over the existing apr_audio_svc channel
+(APR_SVC_ADSP_MVM=0x09, CVS=0x0A, CVP=0x0B) plus CS-Voice FE DAI (id 8) and
+sysfs selftest attribute.
+---
+
+diff -urN a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+--- a/sound/soc/qcom/Kconfig	2026-12-25 16:57:30.897622824 +0000
++++ b/sound/soc/qcom/Kconfig	2026-12-25 16:57:30.897622824 +0000
+@@ -100,6 +100,13 @@
+ 	select QCOM_SCM
+ 	tristate
+ 
++config SND_SOC_QDSP6_VOICE
++	tristate "Qualcomm MSM8994 Q6Voice CVD driver (MVM/CVS/CVP)"
++	depends on QCOM_APR && SND_SOC_QDSP6_AFE
++	help
++	  Core Voice Driver (MVM/CVS/CVP) and CS-Voice FE DAI for Qualcomm
++	  MSM8994 ADSP (qcadsp8994.mbn) over apr_audio_svc.
++
+ config SND_SOC_QDSP6_APM_DAI
+ 	tristate
+ 	select SND_SOC_COMPRESS
+diff -urN a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
+--- a/sound/soc/qcom/qdsp6/Makefile	2026-12-25 16:57:30.897622824 +0000
++++ b/sound/soc/qcom/qdsp6/Makefile	2026-12-25 16:57:30.897622824 +0000
+@@ -11,6 +11,7 @@
+ obj-$(CONFIG_SND_SOC_QDSP6_ROUTING) += q6routing.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM) += q6asm.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += q6asm-dai.o
++obj-$(CONFIG_SND_SOC_QDSP6_VOICE) += q6voice.o
+ 
+ obj-$(CONFIG_SND_SOC_QDSP6_APM) += snd-q6apm.o
+ obj-$(CONFIG_SND_SOC_QDSP6_APM_DAI) += q6apm-dai.o
+diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
+--- a/sound/soc/qcom/qdsp6/q6voice.c	1970-01-01 00:00:00.000000000 +0000
++++ b/sound/soc/qcom/qdsp6/q6voice.c	2026-12-25 16:57:30.897622824 +0000
+@@ -0,0 +1,737 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm Q6Voice Core Voice Driver (CVD) for MSM8994 (Lumia 950 XL, #18).
++ *
++ * Implements the exact APPS <-> LPASS APR protocol decoded from W10M
++ * qcadcm8994.sys and qcadsp8994.mbn over the existing apr_audio_svc channel:
++ *   - MVM (APR_SVC_ADSP_MVM = 0x09): passive control session "default modem voice",
++ *     dual control, attach/detach vocproc, start/stop voice.
++ *   - CVS (APR_SVC_ADSP_CVS = 0x0A): passive control session, TX mute V2.
++ *   - CVP (APR_SVC_ADSP_CVP = 0x0B): full control session V2, enable/disable,
++ *     device switch V2, RX volume steps.
++ *   - ASoC FE DAI "CS-Voice" (id 8) + DAPM mixers hooking onto q6afe-dai's
++ *     SLIMBUS_0_RX, QUAT_MI2S_RX, and SLIMBUS_0_TX widgets.
++ */
++#include <linux/completion.h>
++#include <linux/device.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/soc/qcom/apr.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++#include <sound/soc-dapm.h>
++#include <dt-bindings/sound/qcom,q6afe.h>
++#include "q6afe.h"
++
++/* Verified CVD opcodes from W10M qcadcm8994.sys & qcadsp8994.mbn */
++#define CVD_CMD_DESTROY_SESSION			0x0001003C
++#define VSS_IMVM_CMD_CREATE_PASSIVE_SESSION	0x000110FF
++#define VSS_IMVM_CMD_SET_POLICY_DUAL_CONTROL	0x00011327
++#define VSS_IMVM_CMD_ATTACH_VOCPROC		0x0001123E
++#define VSS_IMVM_CMD_DETACH_VOCPROC		0x0001123F
++#define VSS_IMVM_CMD_START_VOICE		0x00011190
++#define VSS_IMVM_CMD_STOP_VOICE			0x00011192
++
++#define VSS_ISTREAM_CMD_CREATE_PASSIVE_SESSION	0x00011140
++#define VSS_IVOLUME_CMD_MUTE_V2			0x0001138B
++
++#define VSS_IVOCPROC_CMD_CREATE_FULL_V2		0x000112BF
++#define VSS_IVOCPROC_CMD_SET_DEVICE_V2		0x000112C6
++#define VSS_IVOCPROC_CMD_ENABLE			0x000100C6
++#define VSS_IVOCPROC_CMD_DISABLE		0x000110E1
++#define VSS_IVOLUME_CMD_SET_NUM_STEPS		0x00011033
++#define VSS_IVOLUME_CMD_SET_STEP		0x000110EE
++
++#define VSS_ICOMMON_NETWORK_ID_DEFAULT		0x00010037
++#define VSS_IVOCPROC_PROFILE_W10M		0x00010F7C
++#define VSS_IVOCPROC_TOPOLOGY_NONE		0x00010F70
++#define VSS_IVOCPROC_PORT_ID_NONE		0xFFFF
++#define VSS_IVOCPROC_DIRECTION_TX_RX		2
++
++#define Q6VOICE_SESSION_NAME			"default modem voice"
++#define Q6VOICE_SESSION_NAME_LEN		20 /* incl. NUL */
++#define Q6VOICE_CS_VOICE_DAI_ID			8
++#define Q6VOICE_VOL_MAX_STEPS			5
++
++struct q6voice_svc {
++	struct apr_device *adev;
++	struct mutex lock;
++	struct completion wait;
++	u32 expected_opcode;
++	u32 result_status;
++	u16 result_src_port;
++	u32 token;
++};
++
++struct cvp_create_v2_payload {
++	__le16 direction;
++	__le16 tx_port_id;
++	__le32 tx_topology_id;
++	__le16 rx_port_id;
++	__le32 rx_topology_id;
++	__le32 network_id;
++	__le32 profile_id;
++	__le16 ec_ref_port_id;
++} __packed;
++
++struct cvp_set_device_v2_payload {
++	__le16 tx_port_id;
++	__le32 tx_topology_id;
++	__le16 rx_port_id;
++	__le32 rx_topology_id;
++	__le32 profile_id;
++	__le16 ec_ref_port_id;
++} __packed;
++
++struct cvd_mute_v2_payload {
++	__le16 direction;
++	__le16 mute_flag;
++	__le16 ramp_duration_ms;
++} __packed;
++
++struct q6voice_state {
++	struct mutex lock;
++	struct q6voice_svc *mvm;
++	struct q6voice_svc *cvs;
++	struct q6voice_svc *cvp;
++
++	bool active;
++	u16 mvm_handle;
++	u16 cvs_handle;
++	u16 cvp_handle;
++
++	/* Mixer routing & controls */
++	bool route_slim_rx;
++	bool route_quat_rx;
++	bool route_slim_tx;
++	bool tx_mute;
++	int rx_vol_step;
++	char last_selftest[192];
++};
++
++static struct q6voice_state g_voice = {
++	.lock = __MUTEX_INITIALIZER(g_voice.lock),
++	.rx_vol_step = 4,
++};
++
++static int q6voice_apr_cb(struct apr_device *adev, struct apr_resp_pkt *data)
++{
++	struct q6voice_svc *svc = dev_get_drvdata(&adev->dev);
++	struct aprv2_ibasic_rsp_result_t *res = data->payload;
++
++	if (!svc)
++		return 0;
++	if (data->hdr.opcode == APR_RSP_ACCEPTED)
++		return 0;
++	if (data->hdr.opcode == APR_BASIC_RSP_RESULT &&
++	    data->payload_size >= sizeof(*res)) {
++		if (res->opcode == svc->expected_opcode) {
++			svc->result_status = res->status;
++			svc->result_src_port = data->hdr.src_port;
++			complete(&svc->wait);
++		}
++	}
++	return 0;
++}
++
++static int q6voice_send_sync(struct q6voice_svc *svc, u16 dest_port, u32 opcode,
++			     const void *payload, size_t len, u16 *out_port)
++{
++	struct apr_pkt *pkt;
++	size_t pkt_size = APR_HDR_SIZE + len;
++	int ret;
++
++	if (!svc || !svc->adev)
++		return -ENODEV;
++
++	pkt = kzalloc(pkt_size, GFP_KERNEL);
++	if (!pkt)
++		return -ENOMEM;
++
++	mutex_lock(&svc->lock);
++	pkt->hdr.hdr_field = APR_SEQ_CMD_HDR_FIELD;
++	pkt->hdr.pkt_size = pkt_size;
++	pkt->hdr.src_port = 1;
++	pkt->hdr.dest_port = dest_port;
++	pkt->hdr.token = ++svc->token;
++	pkt->hdr.opcode = opcode;
++	if (len && payload)
++		memcpy(pkt->payload, payload, len);
++
++	svc->expected_opcode = opcode;
++	svc->result_status = 0xFFFFFFFF;
++	svc->result_src_port = 0;
++	reinit_completion(&svc->wait);
++
++	ret = apr_send_pkt(svc->adev, pkt);
++	kfree(pkt);
++	if (ret < 0) {
++		mutex_unlock(&svc->lock);
++		return ret;
++	}
++
++	ret = wait_for_completion_timeout(&svc->wait, msecs_to_jiffies(2000));
++	if (!ret) {
++		dev_err(&svc->adev->dev, "CVD cmd 0x%08x timed out\n", opcode);
++		mutex_unlock(&svc->lock);
++		return -ETIMEDOUT;
++	}
++	if (svc->result_status != 0) {
++		dev_err(&svc->adev->dev, "CVD cmd 0x%08x failed: status=0x%x\n",
++			opcode, svc->result_status);
++		mutex_unlock(&svc->lock);
++		return -EIO;
++	}
++	if (out_port)
++		*out_port = svc->result_src_port;
++	mutex_unlock(&svc->lock);
++	return 0;
++}
++
++static u16 q6voice_rx_port_id(struct q6voice_state *v)
++{
++	if (v->route_quat_rx)
++		return q6afe_get_port_id(QUATERNARY_MI2S_RX);
++	return q6afe_get_port_id(SLIMBUS_0_RX);
++}
++
++static u16 q6voice_tx_port_id(struct q6voice_state *v)
++{
++	return q6afe_get_port_id(SLIMBUS_0_TX);
++}
++
++static int q6voice_apply_mute_locked(struct q6voice_state *v)
++{
++	struct cvd_mute_v2_payload p = {
++		.direction = cpu_to_le16(0), /* TX */
++		.mute_flag = cpu_to_le16(v->tx_mute ? 1 : 0),
++		.ramp_duration_ms = cpu_to_le16(40),
++	};
++
++	if (!v->active || !v->cvs_handle)
++		return 0;
++	return q6voice_send_sync(v->cvs, v->cvs_handle, VSS_IVOLUME_CMD_MUTE_V2,
++				 &p, sizeof(p), NULL);
++}
++
++static int q6voice_apply_vol_locked(struct q6voice_state *v)
++{
++	__le32 steps = cpu_to_le32(Q6VOICE_VOL_MAX_STEPS + 1);
++	__le16 idx = cpu_to_le16(clamp(v->rx_vol_step, 0, Q6VOICE_VOL_MAX_STEPS));
++	int ret;
++
++	if (!v->active || !v->cvp_handle)
++		return 0;
++	ret = q6voice_send_sync(v->cvp, v->cvp_handle, VSS_IVOLUME_CMD_SET_NUM_STEPS,
++				&steps, sizeof(steps), NULL);
++	if (ret)
++		return ret;
++	return q6voice_send_sync(v->cvp, v->cvp_handle, VSS_IVOLUME_CMD_SET_STEP,
++				 &idx, sizeof(idx), NULL);
++}
++
++static void q6voice_stop_locked(struct q6voice_state *v)
++{
++	__le16 h;
++
++	if (v->active && v->mvm_handle)
++		q6voice_send_sync(v->mvm, v->mvm_handle, VSS_IMVM_CMD_STOP_VOICE, NULL, 0, NULL);
++	if (v->cvp_handle)
++		q6voice_send_sync(v->cvp, v->cvp_handle, VSS_IVOCPROC_CMD_DISABLE, NULL, 0, NULL);
++	if (v->mvm_handle && v->cvp_handle) {
++		h = cpu_to_le16(v->cvp_handle);
++		q6voice_send_sync(v->mvm, v->mvm_handle, VSS_IMVM_CMD_DETACH_VOCPROC,
++				  &h, sizeof(h), NULL);
++	}
++	if (v->cvp_handle) {
++		q6voice_send_sync(v->cvp, v->cvp_handle, CVD_CMD_DESTROY_SESSION, NULL, 0, NULL);
++		v->cvp_handle = 0;
++	}
++	if (v->cvs_handle) {
++		q6voice_send_sync(v->cvs, v->cvs_handle, CVD_CMD_DESTROY_SESSION, NULL, 0, NULL);
++		v->cvs_handle = 0;
++	}
++	if (v->mvm_handle) {
++		q6voice_send_sync(v->mvm, v->mvm_handle, CVD_CMD_DESTROY_SESSION, NULL, 0, NULL);
++		v->mvm_handle = 0;
++	}
++	v->active = false;
++}
++
++static int q6voice_start_locked(struct q6voice_state *v, u16 rx_port, u16 tx_port)
++{
++	u8 dual_en = 1;
++	__le16 cvp_le;
++	struct cvp_create_v2_payload cvp_cfg = {
++		.direction = cpu_to_le16(VSS_IVOCPROC_DIRECTION_TX_RX),
++		.tx_port_id = cpu_to_le16(tx_port),
++		.tx_topology_id = cpu_to_le32(VSS_IVOCPROC_TOPOLOGY_NONE),
++		.rx_port_id = cpu_to_le16(rx_port),
++		.rx_topology_id = cpu_to_le32(VSS_IVOCPROC_TOPOLOGY_NONE),
++		.network_id = cpu_to_le32(VSS_ICOMMON_NETWORK_ID_DEFAULT),
++		.profile_id = cpu_to_le32(VSS_IVOCPROC_PROFILE_W10M),
++		.ec_ref_port_id = cpu_to_le16(VSS_IVOCPROC_PORT_ID_NONE),
++	};
++	int ret;
++
++	if (v->active)
++		return 0;
++	if (!v->mvm || !v->cvs || !v->cvp)
++		return -ENODEV;
++
++	ret = q6voice_send_sync(v->mvm, 0, VSS_IMVM_CMD_CREATE_PASSIVE_SESSION,
++				Q6VOICE_SESSION_NAME, Q6VOICE_SESSION_NAME_LEN, &v->mvm_handle);
++	if (ret)
++		goto err;
++
++	ret = q6voice_send_sync(v->mvm, v->mvm_handle, VSS_IMVM_CMD_SET_POLICY_DUAL_CONTROL,
++				&dual_en, sizeof(dual_en), NULL);
++	if (ret)
++		goto err;
++
++	ret = q6voice_send_sync(v->cvs, 0, VSS_ISTREAM_CMD_CREATE_PASSIVE_SESSION,
++				Q6VOICE_SESSION_NAME, Q6VOICE_SESSION_NAME_LEN, &v->cvs_handle);
++	if (ret)
++		goto err;
++
++	ret = q6voice_send_sync(v->cvp, 0, VSS_IVOCPROC_CMD_CREATE_FULL_V2,
++				&cvp_cfg, sizeof(cvp_cfg), &v->cvp_handle);
++	if (ret)
++		goto err;
++
++	ret = q6voice_send_sync(v->cvp, v->cvp_handle, VSS_IVOCPROC_CMD_ENABLE, NULL, 0, NULL);
++	if (ret)
++		goto err;
++
++	cvp_le = cpu_to_le16(v->cvp_handle);
++	ret = q6voice_send_sync(v->mvm, v->mvm_handle, VSS_IMVM_CMD_ATTACH_VOCPROC,
++				&cvp_le, sizeof(cvp_le), NULL);
++	if (ret)
++		goto err;
++
++	ret = q6voice_send_sync(v->mvm, v->mvm_handle, VSS_IMVM_CMD_START_VOICE, NULL, 0, NULL);
++	if (ret)
++		goto err;
++
++	v->active = true;
++	q6voice_apply_mute_locked(v);
++	q6voice_apply_vol_locked(v);
++	return 0;
++
++err:
++	q6voice_stop_locked(v);
++	return ret;
++}
++
++/* Sysfs self-test on q6mvm: runs full passive CVD start/stop against live ADSP */
++static ssize_t selftest_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	ssize_t n;
++
++	mutex_lock(&g_voice.lock);
++	n = sysfs_emit(buf, "%s\n", g_voice.last_selftest[0] ? g_voice.last_selftest : "not_run");
++	mutex_unlock(&g_voice.lock);
++	return n;
++}
++
++static ssize_t selftest_store(struct device *dev, struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	u16 mvm_h, cvs_h, cvp_h;
++	int ret;
++
++	mutex_lock(&g_voice.lock);
++	if (g_voice.active) {
++		snprintf(g_voice.last_selftest, sizeof(g_voice.last_selftest), "BUSY");
++		mutex_unlock(&g_voice.lock);
++		return -EBUSY;
++	}
++	ret = q6voice_start_locked(&g_voice,
++				   q6afe_get_port_id(SLIMBUS_0_RX),
++				   q6afe_get_port_id(SLIMBUS_0_TX));
++	mvm_h = g_voice.mvm_handle;
++	cvs_h = g_voice.cvs_handle;
++	cvp_h = g_voice.cvp_handle;
++	if (!ret) {
++		q6voice_stop_locked(&g_voice);
++		snprintf(g_voice.last_selftest, sizeof(g_voice.last_selftest),
++			 "PASS mvm=0x%04x cvs=0x%04x cvp=0x%04x rx=0x%04x tx=0x%04x",
++			 mvm_h, cvs_h, cvp_h,
++			 q6afe_get_port_id(SLIMBUS_0_RX),
++			 q6afe_get_port_id(SLIMBUS_0_TX));
++		dev_info(dev, "q6voice CVD selftest: %s\n", g_voice.last_selftest);
++	} else {
++		snprintf(g_voice.last_selftest, sizeof(g_voice.last_selftest),
++			 "FAIL rc=%d mvm=0x%04x cvs=0x%04x cvp=0x%04x",
++			 ret, mvm_h, cvs_h, cvp_h);
++		dev_err(dev, "q6voice CVD selftest: %s\n", g_voice.last_selftest);
++	}
++	mutex_unlock(&g_voice.lock);
++	return count;
++}
++static DEVICE_ATTR_RW(selftest);
++
++/* --- ASoC FE DAI & DAPM/Mixer Controls --- */
++
++static int q6voice_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
++{
++	int ret;
++
++	mutex_lock(&g_voice.lock);
++	ret = q6voice_start_locked(&g_voice, q6voice_rx_port_id(&g_voice),
++				   q6voice_tx_port_id(&g_voice));
++	mutex_unlock(&g_voice.lock);
++	return ret;
++}
++
++static void q6voice_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
++{
++	mutex_lock(&g_voice.lock);
++	if (g_voice.active)
++		q6voice_stop_locked(&g_voice);
++	mutex_unlock(&g_voice.lock);
++}
++
++static const struct snd_soc_dai_ops q6voice_dai_ops = {
++	.prepare = q6voice_dai_prepare,
++	.shutdown = q6voice_dai_shutdown,
++};
++
++static struct snd_soc_dai_driver q6voice_dais[] = {
++	{
++		.id = Q6VOICE_CS_VOICE_DAI_ID,
++		.name = "CS-Voice",
++		.ops = &q6voice_dai_ops,
++		.playback = {
++			.stream_name = "CS-Voice Playback",
++			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_48000,
++			.formats = SNDRV_PCM_FMTBIT_S16_LE,
++			.channels_min = 1,
++			.channels_max = 2,
++		},
++		.capture = {
++			.stream_name = "CS-Voice Capture",
++			.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_48000,
++			.formats = SNDRV_PCM_FMTBIT_S16_LE,
++			.channels_min = 1,
++			.channels_max = 2,
++		},
++	},
++};
++
++static int q6voice_mixer_get(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++{
++	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
++
++	mutex_lock(&g_voice.lock);
++	switch (mc->shift) {
++	case 0: ucontrol->value.integer.value[0] = g_voice.route_slim_rx; break;
++	case 1: ucontrol->value.integer.value[0] = g_voice.route_quat_rx; break;
++	case 2: ucontrol->value.integer.value[0] = g_voice.route_slim_tx; break;
++	default: ucontrol->value.integer.value[0] = 0; break;
++	}
++	mutex_unlock(&g_voice.lock);
++	return 0;
++}
++
++static int q6voice_mixer_put(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(kcontrol);
++	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
++	bool val = !!ucontrol->value.integer.value[0];
++
++	mutex_lock(&g_voice.lock);
++	switch (mc->shift) {
++	case 0: g_voice.route_slim_rx = val; break;
++	case 1: g_voice.route_quat_rx = val; break;
++	case 2: g_voice.route_slim_tx = val; break;
++	}
++	if (g_voice.active && g_voice.cvp_handle && (mc->shift == 0 || mc->shift == 1) && val) {
++		struct cvp_set_device_v2_payload devcfg = {
++			.tx_port_id = cpu_to_le16(q6voice_tx_port_id(&g_voice)),
++			.tx_topology_id = cpu_to_le32(VSS_IVOCPROC_TOPOLOGY_NONE),
++			.rx_port_id = cpu_to_le16(q6voice_rx_port_id(&g_voice)),
++			.rx_topology_id = cpu_to_le32(VSS_IVOCPROC_TOPOLOGY_NONE),
++			.profile_id = cpu_to_le32(VSS_IVOCPROC_PROFILE_W10M),
++			.ec_ref_port_id = cpu_to_le16(VSS_IVOCPROC_PORT_ID_NONE),
++		};
++		q6voice_send_sync(g_voice.cvp, g_voice.cvp_handle, VSS_IVOCPROC_CMD_DISABLE,
++				  NULL, 0, NULL);
++		q6voice_send_sync(g_voice.cvp, g_voice.cvp_handle, VSS_IVOCPROC_CMD_SET_DEVICE_V2,
++				  &devcfg, sizeof(devcfg), NULL);
++		q6voice_send_sync(g_voice.cvp, g_voice.cvp_handle, VSS_IVOCPROC_CMD_ENABLE,
++				  NULL, 0, NULL);
++	}
++	mutex_unlock(&g_voice.lock);
++
++	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val ? 1 : 0, NULL);
++	return 1;
++}
++
++static int q6voice_mute_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	mutex_lock(&g_voice.lock);
++	u->value.integer.value[0] = g_voice.tx_mute ? 1 : 0;
++	mutex_unlock(&g_voice.lock);
++	return 0;
++}
++
++static int q6voice_mute_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	mutex_lock(&g_voice.lock);
++	g_voice.tx_mute = !!u->value.integer.value[0];
++	q6voice_apply_mute_locked(&g_voice);
++	mutex_unlock(&g_voice.lock);
++	return 1;
++}
++
++static int q6voice_vol_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	mutex_lock(&g_voice.lock);
++	u->value.integer.value[0] = g_voice.rx_vol_step;
++	mutex_unlock(&g_voice.lock);
++	return 0;
++}
++
++static int q6voice_vol_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *u)
++{
++	mutex_lock(&g_voice.lock);
++	g_voice.rx_vol_step = clamp_t(int, u->value.integer.value[0], 0, Q6VOICE_VOL_MAX_STEPS);
++	q6voice_apply_vol_locked(&g_voice);
++	mutex_unlock(&g_voice.lock);
++	return 1;
++}
++
++static const struct snd_kcontrol_new slim_rx_voice_mix[] = {
++	SOC_SINGLE_EXT("CS-Voice", SND_SOC_NOPM, 0, 1, 0, q6voice_mixer_get, q6voice_mixer_put),
++};
++
++static const struct snd_kcontrol_new quat_rx_voice_mix[] = {
++	SOC_SINGLE_EXT("CS-Voice", SND_SOC_NOPM, 1, 1, 0, q6voice_mixer_get, q6voice_mixer_put),
++};
++
++static const struct snd_kcontrol_new cs_voice_cap_mix[] = {
++	SOC_SINGLE_EXT("SLIMBUS_0_TX", SND_SOC_NOPM, 2, 1, 0, q6voice_mixer_get, q6voice_mixer_put),
++};
++
++static const struct snd_kcontrol_new q6voice_controls[] = {
++	SOC_SINGLE_EXT("Voice TX Mute", SND_SOC_NOPM, 0, 1, 0, q6voice_mute_get, q6voice_mute_put),
++	SOC_SINGLE_EXT("Voice RX Volume", SND_SOC_NOPM, 0, Q6VOICE_VOL_MAX_STEPS, 0,
++		       q6voice_vol_get, q6voice_vol_put),
++};
++
++static const struct snd_soc_dapm_widget q6voice_widgets[] = {
++	SND_SOC_DAPM_AIF_IN("CS-Voice_DL", "CS-Voice Playback", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_AIF_OUT("CS-Voice_UL", "CS-Voice Capture", 0, SND_SOC_NOPM, 0, 0),
++	SND_SOC_DAPM_MIXER("SLIMBUS_0_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
++			   slim_rx_voice_mix, ARRAY_SIZE(slim_rx_voice_mix)),
++	SND_SOC_DAPM_MIXER("QUAT_MI2S_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
++			   quat_rx_voice_mix, ARRAY_SIZE(quat_rx_voice_mix)),
++	SND_SOC_DAPM_MIXER("CS-Voice Capture Mixer", SND_SOC_NOPM, 0, 0,
++			   cs_voice_cap_mix, ARRAY_SIZE(cs_voice_cap_mix)),
++};
++
++static const struct snd_soc_dapm_route q6voice_routes[] = {
++	{ "SLIMBUS_0_RX Voice Mixer", "CS-Voice", "CS-Voice_DL" },
++	{ "SLIMBUS_0_RX", NULL, "SLIMBUS_0_RX Voice Mixer" },
++	{ "QUAT_MI2S_RX Voice Mixer", "CS-Voice", "CS-Voice_DL" },
++	{ "QUAT_MI2S_RX", NULL, "QUAT_MI2S_RX Voice Mixer" },
++	{ "CS-Voice Capture Mixer", "SLIMBUS_0_TX", "SLIMBUS_0_TX" },
++	{ "CS-Voice_UL", NULL, "CS-Voice Capture Mixer" },
++};
++
++static int q6voice_of_xlate_dai_name(struct snd_soc_component *component,
++				     const struct of_phandle_args *args,
++				     const char **dai_name)
++{
++	if (args->args_count != 1 || args->args[0] != Q6VOICE_CS_VOICE_DAI_ID)
++		return -EINVAL;
++	*dai_name = q6voice_dais[0].name;
++	return 0;
++}
++
++static const struct snd_soc_component_driver q6voice_component = {
++	.name = "q6voice-dai",
++	.controls = q6voice_controls,
++	.num_controls = ARRAY_SIZE(q6voice_controls),
++	.dapm_widgets = q6voice_widgets,
++	.num_dapm_widgets = ARRAY_SIZE(q6voice_widgets),
++	.dapm_routes = q6voice_routes,
++	.num_dapm_routes = ARRAY_SIZE(q6voice_routes),
++	.of_xlate_dai_name = q6voice_of_xlate_dai_name,
++	.probe_order = SND_SOC_COMP_ORDER_LATE,
++};
++
++static int q6voice_dai_probe(struct platform_device *pdev)
++{
++	return devm_snd_soc_register_component(&pdev->dev, &q6voice_component,
++					       q6voice_dais, ARRAY_SIZE(q6voice_dais));
++}
++
++static const struct of_device_id q6voice_dai_match[] = {
++	{ .compatible = "qcom,q6voice-dais" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, q6voice_dai_match);
++
++static struct platform_driver q6voice_dai_driver = {
++	.probe = q6voice_dai_probe,
++	.driver = {
++		.name = "q6voice-dai",
++		.of_match_table = q6voice_dai_match,
++	},
++};
++
++/* --- APR Services (MVM 0x09, CVS 0x0A, CVP 0x0B) --- */
++
++static struct q6voice_svc *q6voice_svc_alloc(struct apr_device *adev)
++{
++	struct q6voice_svc *svc = devm_kzalloc(&adev->dev, sizeof(*svc), GFP_KERNEL);
++
++	if (!svc)
++		return NULL;
++	svc->adev = adev;
++	mutex_init(&svc->lock);
++	init_completion(&svc->wait);
++	dev_set_drvdata(&adev->dev, svc);
++	return svc;
++}
++
++static int q6mvm_probe(struct apr_device *adev)
++{
++	struct q6voice_svc *svc = q6voice_svc_alloc(adev);
++
++	if (!svc)
++		return -ENOMEM;
++	mutex_lock(&g_voice.lock);
++	g_voice.mvm = svc;
++	mutex_unlock(&g_voice.lock);
++	device_create_file(&adev->dev, &dev_attr_selftest);
++	dev_info(&adev->dev, "Q6Voice MVM (0x%02x) bound on apr_audio_svc\n", adev->svc_id);
++	return of_platform_populate(adev->dev.of_node, NULL, NULL, &adev->dev);
++}
++
++static void q6mvm_remove(struct apr_device *adev)
++{
++	of_platform_depopulate(&adev->dev);
++	device_remove_file(&adev->dev, &dev_attr_selftest);
++	mutex_lock(&g_voice.lock);
++	if (g_voice.active)
++		q6voice_stop_locked(&g_voice);
++	g_voice.mvm = NULL;
++	mutex_unlock(&g_voice.lock);
++}
++
++static int q6cvs_probe(struct apr_device *adev)
++{
++	struct q6voice_svc *svc = q6voice_svc_alloc(adev);
++
++	if (!svc)
++		return -ENOMEM;
++	mutex_lock(&g_voice.lock);
++	g_voice.cvs = svc;
++	mutex_unlock(&g_voice.lock);
++	dev_info(&adev->dev, "Q6Voice CVS (0x%02x) bound on apr_audio_svc\n", adev->svc_id);
++	return 0;
++}
++
++static void q6cvs_remove(struct apr_device *adev)
++{
++	mutex_lock(&g_voice.lock);
++	g_voice.cvs = NULL;
++	mutex_unlock(&g_voice.lock);
++}
++
++static int q6cvp_probe(struct apr_device *adev)
++{
++	struct q6voice_svc *svc = q6voice_svc_alloc(adev);
++
++	if (!svc)
++		return -ENOMEM;
++	mutex_lock(&g_voice.lock);
++	g_voice.cvp = svc;
++	mutex_unlock(&g_voice.lock);
++	dev_info(&adev->dev, "Q6Voice CVP (0x%02x) bound on apr_audio_svc\n", adev->svc_id);
++	return 0;
++}
++
++static void q6cvp_remove(struct apr_device *adev)
++{
++	mutex_lock(&g_voice.lock);
++	g_voice.cvp = NULL;
++	mutex_unlock(&g_voice.lock);
++}
++
++static const struct of_device_id q6mvm_match[] = { { .compatible = "qcom,q6mvm" }, { } };
++static const struct of_device_id q6cvs_match[] = { { .compatible = "qcom,q6cvs" }, { } };
++static const struct of_device_id q6cvp_match[] = { { .compatible = "qcom,q6cvp" }, { } };
++MODULE_DEVICE_TABLE(of, q6mvm_match);
++MODULE_DEVICE_TABLE(of, q6cvs_match);
++MODULE_DEVICE_TABLE(of, q6cvp_match);
++
++static struct apr_driver q6mvm_driver = {
++	.probe = q6mvm_probe,
++	.remove = q6mvm_remove,
++	.callback = q6voice_apr_cb,
++	.driver = { .name = "q6mvm", .of_match_table = q6mvm_match },
++};
++
++static struct apr_driver q6cvs_driver = {
++	.probe = q6cvs_probe,
++	.remove = q6cvs_remove,
++	.callback = q6voice_apr_cb,
++	.driver = { .name = "q6cvs", .of_match_table = q6cvs_match },
++};
++
++static struct apr_driver q6cvp_driver = {
++	.probe = q6cvp_probe,
++	.remove = q6cvp_remove,
++	.callback = q6voice_apr_cb,
++	.driver = { .name = "q6cvp", .of_match_table = q6cvp_match },
++};
++
++static int __init q6voice_init(void)
++{
++	int ret;
++
++	ret = platform_driver_register(&q6voice_dai_driver);
++	if (ret)
++		return ret;
++	ret = apr_driver_register(&q6mvm_driver);
++	if (ret)
++		goto err_dai;
++	ret = apr_driver_register(&q6cvs_driver);
++	if (ret)
++		goto err_mvm;
++	ret = apr_driver_register(&q6cvp_driver);
++	if (ret)
++		goto err_cvs;
++	return 0;
++
++err_cvs:
++	apr_driver_unregister(&q6cvs_driver);
++err_mvm:
++	apr_driver_unregister(&q6mvm_driver);
++err_dai:
++	platform_driver_unregister(&q6voice_dai_driver);
++	return ret;
++}
++
++static void __exit q6voice_exit(void)
++{
++	apr_driver_unregister(&q6cvp_driver);
++	apr_driver_unregister(&q6cvs_driver);
++	apr_driver_unregister(&q6mvm_driver);
++	platform_driver_unregister(&q6voice_dai_driver);
++}
++
++module_init(q6voice_init);
++module_exit(q6voice_exit);
++
++MODULE_DESCRIPTION("Qualcomm MSM8994 Q6Voice CVD driver (MVM/CVS/CVP + CS-Voice DAI)");
++MODULE_LICENSE("GPL");

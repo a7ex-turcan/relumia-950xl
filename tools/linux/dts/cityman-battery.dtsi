@@ -7,7 +7,7 @@
  * only the memory interface's access request, control and address registers (0x4440-0x4443).
  * It also reads (never writes) the charger's status: SMBCHG CHGR 0x1000, BAT_IF 0x1200,
  * USB_CHGPTH 0x1300, DC_CHGPTH 0x1400 (Qi wireless input), and MISC 0x1600, plus PM8994 GPIO 14
- * (WC_DET, active-low Qi pad detect from ACPI \_SB.PMBT).
+ * (WC_DET, active-high Qi pad detect from ACPI \_SB.PMBT; pulled down 10 uA when no pad present).
  */
 
 #include <dt-bindings/gpio/gpio.h>
@@ -19,7 +19,7 @@
 			reg = <0x4000>, <0x4400>, <0x1000>, <0x1200>, <0x1300>, <0x1600>, <0x1400>;
 			reg-names = "soc", "memif", "chgr", "bat-if", "usb-chgpth", "misc",
 				    "dc-chgpth";
-			wc-det-gpios = <&pm8994_gpios 14 GPIO_ACTIVE_LOW>;
+			wc-det-gpios = <&pm8994_gpios 14 GPIO_ACTIVE_HIGH>;
 		};
 	};
 };

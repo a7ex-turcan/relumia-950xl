@@ -14,8 +14,9 @@ When the Hexagon MSS DSP is booted in safe RAM-only EFS mode (`cityman-modem.sh 
 
 | Transport | Device / Socket | Live Verified Services | Primary Consumer |
 |---|---|---|---|
-| **QRTR over SMD** | `AF_QIPCRTR` | `QMI_LOC` (svc `16`, v2) | `android.hardware.gnss-service.cityman` (live GPS/GNSS) |
+| **QRTR over SMD** | `AF_QIPCRTR` | `QMI_LOC` (`0x10`, v2), `QMI_DPM` (`0x2F`), `QMI_IPA` (`0x31`) | `android.hardware.gnss-service.cityman`, `tools/phone/ipa-qmi-test` |
 | **QMUX over SMD** | `/dev/wwan0qmi0` (`rpmsg_wwan_ctrl`) | `CTL` (`0`), `WDS` (`1`), `DMS` (`2`), `NAS` (`3`), `UIM` (`11`), `WMS` (`5`), `VOICE` (`9`), `WDA` (`26`), `DPM` (`47`) | `android.hardware.radio-service.cityman` (`IRadio` V4) |
+| **APR over SMD** | `apr_audio_svc` (`remoteproc@fe200000`) | `MVM` (`0x09`), `CVS` (`0x0A`), `CVP` (`0x0B`) | `q6voice.ko` (`CS-Voice` FE DAI `00-03` + UCM2 `VoiceCall.conf`) |
 
 ## 2. LineageOS 24.0 AIDL `IRadio` V4 HAL (`android/device/microsoft/cityman/radio/`)
 
@@ -42,16 +43,14 @@ When the Hexagon MSS DSP is booted in safe RAM-only EFS mode (`cityman-modem.sh 
   - Raw-IP data format setup (`WDA 0x0020`), `WDS Start/Stop Network Interface` (`0x0020`/`0x0021`), and `WDS Get Runtime Settings` (`0x002D`: IPv4 address, gateway, subnet, DNS1/2, MTU) wired into `setupDataCall()` / `deactivateDataCall()`.
   - Safely checks for an active `rmnet_ipa0` or `rmnet0` netdev before attempting WDS bring-up so data requests degrade cleanly until IPA v2.0 is brought up.
 
-## 3. MSM8994 Packet Data-Plane & Voice Audio Audit (Verified Ground Truth)
+## 3. MSM8994 Packet Data-Plane (`IPA v2.0`) & Voice Audio (`Q6Voice`) — Live Silicon Bring-Up
 
-Audited across ACPI (`dsdt.dsl`), downstream `msm8994.dtsi`, W10M `qcipa8994.sys` / `qcmbb8994.sys`, the 56.3 MB Hexagon MPSS ELF (`qcdsp28994.mbn`), `qcadsp8994.mbn`, and mainline Linux `6.12.121`:
+Decoded directly from W10M `qcipa8994.sys`, `qcadcm8994.sys`, `qcmbb8994.sys`, the 56.3 MB Hexagon MPSS ELF (`qcdsp28994.mbn`), `qcadsp8994.mbn`, ACPI (`dsdt.dsl`), and verified *Live* on MSM8994 silicon (`25 Dec 2026`):
 
-| Subsystem | MSM8994 / Linux 6.12 Ground Truth | Findings |
+| Subsystem | MSM8994 / Linux 6.12 Ground Truth | Live Silicon Status |
 |---|---|---|
-| **Packet Data (`IPA v2.0` vs `qcom_bam_dmux`)** | **`qcom_bam_dmux` does NOT exist on MSM8994; `IPA v2.0` is the sole path** | Verified 5 ways (`dsdt.dsl` `IPA`/`BAME`, downstream `qcom,ipa@fd4c0000`, `qcipa8994.sys`, `0` `bam_dmux`/`a2_bam` symbols in `qcdsp28994.mbn`): MSM8994 has **no APSS A2 BAM-DMUX** interface. Its packet engine is **IPA v2.0** at **`0xFD4C0000`** + **IPA BAM `0xFD4C4000`** (GIC SPI `301`/`300`, `qcom,ee = 2`, `clk_ipa_clk`, `QMI_DPM 0x2F` + `QMI_IPA 0x31`). Mainline Linux 6.12 `drivers/net/ipa/` only supports GSI-based IPA `v3.0+` (`qcom,msm8998-ipa`+), so mobile packet data (`rmnet_ipa0`) requires a dedicated Stage-4 BAM-based IPA v2.0 kernel driver. |
-| **Voice Audio (`Q6Voice` CVD)** | **Out-of-tree `q6voice` patchset required** | `qcadsp8994.mbn` implements Qualcomm CVD (`MVM 0x0A`, `CVS 0x0B`, `CVP 0x0C` with V3 vocproc `0x00011371`) over SMD channel `apr_voice_svc`. Mainline Linux 6.12 `sound/soc/qcom/qdsp6/` has no `q6voice` driver; live voice audio needs the out-of-tree `q6voice` (`q6mvm`/`q6cvs`/`q6cvp`) patchset linking `CS-Voice` to `SLIMBUS_0_RX/TX` & `QUATERNARY_MI2S_RX`. |
+| **Packet Data (`IPA v2.0`, patch `0507`, `cityman-ipa.dtso`)** | **`qcom_bam_dmux` does NOT exist on MSM8994; `IPA v2.0` is the sole path.** Core MMIO is at **`0xFD4E0000`** (`IPA_REG_BASE_OFST_v2_0 = +0x20000` from `0xFD4C0000`; mapping `<0xfd4e0000 0x9000>` structurally walls off `0xFD4C0000..3FFF` and uC `0xFD4F0000..FFFF`). IPA BAM is `qcom,bam-v1.4.0` at `0xFD4C4000` (GIC SPI `300`, `qcom,ee = 2`, `qcom,controlled-remotely`; EE 0 is TZ-protected). Pipes: `3` (CMD), `2` (STATUS), `4` (WWAN TX), `5` (WWAN RX). Cortex-M3 uC FW is embedded in `qcdsp28994.mbn` (`@0x2087b80`) and loaded by MPSS (zero AP FW load / zero TZ SCM calls). | **Verified *Live* (Day-1 `#220`):** `ro_probe=1` + full mode probed `version=0x0a030300`, `sram_size=0x2000`, `sram_baddr=0x0100`, bound all 4 BAM EE 2 channels (`dma=1111`), and registered `rmnet_ipa0` with zero faults. `tools/phone/ipa-qmi-test` over `AF_QIPCRTR` completed both `QMI_IPA (0x31) INIT_MODEM_DRIVER (0x0021)` (exact `qcipa8994.sys` SRAM table layout) and `QMI_DPM (0x2F) OPEN_PORT (0x0020, ep=4 if=0 rx=4 tx=5)` with **`res=0 err=0x0000`**. |
+| **Voice Audio (`Q6Voice` CVD, patch `0410`, `VoiceCall.conf`)** | APPS ↔ ADSP voice CVD runs over the **existing `apr_audio_svc` SMD channel** (`apr_voice_svc` is MODEM ↔ ADSP only) with `MVM (0x09)`, `CVS (0x0A)`, and `CVP (0x0B)`. Exact `qcadcm8994.sys` opcodes: `MVM` `CREATE_PASSIVE_CONTROL_SESSION (0x000110FF)` `"default modem voice"`, `SET_POLICY_DUAL_CONTROL (0x00011327)`, `ATTACH_VOCPROC (0x0001123E)`, `START/STOP_VOICE (0x00011190/0x00011192)`; `CVS` `0x00011140`, `MUTE_V2 (0x0001138B)`; `CVP` `CREATE_FULL_CONTROL_SESSION_V2 (0x000112BF)` (`net=0x00010037`, `prof=0x00010F7C`), `SET_DEVICE_V2 (0x000112C6)`, `ENABLE/DISABLE (0x000100C6/0x000110E1)`, `SET_NUM_STEPS/SET_STEP (0x00011033/0x000110EE)`; common `DESTROY_SESSION (0x0001003C)`. | **Verified *Live* (Day-1 `#220` + Android `#67`):** `q6mvm`, `q6cvs`, `q6cvp` bound on `apr_audio_svc`; `CS-Voice` registered as PCM `00-03` on card `0` (`Lumia 950 XL`); `selftest` passed full passive voice session create/attach/start/mute/vol/stop/destroy against live Hexagon ADSP (`PASS mvm=0x0020 cvs=0x0047 cvp=0x0040 rx=0x4000 tx=0x4001`, `APR_BASIC_RSP_RESULT status=0`). |
 
-### Next Steps (Stage 4 — Physical SIM + Kernel Data/Voice)
-1. Insert a test SIM card to verify live `UIM` provisioning (`0x0038`), `EF_IMSI`/`EF_ICCID`, `NAS` LTE/UMTS registration, `QMI_VOICE` call signaling, and `QMI_WMS` SMS send/receive (all work over `/dev/wwan0qmi0` with zero IPA driver needed).
-2. Port out-of-tree `q6voice` (`apr_voice_svc`) for in-call earpiece/speaker/mic audio routing on `qcadsp8994.mbn`.
-3. Implement a minimal MSM8994 **IPA v2.0** (`0xFD4C0000` / BAM `0xFD4C4000`, EE 2 + `QMI_DPM`/`QMI_IPA`) netdev driver for `rmnet_ipa0` LTE packet data.
+### Remaining Step (Physical SIM Test)
+1. Insert a physical SIM card to verify live `UIM` provisioning (`0x0038`), `EF_IMSI`/`EF_ICCID`, `NAS` LTE/UMTS registration, live `QMI_VOICE` call + `Q6Voice` audio path, `QMI_WMS` SMS send/receive, and live `rmnet_ipa0` QMAP packet data throughput over an active PDP context.

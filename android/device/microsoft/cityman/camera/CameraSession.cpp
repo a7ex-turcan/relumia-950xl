@@ -357,7 +357,19 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
                   << " fmt=0x" << std::hex << static_cast<int32_t>(hs.overrideFormat) << std::dec;
     }
 
-    mCamera.setPreferredPixSize(bestYuvW, bestYuvH, hasVideoEncoder);
+    bool wantHighSpeed60 =
+            (cfg.operationMode ==
+             ::aidl::android::hardware::camera::device::StreamConfigurationMode::CONSTRAINED_HIGH_SPEED_MODE);
+    if (!wantHighSpeed60 && !cfg.sessionParams.metadata.empty()) {
+        const camera_metadata_t* sm =
+                reinterpret_cast<const camera_metadata_t*>(cfg.sessionParams.metadata.data());
+        camera_metadata_ro_entry_t fe {};
+        if (find_camera_metadata_ro_entry(sm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE, &fe) == 0 &&
+            fe.count >= 2 && fe.data.i32[1] >= 50) {
+            wantHighSpeed60 = true;
+        }
+    }
+    mCamera.setPreferredPixSize(bestYuvW, bestYuvH, hasVideoEncoder, wantHighSpeed60);
     if (!mCamera.start()) {
         LOG(ERROR) << "failed to start IMX230 V4L2 pipeline";
         return errStatus(Status::INTERNAL_ERROR);

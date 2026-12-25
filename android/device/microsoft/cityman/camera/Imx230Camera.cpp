@@ -1161,21 +1161,62 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
         setCtrlPath(mDevScaler, kCtrlLinkFreq, 0);
     }
 
-    setSubdevSelection(mDevPixelArray, 0, V4L2_SEL_TGT_CROP, kFullW, kFullH);
-    setSubdevFmt(mDevPixelArray, 0, kFullW, kFullH, kMediaBusFmtSrggb12);
-    if (!mDevBinner.empty()) {
-        setSubdevFmt(mDevBinner, 0, kFullW, kFullH, kMediaBusFmtSrggb12);
-        setSubdevSelection(mDevBinner, 0, V4L2_SEL_TGT_COMPOSE, kRawW, kRawH);
-        setSubdevFmt(mDevBinner, 1, kRawW, kRawH, kMediaBusFmtSrggb12);
+    // Native 16:9 sensor WOI crop (matches W10M 0AEACA05.dcc 0xFF03 5344x3008 -> 2672x1504
+    // and 0xFF0D 5136x2896 -> 4x4 binned 1284x724 @ 60 fps) eliminates wasted VFE rows in video.
+    uint32_t paLeft = 0, paTop = 0, paW = kFullW, paH = kFullH;
+    uint32_t binW = kRawW, binH = kRawH;
+    if (mHighSpeed60 && mSensorCrop16x9) {
+        paLeft = 104;
+        paTop = 560;
+        paW = 5136;
+        paH = 2896;
+        binW = 1284;
+        binH = 724;
+    } else if (mSensorCrop16x9) {
+        paLeft = 0;
+        paTop = 504;
+        paW = 5344;
+        paH = 3008;
+        binW = 2672;
+        binH = 1504;
     }
 
-    if (!setSubdevFmt(mDevScaler, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
-        !setSubdevSelection(mDevScaler, 0, V4L2_SEL_TGT_CROP, kRawW, kRawH) ||
-        !setSubdevFmt(mDevScaler, 1, kRawW, kRawH, kMediaBusFmtSrggb12) ||
-        !setSubdevFmt(mDevPhy, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
-        !setSubdevFmt(mDevCsid, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
-        !setSubdevFmt(mDevIspif, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
-        !setSubdevFmt(mDevVfePix, 0, kRawW, kRawH, kMediaBusFmtSrggb12) ||
+    uint32_t gotBinW = binW, gotBinH = binH;
+    setSubdevSelection(mDevPixelArray, 0, V4L2_SEL_TGT_CROP, paW, paH, nullptr, nullptr, paLeft,
+                       paTop);
+    setSubdevFmt(mDevPixelArray, 0, paW, paH, kMediaBusFmtSrggb12);
+    if (!mDevBinner.empty()) {
+        setSubdevFmt(mDevBinner, 0, paW, paH, kMediaBusFmtSrggb12);
+        setSubdevSelection(mDevBinner, 0, V4L2_SEL_TGT_COMPOSE, binW, binH, &gotBinW, &gotBinH);
+        setSubdevFmt(mDevBinner, 1, gotBinW, gotBinH, kMediaBusFmtSrggb12);
+    }
+    // If 4x4 binning was not accepted by ccs binner, gracefully fall back to 2x2 16:9 2672x1504.
+    if (mHighSpeed60 && (gotBinW != binW || gotBinH != binH)) {
+        LOG(INFO) << "4x4 binner returned " << gotBinW << "x" << gotBinH
+                  << "; falling back to 2x2 16:9 2672x1504";
+        paLeft = 0;
+        paTop = 504;
+        paW = 5344;
+        paH = 3008;
+        binW = 2672;
+        binH = 1504;
+        setSubdevSelection(mDevPixelArray, 0, V4L2_SEL_TGT_CROP, paW, paH, nullptr, nullptr,
+                           paLeft, paTop);
+        setSubdevFmt(mDevPixelArray, 0, paW, paH, kMediaBusFmtSrggb12);
+        setSubdevFmt(mDevBinner, 0, paW, paH, kMediaBusFmtSrggb12);
+        setSubdevSelection(mDevBinner, 0, V4L2_SEL_TGT_COMPOSE, binW, binH, &gotBinW, &gotBinH);
+        setSubdevFmt(mDevBinner, 1, gotBinW, gotBinH, kMediaBusFmtSrggb12);
+    }
+    binW = gotBinW;
+    binH = gotBinH;
+
+    if (!setSubdevFmt(mDevScaler, 0, binW, binH, kMediaBusFmtSrggb12) ||
+        !setSubdevSelection(mDevScaler, 0, V4L2_SEL_TGT_CROP, binW, binH) ||
+        !setSubdevFmt(mDevScaler, 1, binW, binH, kMediaBusFmtSrggb12) ||
+        !setSubdevFmt(mDevPhy, 0, binW, binH, kMediaBusFmtSrggb12) ||
+        !setSubdevFmt(mDevCsid, 0, binW, binH, kMediaBusFmtSrggb12) ||
+        !setSubdevFmt(mDevIspif, 0, binW, binH, kMediaBusFmtSrggb12) ||
+        !setSubdevFmt(mDevVfePix, 0, binW, binH, kMediaBusFmtSrggb12) ||
         !setSubdevSelection(mDevVfePix, 0, V4L2_SEL_TGT_COMPOSE, mPixComposeW, mPixComposeH) ||
         !setSubdevSelection(mDevVfePix, 1, V4L2_SEL_TGT_CROP, mPixW, mPixH, nullptr, nullptr, 0,
                             mPixCropTop) ||
@@ -1190,14 +1231,23 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
             return false;
         }
     }
-    mStreamW = kRawW;
-    mStreamH = kRawH;
+    mStreamW = static_cast<int>(binW);
+    mStreamH = static_cast<int>(binH);
     mUseHwIsp = true;
     querySensorLineNs();
+    setCtrlFd(mPixelArrayFd, kCtrlTestPattern, 0);
+    // Program VBLANK for target rate: 4x4 720p60 -> 60.0 fps (FLL=1107, vblank=383);
+    // 2x2 16:9 1080p30 -> ~32.8 fps (FLL=2024, vblank=520, keeps 30 ms low-light exposure);
+    // 2x2 4:3 Photo -> 31.71 fps (FLL=2094, vblank=86).
+    int targetVblank = 86;
+    if (mHighSpeed60 && binH <= 800) {
+        targetVblank = 383;
+    } else if (mSensorCrop16x9 && binH <= 1600) {
+        targetVblank = mHighSpeed60 ? 86 : 520;
+    }
+    setCtrlFd(mPixelArrayFd, kCtrlVBlank, targetVblank);
     mMaxExposure = queryMaxExposure();
     mExposure = std::min(mExposure, mMaxExposure);
-    setCtrlFd(mPixelArrayFd, kCtrlTestPattern, 0);
-    setCtrlFd(mPixelArrayFd, kCtrlVBlank, 86);
     applyExposureAndGain();
     updateCcmForCct();
     applyHwIspParams(/*force=*/true);
@@ -1709,21 +1759,26 @@ void Imx230Camera::noteSkipped3AFrame() {
     if (mAeSkipFrames > 0) mAeSkipFrames--;
 }
 
-void Imx230Camera::setPreferredPixSize(int w, int h, bool videoMode) {
+void Imx230Camera::setPreferredPixSize(int w, int h, bool videoMode, bool highSpeed60) {
     mVideoOisMode = videoMode;
+    mHighSpeed60 = highSpeed60;
     if (w >= 1920 && h >= 1080 && w * 9 == h * 16) {
+        mSensorCrop16x9 = true;
         mPixComposeW = 1920;
-        mPixComposeH = 1440;
+        mPixComposeH = 1080;
         mPixW = 1920;
         mPixH = 1080;
-        mPixCropTop = 180;
+        mPixCropTop = 0;
     } else if (w >= 1280 && h >= 720 && w * 9 == h * 16) {
+        mSensorCrop16x9 = true;
         mPixComposeW = 1280;
-        mPixComposeH = 960;
+        mPixComposeH = 720;
         mPixW = 1280;
         mPixH = 720;
-        mPixCropTop = 120;
+        mPixCropTop = 0;
     } else {
+        mSensorCrop16x9 = false;
+        mHighSpeed60 = false;
         mPixComposeW = kPixW;
         mPixComposeH = kPixH;
         mPixW = kPixW;

@@ -154,11 +154,11 @@ std::vector<uint8_t> characteristics() {
     const int64_t durations[] = {
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1920, 1080, frame,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 960,  frame,
-            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  frame,
+            HAL_PIXEL_FORMAT_YCBCR_420_888,          1280, 720,  16666666LL,
             HAL_PIXEL_FORMAT_YCBCR_420_888,          640,  480,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1920, 1080, frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  frame,
-            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  frame,
+            HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  16666666LL,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  frame,
             HAL_PIXEL_FORMAT_RAW16,                  5344, 4016, 250000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   5344, 4016, 250000000LL,
@@ -206,7 +206,7 @@ std::vector<uint8_t> characteristics() {
     const uint8_t antibanding[] = {ANDROID_CONTROL_AE_ANTIBANDING_MODE_OFF,
                                    ANDROID_CONTROL_AE_ANTIBANDING_MODE_AUTO};
     add(ANDROID_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, antibanding, std::size(antibanding));
-    const int32_t fpsRanges[] = {10, 30, 15, 30, 15, 15, 30, 30};
+    const int32_t fpsRanges[] = {10, 30, 15, 30, 15, 15, 30, 30, 30, 60, 60, 60};
     add(ANDROID_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, fpsRanges, std::size(fpsRanges));
     const int32_t aeCompRange[] = {-6, 6};
     add(ANDROID_CONTROL_AE_COMPENSATION_RANGE, aeCompRange, 2);

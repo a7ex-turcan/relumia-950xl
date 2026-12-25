@@ -131,7 +131,8 @@ PRODUCT_PACKAGES += \
 
 PRODUCT_COPY_FILES += \
     $(DEVICE_PATH)/ucm2/Lumia_950_XL.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/Lumia_950_XL.conf \
-    $(DEVICE_PATH)/ucm2/HiFi.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/HiFi.conf
+    $(DEVICE_PATH)/ucm2/HiFi.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/HiFi.conf \
+    $(DEVICE_PATH)/ucm2/VoiceCall.conf:$(TARGET_COPY_OUT_VENDOR)/etc/alsa/ucm2/conf.d/Lumia_950_XL/VoiceCall.conf
 
 PRODUCT_VENDOR_PROPERTIES += \
     vendor.audio.mainline.mixer.init=false \

@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): MSM8994 IPA v2.0 + IPA BAM v1.4.0 (EE 2) overlay (#18).
+ *
+ * Verified from W10M qcipa8994.sys, qcdsp28994.mbn, ACPI DSDT (IPA/BAME), and
+ * downstream msm8994.dtsi:
+ *   - IPA BAM @ 0xFD4C4000 (len 0x15820, GIC SPI 300, qcom,bam-v1.4.0, EE 2,
+ *     controlled-remotely; EE 0 is TZ-protected!).
+ *   - IPA Core @ 0xFD4E0000 (IPA_REG_BASE_OFST_v2_0 = +0x20000 from 0xFD4C0000;
+ *     len 0x9000 structurally walls off 0xFD4C0000..3FFF and uC 0xFD4F0000..FFFF).
+ *   - Clocks: RPM_SMD_IPA_CLK (75 MHz) + RPM_SMD_XO_CLK_SRC.
+ *   - Pipes: 3=CMD (AP->IPA), 2=STATUS (IPA->AP), 4=WWAN TX (AP->IPA), 5=WWAN RX (IPA->AP).
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/interconnect/qcom,msm8994.h>
+#include <dt-bindings/interconnect/qcom,rpm-icc.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+&soc {
+	ipa_bam: dma-controller@fd4c4000 {
+		compatible = "qcom,bam-v1.4.0";
+		reg = <0xfd4c4000 0x15820>;
+		interrupts = <GIC_SPI 300 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&rpmcc RPM_SMD_IPA_CLK>;
+		clock-names = "bam_clk";
+		#dma-cells = <1>;
+		qcom,ee = <2>;
+		qcom,controlled-remotely;
+	};
+
+	ipa: ipa@fd4e0000 {
+		compatible = "qcom,msm8994-ipa-v2";
+		reg = <0xfd4e0000 0x9000>;
+		interrupts = <GIC_SPI 301 IRQ_TYPE_EDGE_RISING>;
+		clocks = <&rpmcc RPM_SMD_IPA_CLK>,
+			 <&rpmcc RPM_SMD_XO_CLK_SRC>;
+		clock-names = "core", "xo";
+		interconnects = <&snoc MASTER_IPA RPM_ACTIVE_TAG &bimc SLAVE_EBI_CH0 RPM_ACTIVE_TAG>;
+		interconnect-names = "memory";
+		dmas = <&ipa_bam 3>, <&ipa_bam 2>, <&ipa_bam 4>, <&ipa_bam 5>;
+		dma-names = "cmd", "status", "tx", "rx";
+	};
+};

@@ -29,7 +29,29 @@ diff --git a/drivers/media/i2c/ccs/ccs-core.c b/drivers/media/i2c/ccs/ccs-core.c
  	ccs_get_crop_compose(subdev, sd_state, crops, NULL);
  
  	crops[ssd->sink_pad]->left = 0;
-@@ -3343,7 +3345,7 @@ static int ccs_probe(struct i2c_client *client)
+@@ -2550,9 +2552,18 @@ static int ccs_set_crop(struct v4l2_subdev *subdev,
+ 
+ 	if (ssd != sensor->pixel_array && sel->pad == CCS_PAD_SINK)
+ 		ccs_propagate(subdev, sd_state, sel->which, V4L2_SEL_TGT_CROP);
+-	else if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
+-		 ssd == sensor->pixel_array)
+-		sensor->pa_src = sel->r;
++	else {
++		struct v4l2_mbus_framefmt *fmt =
++			v4l2_subdev_state_get_format(sd_state, sel->pad);
++
++		fmt->width = sel->r.width;
++		fmt->height = sel->r.height;
++		if (sel->which == V4L2_SUBDEV_FORMAT_ACTIVE &&
++		    ssd == sensor->pixel_array) {
++			sensor->pa_src = sel->r;
++			return ccs_pll_blanking_update(sensor);
++		}
++	}
+ 
+ 	return 0;
+ }
+@@ -3343,7 +3354,7 @@ static int ccs_probe(struct i2c_client *client)
  		goto out_power_off;
  	}
  

@@ -60,8 +60,8 @@ class Imx230Camera {
     Imx230Camera();
     ~Imx230Camera();
 
-    // Selects preferred VFE 4.6 HW PIX output size & OIS mode (Photo 4:3 vs Video 16:9).
-    void setPreferredPixSize(int w, int h, bool videoMode);
+    // Selects preferred VFE 4.6 HW PIX output size & OIS mode (Photo 4:3 vs Video 16:9 / 60fps).
+    void setPreferredPixSize(int w, int h, bool videoMode, bool highSpeed60 = false);
     int pixWidth() const { return mPixW; }
     int pixHeight() const { return mPixH; }
     int pixYStride() const { return mPixYStride; }
@@ -197,6 +197,8 @@ class Imx230Camera {
     int mPixComposeH = kPixH;
     int mPixCropTop = 0;
     bool mVideoOisMode = false;
+    bool mSensorCrop16x9 = false;
+    bool mHighSpeed60 = false;
     int64_t mLineNs = 15058LL;
     MmapBuf mBufs[kNumBufs];
 
