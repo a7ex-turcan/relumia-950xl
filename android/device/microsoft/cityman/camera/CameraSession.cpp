@@ -329,9 +329,11 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
         Stream saved = s;
         switch (s.format) {
             case PixelFormat::BLOB:
+            case PixelFormat::RAW16:
             case PixelFormat::YCBCR_420_888:
             case PixelFormat::YV12:
                 hs.overrideFormat = s.format;
+                if (s.format == PixelFormat::RAW16) hs.maxBuffers = 2;
                 break;
             case PixelFormat::IMPLEMENTATION_DEFINED:
                 hs.overrideFormat = PixelFormat::YCBCR_420_888;
@@ -341,7 +343,7 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
                 LOG(ERROR) << "unsupported stream format " << static_cast<int32_t>(s.format);
                 return errStatus(Status::ILLEGAL_ARGUMENT);
         }
-        if (saved.format != PixelFormat::BLOB &&
+        if (saved.format != PixelFormat::BLOB && saved.format != PixelFormat::RAW16 &&
             static_cast<int64_t>(saved.width) * saved.height >
                     static_cast<int64_t>(bestYuvW) * bestYuvH) {
             bestYuvW = saved.width;
@@ -960,7 +962,7 @@ void CameraSession::failRequest(PendingRequest& req) {
 std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_t>& reqSettings,
                                                         int64_t timestampNs,
                                                         uint8_t flashState) const {
-    camera_metadata_t* m = allocate_camera_metadata(48, 1024);
+    camera_metadata_t* m = allocate_camera_metadata(64, 2048);
     auto add = [&](uint32_t tag, const void* data, size_t count) {
         add_camera_metadata_entry(m, tag, data, count);
     };
@@ -1018,6 +1020,21 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_SENSOR_TIMESTAMP, &timestampNs, 1);
     add(ANDROID_SENSOR_EXPOSURE_TIME, &expNs, 1);
     add(ANDROID_SENSOR_SENSITIVITY, &iso, 1);
+    const float dynBlack[4] = {64.0f, 64.0f, 64.0f, 64.0f};
+    const int32_t dynWhite = 1023;
+    const camera_metadata_rational_t neutral[3] = {
+            {10000, std::max(1000, static_cast<int32_t>(mCamera.rGain() * 10000.0f + 0.5f))},
+            {10000, 10000},
+            {10000, std::max(1000, static_cast<int32_t>(mCamera.bGain() * 10000.0f + 0.5f))},
+    };
+    const double isoScale = static_cast<double>(std::max(100, iso)) / 100.0;
+    const double sNoise = 1.8e-4 * isoScale;
+    const double oNoise = 2.0e-6 * isoScale * isoScale;
+    const double noiseProfile[8] = {sNoise, oNoise, sNoise, oNoise, sNoise, oNoise, sNoise, oNoise};
+    add(ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL, dynBlack, 4);
+    add(ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL, &dynWhite, 1);
+    add(ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral, 3);
+    add(ANDROID_SENSOR_NOISE_PROFILE, noiseProfile, 8);
     add(ANDROID_CONTROL_MODE, &ctrlMode, 1);
     add(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
     add(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
@@ -1057,9 +1074,14 @@ void CameraSession::processOne(PendingRequest& req) {
         std::lock_guard<std::mutex> l(mLock);
         for (const auto& pb : req.buffers) {
             auto it = mStreams.find(pb.streamId);
-            if (it != mStreams.end() && it->second.format == PixelFormat::BLOB) {
-                hasBlobStream = true;
-                if (it->second.width > previewSrcW || it->second.height > previewSrcH) {
+            if (it != mStreams.end()) {
+                if (it->second.format == PixelFormat::BLOB) {
+                    hasBlobStream = true;
+                    if (it->second.width > previewSrcW || it->second.height > previewSrcH) {
+                        needFull20MP = true;
+                    }
+                } else if (it->second.format == PixelFormat::RAW16) {
+                    hasBlobStream = true;
                     needFull20MP = true;
                 }
             }
@@ -1097,7 +1119,7 @@ void CameraSession::processOne(PendingRequest& req) {
                 auto it = mStreams.find(pb.streamId);
                 if (it != mStreams.end()) stream = it->second;
             }
-            if (stream.format == PixelFormat::BLOB) continue;
+            if (stream.format == PixelFormat::BLOB || stream.format == PixelFormat::RAW16) continue;
             if (pb.acquireFence >= 0) {
                 sync_wait(pb.acquireFence, 1000);
                 mImporter.closeFence(pb.acquireFence);
@@ -1187,7 +1209,7 @@ void CameraSession::processOne(PendingRequest& req) {
                     auto it = mStreams.find(pb.streamId);
                     if (it != mStreams.end()) stream = it->second;
                 }
-                if (stream.format == PixelFormat::BLOB) continue;
+                if (stream.format == PixelFormat::BLOB || stream.format == PixelFormat::RAW16) continue;
                 if (pb.acquireFence >= 0) {
                     sync_wait(pb.acquireFence, 1000);
                     mImporter.closeFence(pb.acquireFence);
@@ -1305,6 +1327,36 @@ void CameraSession::processOne(PendingRequest& req) {
                     }
                 } else {
                     LOG(ERROR) << "lock BLOB failed for stream " << pb.streamId;
+                }
+            } else if (stream.format == PixelFormat::RAW16) {
+                ::android::Rect rect(stream.width, stream.height);
+                buffer_handle_t h = pb.handle;
+                const uint64_t cpuWrite = static_cast<uint64_t>(BufferUsage::CPU_WRITE_OFTEN);
+                void* ptr = mImporter.lock(h, cpuWrite, rect);
+                if (ptr && !fullResRaw.empty() && stream.width == Imx230Camera::kFullW &&
+                    stream.height == Imx230Camera::kFullH) {
+                    uint32_t strideBytes = 0;
+                    if (mImporter.getMonoPlanarStrideBytes(h, &strideBytes) != 0 ||
+                        strideBytes < static_cast<uint32_t>(stream.width) * 2) {
+                        strideBytes = static_cast<uint32_t>(stream.width) * 2;
+                    }
+                    mCamera.unpackRaw12ToRaw16(fullResRaw.data(), stream.width, stream.height,
+                                               static_cast<uint8_t*>(ptr), strideBytes);
+                    outBuf.status = BufferStatus::OK;
+                    LOG(INFO) << "captured RAW16 DNG buffer " << stream.width << "x"
+                              << stream.height << " (stride=" << strideBytes << " B)";
+                } else {
+                    LOG(ERROR) << "RAW16 lock or capture failed for stream " << pb.streamId;
+                }
+                if (ptr) {
+                    int relFence = mImporter.unlock(h);
+                    if (relFence >= 0) {
+                        native_handle_t* nh = native_handle_create(1, 0);
+                        nh->data[0] = relFence;
+                        outBuf.releaseFence = ::android::dupToAidl(nh);
+                        native_handle_delete(nh);
+                        mImporter.closeFence(relFence);
+                    }
                 }
             } else if (releasedEarly) {
                 outBuf.status = BufferStatus::OK;

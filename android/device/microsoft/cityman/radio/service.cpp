@@ -41,7 +41,7 @@ static std::shared_ptr<T> publishSlotHal(const std::string& slot,
 void runService() {
     android::base::InitLogging(nullptr, android::base::LogdLogger(android::base::RADIO));
     android::base::SetDefaultTag("cityman-radio");
-    LOG(INFO) << "Lumia 950 XL Stage-1 AIDL IRadio V4 HAL starting";
+    LOG(INFO) << "Lumia 950 XL Stage-3 AIDL IRadio V4 HAL starting";
 
     ABinderProcess_setThreadPoolMaxThreadCount(2);
     ABinderProcess_startThreadPool();
@@ -59,8 +59,10 @@ void runService() {
     auto simHal = publishSlotHal<CitymanRadioSim>("slot1", slot1Context, controller);
     publishSlotHal<CitymanRadioNetwork>("slot1", slot1Context, controller);
     publishSlotHal<CitymanRadioData>("slot1", slot1Context, controller);
+    auto voiceHal = publishSlotHal<CitymanRadioVoice>("slot1", slot1Context, controller);
+    auto msgHal = publishSlotHal<CitymanRadioMessaging>("slot1", slot1Context, controller);
 
-    controller->attachHals(configHal, modemHal, simHal);
+    controller->attachHals(configHal, modemHal, simHal, voiceHal, msgHal);
     controller->startWatcher();
 
     // Mark RIL framework link ready: reports UNAVAILABLE when modem=0, OFF/ON when modem=1.

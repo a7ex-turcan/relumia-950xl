@@ -124,8 +124,14 @@ class Imx230Camera {
                             int quality, int orientationDeg, const CropRect& activeCrop,
                             uint8_t* dst, size_t maxDstBytes) const;
 
+    // Multi-threaded NEON unpack of 20 MP RAW12P -> 16-bit RAW_SENSOR (10-bit 0..1023 RGGB).
+    void unpackRaw12ToRaw16(const uint8_t* raw, int width, int height, uint8_t* dst,
+                            uint32_t dstStrideBytes) const;
+
     int64_t exposureNs() const;
     int32_t iso() const;
+    float rGain() const { return mRGain; }
+    float bGain() const { return mBGain; }
     uint8_t aeState() const { return mAeState; }
     uint8_t afState() const { return mAfState; }
     uint8_t lensState() const { return mLensMoving ? 1 : 0; }  // STATIONARY=0, MOVING=1
@@ -248,6 +254,9 @@ class Imx230Camera {
     int mSceneStableFrames = 0;
     int mCafCooldown = 0;
     int mAeSkipFrames = 0;
+    bool mUserAfTrigger = false;
+    bool mUserAfLocked = false;
+    MeteringRegion mSweepAfRegion {};
 
     uint8_t mGammaLut[1024];
     uint16_t mLscLut[65];

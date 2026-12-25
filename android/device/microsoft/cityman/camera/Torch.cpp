@@ -34,7 +34,7 @@ ndk::ScopedAStatus error(Status s) {
 }
 
 std::vector<uint8_t> characteristics() {
-    camera_metadata_t* m = allocate_camera_metadata(96, 4096);
+    camera_metadata_t* m = allocate_camera_metadata(128, 8192);
     std::vector<int32_t> keys;
     auto add = [&](uint32_t tag, const void* data, size_t count) {
         if (add_camera_metadata_entry(m, tag, data, count) == 0) {
@@ -52,8 +52,53 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_FLASH_INFO_AVAILABLE, &flash, 1);
     const uint8_t level = ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL;
     add(ANDROID_INFO_SUPPORTED_HARDWARE_LEVEL, &level, 1);
-    const uint8_t caps[] = {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE};
-    add(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps, 1);
+    const uint8_t caps[] = {ANDROID_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE,
+                            ANDROID_REQUEST_AVAILABLE_CAPABILITIES_RAW};
+    add(ANDROID_REQUEST_AVAILABLE_CAPABILITIES, caps, std::size(caps));
+
+    // Exact W10M 0AEACA05.dcc (0xFE9C PureView DNG profile) static RAW calibration metadata:
+    // 10-bit RGGB sensor unpacked into RAW16 (black=64, white=1023), Standard A (17) & D65 (21).
+    const uint8_t cfa = ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB;
+    add(ANDROID_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &cfa, 1);
+    const int32_t blackLevel[] = {64, 64, 64, 64};
+    add(ANDROID_SENSOR_BLACK_LEVEL_PATTERN, blackLevel, 4);
+    const int32_t whiteLevel = 1023;
+    add(ANDROID_SENSOR_INFO_WHITE_LEVEL, &whiteLevel, 1);
+    const uint8_t refIllum1 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A;
+    const uint8_t refIllum2 = ANDROID_SENSOR_REFERENCE_ILLUMINANT1_D65;
+    add(ANDROID_SENSOR_REFERENCE_ILLUMINANT1, &refIllum1, 1);
+    add(ANDROID_SENSOR_REFERENCE_ILLUMINANT2, &refIllum2, 1);
+    const camera_metadata_rational_t cm1[9] = {
+            {13534, 10000}, {-6400, 10000}, {981, 10000},
+            {-2048, 10000}, {9491, 10000},  {3123, 10000},
+            {791, 10000},   {727, 10000},   {6376, 10000},
+    };
+    const camera_metadata_rational_t cm2[9] = {
+            {10652, 10000}, {-2816, 10000}, {-768, 10000},
+            {-4096, 10000}, {12428, 10000}, {1901, 10000},
+            {-512, 10000},  {2758, 10000},  {7100, 10000},
+    };
+    const camera_metadata_rational_t eye[9] = {
+            {1, 1}, {0, 1}, {0, 1},
+            {0, 1}, {1, 1}, {0, 1},
+            {0, 1}, {0, 1}, {1, 1},
+    };
+    const camera_metadata_rational_t fm1[9] = {
+            {6146, 10000},  {3046, 10000},  {451, 10000},
+            {1256, 10000},  {10748, 10000}, {-2004, 10000},
+            {-2588, 10000}, {-5015, 10000}, {15855, 10000},
+    };
+    const camera_metadata_rational_t fm2[9] = {
+            {7031, 10000}, {2866, 10000},  {-254, 10000},
+            {2431, 10000}, {9904, 10000},  {-2335, 10000},
+            {-324, 10000}, {-2629, 10000}, {11205, 10000},
+    };
+    add(ANDROID_SENSOR_COLOR_TRANSFORM1, cm1, 9);
+    add(ANDROID_SENSOR_COLOR_TRANSFORM2, cm2, 9);
+    add(ANDROID_SENSOR_CALIBRATION_TRANSFORM1, eye, 9);
+    add(ANDROID_SENSOR_CALIBRATION_TRANSFORM2, eye, 9);
+    add(ANDROID_SENSOR_FORWARD_MATRIX1, fm1, 9);
+    add(ANDROID_SENSOR_FORWARD_MATRIX2, fm2, 9);
 
     const int32_t active[] = {0, 0, Imx230Camera::kFullW, Imx230Camera::kFullH};
     add(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, active, 4);
@@ -95,6 +140,7 @@ std::vector<uint8_t> characteristics() {
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  out,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  out,
+            HAL_PIXEL_FORMAT_RAW16,                  5344, 4016, out,
             HAL_PIXEL_FORMAT_BLOB,                   5344, 4016, out,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, out,
             HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, out,
@@ -114,6 +160,7 @@ std::vector<uint8_t> characteristics() {
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 960,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 1280, 720,  frame,
             HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED, 640,  480,  frame,
+            HAL_PIXEL_FORMAT_RAW16,                  5344, 4016, 250000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   5344, 4016, 250000000LL,
             HAL_PIXEL_FORMAT_BLOB,                   2560, 1920, 66666666LL,
             HAL_PIXEL_FORMAT_BLOB,                   1920, 1080, 50000000LL,
@@ -124,6 +171,7 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, durations, std::size(durations));
 
     const int64_t stalls[] = {
+            HAL_PIXEL_FORMAT_RAW16, 5344, 4016, 400000000LL,
             HAL_PIXEL_FORMAT_BLOB, 5344, 4016, 1500000000LL,
             HAL_PIXEL_FORMAT_BLOB, 2560, 1920, 200000000LL,
             HAL_PIXEL_FORMAT_BLOB, 1920, 1080, 150000000LL,
@@ -143,7 +191,7 @@ std::vector<uint8_t> characteristics() {
     const int32_t thumbSizes[] = {0, 0};
     add(ANDROID_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumbSizes, 2);
 
-    const int32_t outStreams[] = {0, 2, 1};
+    const int32_t outStreams[] = {1, 2, 1};
     add(ANDROID_REQUEST_MAX_NUM_OUTPUT_STREAMS, outStreams, 3);
     const uint8_t depth = 4;
     add(ANDROID_REQUEST_PIPELINE_MAX_DEPTH, &depth, 1);
@@ -254,7 +302,11 @@ std::vector<uint8_t> characteristics() {
             ANDROID_LENS_STATE,
             ANDROID_REQUEST_PIPELINE_DEPTH,
             ANDROID_SCALER_CROP_REGION,
+            ANDROID_SENSOR_DYNAMIC_BLACK_LEVEL,
+            ANDROID_SENSOR_DYNAMIC_WHITE_LEVEL,
             ANDROID_SENSOR_EXPOSURE_TIME,
+            ANDROID_SENSOR_NEUTRAL_COLOR_POINT,
+            ANDROID_SENSOR_NOISE_PROFILE,
             ANDROID_SENSOR_SENSITIVITY,
             ANDROID_SENSOR_TIMESTAMP,
     };
@@ -300,6 +352,7 @@ ndk::ScopedAStatus TorchDevice::isStreamCombinationSupported(const StreamConfigu
     for (const auto& s : cfg.streams) {
         switch (s.format) {
             case PixelFormat::BLOB:
+            case PixelFormat::RAW16:
             case PixelFormat::YCBCR_420_888:
             case PixelFormat::YV12:
             case PixelFormat::IMPLEMENTATION_DEFINED:

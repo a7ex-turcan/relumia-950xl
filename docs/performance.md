@@ -1,6 +1,6 @@
 # Android performance on the 950 XL
 
-Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **25 Dec 2026** (LineageOS `super` `f695ba35…`, Android kernel `#64`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
+Where LineageOS's speed stands, what is in place, what was tried and rejected, and what is left. Status: **25 Dec 2026** (LineageOS `super` `83261b99…`, Android kernel `#65`). Native **1440×2560** is the default, with a live **Settings → Display → Screen resolution** switch (`1440×2560` ↔ `1080×1920`, hardware MDP5 plane scaling, automatic `560 ↔ 420 dpi` density scaling, no reboot).
 
 Every figure below is *Live*, measured on this phone. The full data, with the exact commands, is in [log.md](log.md) under the date given. Related issues: [#9](https://github.com/a7ex-turcan/relumia-950xl/issues/9) (display and GPU), [#19](https://github.com/a7ex-turcan/relumia-950xl/issues/19) (CPU clocks and thermal), [#37](https://github.com/a7ex-turcan/relumia-950xl/issues/37) (battery undervoltage), [#41](https://github.com/a7ex-turcan/relumia-950xl/issues/41) (bus clocks), [#42](https://github.com/a7ex-turcan/relumia-950xl/issues/42) (video decode).
 

@@ -17,9 +17,21 @@ Map the carveout in start(), copy the segments, make the writes complete (mb()),
 and unmap it (vunmap flushes the TLB) before auth_and_reset; da_to_va() returns
 NULL while it is unmapped.
 
---- a/drivers/remoteproc/qcom_q6v5_pas.c
-+++ b/drivers/remoteproc/qcom_q6v5_pas.c
-@@ -309,9 +309,19 @@
+Note (#44): on Linux 6.12 vunmap() defers TLB invalidation to the 128 MiB
+lazy vmap purge list, leaving live Normal-NC TLB entries on all 8 cores after
+iounmap(). Call vm_unmap_aliases() synchronously before auth_and_reset.
+
+--- a/drivers/remoteproc/qcom_q6v5_pas.c	2026-12-25 15:08:07.507485004 +0000
++++ b/drivers/remoteproc/qcom_q6v5_pas.c	2026-12-25 15:08:07.507485004 +0000
+@@ -25,6 +25,7 @@
+ #include <linux/soc/qcom/mdt_loader.h>
+ #include <linux/soc/qcom/smem.h>
+ #include <linux/soc/qcom/smem_state.h>
++#include <linux/vmalloc.h>
+ 
+ #include "qcom_common.h"
+ #include "qcom_pil_info.h"
+@@ -309,9 +310,25 @@
  	if (ret)
  		goto disable_px_supply;
  
@@ -31,15 +43,21 @@ NULL while it is unmapped.
  	ret = qcom_mdt_load_no_init(pas->dev, pas->firmware, rproc->firmware, pas->pas_id,
  				    pas->mem_region, pas->mem_phys, pas->mem_size,
  				    &pas->mem_reloc);
-+	/* the writes land before TrustZone locks the region, and no mapping of it is left */
++	/*
++	 * Ensure writes land, unmap the Normal-NC carveout, and synchronously
++	 * flush lazy vmalloc/ioremap TLB entries across all CPUs before
++	 * TrustZone locks the XPU region (otherwise stale TLB entries permit
++	 * speculative reads -> TZ PS_HOLD reset, #44).
++	 */
 +	mb();
 +	iounmap(pas->mem_region);
 +	pas->mem_region = NULL;
++	vm_unmap_aliases();
 +	mb();
  	if (ret)
  		goto release_pas_metadata;
  
-@@ -423,7 +433,7 @@
+@@ -423,7 +440,7 @@
  	if (is_iomem)
  		*is_iomem = true;
  
@@ -48,7 +66,7 @@ NULL while it is unmapped.
  }
  
  static unsigned long qcom_pas_panic(struct rproc *rproc)
-@@ -564,13 +574,6 @@
+@@ -564,13 +581,6 @@
  
  	pas->mem_phys = pas->mem_reloc = rmem->base;
  	pas->mem_size = rmem->size;

@@ -56,4 +56,9 @@
 
     <!-- 3.5 mm audio jack detection via Linux input SW_HEADPHONE_INSERT / SW_MICROPHONE_INSERT (#14) -->
     <bool name="config_useDevInputEventForAudioJack">true</bool>
+
+    <!-- Android 17 Desktop Mode / Continuum readiness for external USB-C DisplayPort monitors (#20) -->
+    <bool name="config_isDesktopModeSupported">true</bool>
+    <bool name="config_isDesktopModeDevOptionSupported">true</bool>
+    <bool name="config_enterDesktopByDefaultOnFreeformDisplay">true</bool>
 </resources>

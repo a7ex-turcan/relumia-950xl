@@ -11,8 +11,8 @@ Enables Analogix ANX7816 on the Microsoft Lumia 950 XL (cityman):
 ---
 
 diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
---- a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
-+++ b/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
+--- a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c	2026-12-25 15:08:07.537484999 +0000
++++ b/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c	2026-12-25 15:08:07.537484999 +0000
 @@ -5,6 +5,7 @@
   * Based on anx7808 driver obtained from chromeos with copyright:
   * Copyright(c) 2013, Google Inc.
@@ -161,15 +161,14 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
 +	pdata->xtal_clk = devm_clk_get_optional(dev, "xtal");
 +	if (IS_ERR(pdata->xtal_clk))
 +		return PTR_ERR(pdata->xtal_clk);
- 
--		return PTR_ERR(pdata->dvdd10);
++
 +	if (of_property_read_u32(dev->of_node, "clock-frequency", &xtal_hz) &&
 +	    pdata->xtal_clk) {
 +		unsigned long rate = clk_get_rate(pdata->xtal_clk);
 +
 +		if (rate)
 +			xtal_hz = rate;
- 	}
++	}
 +	if (xtal_hz <= 21000000) {
 +		pdata->xtal_100k = 192;
 +		pdata->xtal_sel = SP_XTAL_FRQ_19M2;
@@ -178,8 +177,7 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
 +		pdata->xtal_sel = SP_XTAL_FRQ_27M;
 +	}
  
--	/* GPIO for HPD */
--	pdata->gpiod_hpd = devm_gpiod_get(dev, "hpd", GPIOD_IN);
+-		return PTR_ERR(pdata->dvdd10);
 +	/* Optional 1.0V digital core power regulator */
 +	pdata->dvdd10 = devm_regulator_get_optional(dev, "dvdd10");
 +	if (IS_ERR(pdata->dvdd10)) {
@@ -187,8 +185,10 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
 +			pdata->dvdd10 = NULL;
 +		else
 +			return PTR_ERR(pdata->dvdd10);
-+	}
-+
+ 	}
+ 
+-	/* GPIO for HPD */
+-	pdata->gpiod_hpd = devm_gpiod_get(dev, "hpd", GPIOD_IN);
 +	/* Optional GPIO for HPD (absent when HPD is delivered over USB-C PD VDM) */
 +	pdata->gpiod_hpd = devm_gpiod_get_optional(dev, "hpd", GPIOD_IN);
  	if (IS_ERR(pdata->gpiod_hpd))
@@ -291,7 +291,124 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
  						       adjusted_mode);
  	if (err) {
  		DRM_ERROR("Failed to setup AVI infoframe: %d\n", err);
-@@ -1025,6 +1111,9 @@
+@@ -1002,6 +1088,80 @@
+ 	mutex_unlock(&anx78xx->lock);
+ }
+ 
++
++/*
++ * Configure ANX7816 DisplayPort audio engine from incoming HDMI audio packets,
++ * matching W10M hdmidpi.sys sp_tx_config_audio() (0x404a98..0x404c52):
++ * copies IEC60958 Channel Status (RX_P0 0xC7..0xCB -> TX_P2 0xD0..0xD4),
++ * selects 2-ch vs 8-ch layout (TX_P2 0xD5), sets TX_P1 audio FIFO/M_AUD
++ * registers (0x5F/0x60/0x67..0x69), and unmutes audio.
++ */
++static int anx78xx_config_dp_audio(struct anx78xx *anx78xx)
++{
++	unsigned int val, layout, link_bw, fs_code;
++	u8 ch_status[5];
++	int i, err;
++
++	err = regmap_read(anx78xx->map[I2C_IDX_TX_P0], SP_DP_MAIN_LINK_BW_SET_REG,
++			  &link_bw);
++	if (err)
++		return err;
++
++	for (i = 0; i < 5; i++) {
++		err = regmap_read(anx78xx->map[I2C_IDX_RX_P0],
++				  SP_AUD_SPDIF_CH_STATUS_BASE + i, &val);
++		if (err)
++			return err;
++		ch_status[i] = val & 0xff;
++	}
++	fs_code = ch_status[3] & 0x0f;
++
++	/* Program audio FIFO / HBLANK threshold (defaults for 48 kHz @ 2.7/5.4G) */
++	if (link_bw == DP_LINK_BW_1_62) {
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL4_REG, 0x02);
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL5_REG, 0x00);
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL6_REG, 0x00);
++	} else {
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL4_REG,
++			     (fs_code == 0x0e || fs_code == 0x0c) ? 0x08 : 0x04);
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL5_REG, 0x00);
++		regmap_write(anx78xx->map[I2C_IDX_TX_P1], SP_AUD_INTERFACE_CTRL6_REG, 0x00);
++	}
++
++	/* Enable DP audio interface and M_AUD auto-adjust */
++	err = anx78xx_clear_bits(anx78xx->map[I2C_IDX_TX_P1],
++				 SP_AUD_INTERFACE_CTRL0_REG,
++				 SP_AUD_INTERFACE_DISABLE);
++	if (err)
++		return err;
++	err = anx78xx_set_bits(anx78xx->map[I2C_IDX_TX_P1],
++			       SP_AUD_INTERFACE_CTRL2_REG, SP_M_AUD_ADJUST_ST);
++	if (err)
++		return err;
++
++	/* 2-ch vs 8-ch audio layout from HDMI status register bit 3 */
++	err = regmap_read(anx78xx->map[I2C_IDX_RX_P0], SP_HDMI_STATUS_REG, &layout);
++	if (err)
++		return err;
++	if (layout & BIT(3))
++		anx78xx_set_bits(anx78xx->map[I2C_IDX_TX_P2], 0xd5, 0xe1);
++	else
++		anx78xx_clear_bits(anx78xx->map[I2C_IDX_TX_P2], 0xd5, 0xe1);
++
++	/* Copy 5 IEC60958 Channel Status bytes to TX_P2 0xD0..0xD4 */
++	for (i = 0; i < 5; i++)
++		regmap_write(anx78xx->map[I2C_IDX_TX_P2], 0xd0 + i, ch_status[i]);
++
++	/* Enable DP audio stream & clear HDMI audio mute */
++	anx78xx_clear_bits(anx78xx->map[I2C_IDX_TX_P2], SP_POWERDOWN_CTRL_REG,
++			   SP_AUDIO_PD);
++	anx78xx_set_bits(anx78xx->map[I2C_IDX_TX_P2], 0x82, BIT(0));
++	anx78xx_clear_bits(anx78xx->map[I2C_IDX_RX_P0], SP_HDMI_MUTE_CTRL_REG,
++			   SP_AUD_MUTE);
++
++	return 0;
++}
++
+ static void anx78xx_bridge_enable(struct drm_bridge *bridge)
+ {
+ 	struct anx78xx *anx78xx = bridge_to_anx78xx(bridge);
+@@ -1016,6 +1176,35 @@
+ 	err = anx78xx_set_hpd(anx78xx);
+ 	if (err)
+ 		DRM_ERROR("Failed to set HPD: %d\n", err);
++
++	/*
++	 * When INTP IRQ is not wired (USB-C OOB HPD mode), poll for incoming
++	 * HDMI TMDS clock/DE, run DP link training, and enable DP video+audio.
++	 */
++	if (!anx78xx->pdata.intp_irq) {
++		unsigned int val = 0;
++		int tries;
++
++		for (tries = 0; tries < 20; tries++) {
++			if (!regmap_read(anx78xx->map[I2C_IDX_RX_P0],
++					 SP_SYSTEM_STATUS_REG, &val) &&
++			    (val & (SP_TMDS_CLOCK_DET | SP_TMDS_DE_DET)) ==
++			    (SP_TMDS_CLOCK_DET | SP_TMDS_DE_DET))
++				break;
++			msleep(10);
++		}
++		if (!anx78xx_dp_link_training(anx78xx)) {
++			for (tries = 0; tries < 20; tries++) {
++				if (!regmap_read(anx78xx->map[I2C_IDX_TX_P0],
++						 SP_DP_LT_CTRL_REG, &val) &&
++				    !(val & SP_LT_EN))
++					break;
++				msleep(10);
++			}
++			anx78xx_config_dp_output(anx78xx);
++			anx78xx_config_dp_audio(anx78xx);
++		}
++	}
+ }
+ 
+ static const struct drm_bridge_funcs anx78xx_bridge_funcs = {
+@@ -1025,6 +1214,9 @@
  	.disable = anx78xx_bridge_disable,
  	.mode_set = anx78xx_bridge_mode_set,
  	.enable = anx78xx_bridge_enable,
@@ -301,7 +418,16 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
  };
  
  static irqreturn_t anx78xx_hpd_threaded_handler(int irq, void *data)
-@@ -1184,8 +1273,13 @@
+@@ -1063,6 +1255,8 @@
+ 	if (irq & SP_TRAINING_FINISH) {
+ 		DRM_DEBUG_KMS("IRQ: hardware link training finished\n");
+ 		err = anx78xx_config_dp_output(anx78xx);
++		if (!err)
++			anx78xx_config_dp_audio(anx78xx);
+ 	}
+ 
+ 	return err;
+@@ -1184,8 +1378,13 @@
  unlock:
  	mutex_unlock(&anx78xx->lock);
  
@@ -317,7 +443,7 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
  
  	return IRQ_HANDLED;
  }
-@@ -1241,34 +1335,39 @@
+@@ -1241,34 +1440,39 @@
  		return err;
  	}
  
@@ -376,7 +502,7 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
  						       &anx78xx_regmap_config);
  		if (IS_ERR(anx78xx->map[i])) {
  			err = PTR_ERR(anx78xx->map[i]);
-@@ -1314,31 +1413,38 @@
+@@ -1314,31 +1518,38 @@
  		goto err_poweroff;
  	}
  

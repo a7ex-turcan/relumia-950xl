@@ -19,6 +19,8 @@
 #include <dt-bindings/clock/qcom,rpmcc.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 
 &tlmm {
 	cityman_spi10_default: cityman-spi10-default-state {
@@ -154,6 +156,7 @@
 		phy-names = "hdmi";
 
 		power-domains = <&mmcc MDSS_GDSC>;
+		#sound-dai-cells = <1>;
 
 		ports {
 			#address-cells = <1>;
@@ -186,6 +189,40 @@
 			mdp5_intf3_out: endpoint {
 				remote-endpoint = <&mdss_hdmi_in>;
 			};
+		};
+	};
+};
+
+&q6afedai {
+	dai@8 {
+		reg = <HDMI_RX>;
+	};
+};
+
+&q6asmdai {
+	dai@3 {
+		reg = <3>;
+	};
+};
+
+&{/sound} {
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	hdmi-dai-link {
+		link-name = "HDMI";
+		cpu {
+			sound-dai = <&q6afedai HDMI_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&mdss_hdmi 0>;
 		};
 	};
 };

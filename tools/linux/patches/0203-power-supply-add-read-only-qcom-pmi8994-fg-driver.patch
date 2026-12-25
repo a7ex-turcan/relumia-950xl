@@ -22,8 +22,8 @@ gauge's settings, its SRAM or any charger register. The owner approved exactly t
 writes on 16 Dec (#11).
 
 diff -urN a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
---- a/drivers/power/supply/Kconfig
-+++ b/drivers/power/supply/Kconfig
+--- a/drivers/power/supply/Kconfig	2026-12-25 15:08:07.517484999 +0000
++++ b/drivers/power/supply/Kconfig	2026-12-25 15:08:07.517484999 +0000
 @@ -999,6 +999,17 @@
  	  device is off or suspended, the functionality of this driver is
  	  limited to reporting capacity only.
@@ -43,8 +43,8 @@ diff -urN a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
  	tristate "Qualcomm PMI8998 PMIC charger driver"
  	depends on MFD_SPMI_PMIC
 diff -urN a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
---- a/drivers/power/supply/Makefile
-+++ b/drivers/power/supply/Makefile
+--- a/drivers/power/supply/Makefile	2026-12-25 15:08:07.527484999 +0000
++++ b/drivers/power/supply/Makefile	2026-12-25 15:08:07.517484999 +0000
 @@ -116,4 +116,5 @@
  obj-$(CONFIG_CHARGER_SURFACE)	+= surface_charger.o
  obj-$(CONFIG_BATTERY_UG3105)	+= ug3105_battery.o
@@ -52,9 +52,9 @@ diff -urN a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
 +obj-$(CONFIG_BATTERY_QCOM_PMI8994_FG)	+= qcom_pmi8994_fg.o
  obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
 diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_pmi8994_fg.c
---- a/drivers/power/supply/qcom_pmi8994_fg.c
-+++ b/drivers/power/supply/qcom_pmi8994_fg.c
-@@ -0,0 +1,649 @@
+--- a/drivers/power/supply/qcom_pmi8994_fg.c	2026-12-25 15:08:07.527484999 +0000
++++ b/drivers/power/supply/qcom_pmi8994_fg.c	2026-12-25 15:08:07.527484999 +0000
+@@ -0,0 +1,764 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Read-only battery monitor for the fuel gauge (FG) of the Qualcomm PMI8994 PMIC, as a
@@ -78,6 +78,7 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +#include <linux/bitfield.h>
 +#include <linux/bitops.h>
 +#include <linux/bits.h>
++#include <linux/gpio/consumer.h>
 +#include <linux/jiffies.h>
 +#include <linux/kernel.h>
 +#include <linux/mod_devicetable.h>
@@ -123,6 +124,7 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +#define CHGR_SUBTYPE		0x01
 +#define BAT_IF_SUBTYPE		0x03
 +#define USB_CHGPTH_SUBTYPE	0x04
++#define DC_CHGPTH_SUBTYPE	0x05
 +#define MISC_SUBTYPE		0x07
 +#define RT_STS			0x10
 +#define CHGR_STS		0x0e
@@ -148,6 +150,10 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +#define USB_RT_OV		BIT(1)
 +#define USB_RT_SRC_DET		BIT(2)
 +#define MISC_IDEV_STS		0x08		/* APSD result in bits 7:4 */
++#define DCIN_INPUT_STS		0x08		/* PMI8994 DC_CHGPTH input present */
++#define DCIN_RT_UV		BIT(0)
++#define DCIN_RT_OV		BIT(1)
++#define DCIN_IL_CFG		0xf2		/* bits 4:0, same ilim_ma_8994 table */
 +
 +/* PMI8994 tables, from qpnp-smbcharger: input/fast-charge current codes and termination */
 +static const u16 ilim_ma_8994[] = {
@@ -168,12 +174,15 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	struct power_supply *psy;
 +	struct mutex lock;
 +	struct power_supply *usb_psy;
++	struct power_supply *wireless_psy;
++	struct gpio_desc *wc_det_gpiod;
 +	u32 soc_base;
 +	u32 memif_base;
 +	u32 chgr_base;
 +	u32 bat_if_base;
 +	u32 usb_base;
 +	u32 misc_base;
++	u32 dc_base;
 +	unsigned long updated;		/* jiffies of the last SRAM read */
 +	bool valid;
 +	int voltage_uv;
@@ -589,6 +598,86 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	.get_property = usb_get_property,
 +};
 +
++
++static bool chg_wireless_online(struct pmi8994_fg *fg)
++{
++	unsigned int rt = DCIN_RT_UV, sts = 0;
++
++	if (fg->wc_det_gpiod && gpiod_get_value_cansleep(fg->wc_det_gpiod) > 0)
++		return true;
++	if (!fg->dc_base)
++		return false;
++	if (regmap_read(fg->regmap, fg->dc_base + RT_STS, &rt) ||
++	    regmap_read(fg->regmap, fg->dc_base + DCIN_INPUT_STS, &sts))
++		return false;
++	return !(rt & (DCIN_RT_UV | DCIN_RT_OV)) && (sts != 0);
++}
++
++static int chg_wireless_current_max(struct pmi8994_fg *fg, int *ua)
++{
++	unsigned int cfg;
++	int ret;
++
++	if (!fg->dc_base)
++		return -ENODEV;
++	ret = regmap_read(fg->regmap, fg->dc_base + DCIN_IL_CFG, &cfg);
++	if (ret)
++		return ret;
++	*ua = ilim_ma_8994[FIELD_GET(USB_ICL_CODE, cfg)] * 1000;
++	return 0;
++}
++
++static int chg_wireless_health(struct pmi8994_fg *fg, int *health)
++{
++	unsigned int rt;
++	int ret;
++
++	if (!fg->dc_base) {
++		*health = POWER_SUPPLY_HEALTH_UNKNOWN;
++		return 0;
++	}
++	ret = regmap_read(fg->regmap, fg->dc_base + RT_STS, &rt);
++	if (ret)
++		return ret;
++	if (rt & DCIN_RT_OV)
++		*health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++	else
++		*health = POWER_SUPPLY_HEALTH_GOOD;
++	return 0;
++}
++
++static enum power_supply_property wireless_props[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_CURRENT_MAX,
++	POWER_SUPPLY_PROP_HEALTH,
++};
++
++static int wireless_get_property(struct power_supply *psy, enum power_supply_property psp,
++				 union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = chg_wireless_online(fg);
++		return 0;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
++		return chg_wireless_current_max(fg, &val->intval);
++	case POWER_SUPPLY_PROP_HEALTH:
++		return chg_wireless_health(fg, &val->intval);
++	default:
++		return -EINVAL;
++	}
++}
++
++static const struct power_supply_desc wireless_desc = {
++	.name = "wireless",
++	.type = POWER_SUPPLY_TYPE_WIRELESS,
++	.properties = wireless_props,
++	.num_properties = ARRAY_SIZE(wireless_props),
++	.get_property = wireless_get_property,
++};
++
 +static int fg_check_type(struct pmi8994_fg *fg, u32 base, unsigned int ptype,
 +			 unsigned int subtype)
 +{
@@ -613,8 +702,9 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	unsigned int rev, req;
 +	struct power_supply_config ucfg = {};
 +	int st, ct, icl;
-+	u32 reg[6];
-+	int ret, cap;
++	struct power_supply_config wcfg = {};
++	u32 reg[7];
++	int ret, cap, nreg;
 +
 +	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
 +	if (!fg)
@@ -626,15 +716,24 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	if (!fg->regmap)
 +		return dev_err_probe(dev, -ENODEV, "no regmap\n");
 +
-+	ret = device_property_read_u32_array(dev, "reg", reg, ARRAY_SIZE(reg));
++	nreg = device_property_count_u32(dev, "reg");
++	if (nreg < 6 || nreg > ARRAY_SIZE(reg))
++		return dev_err_probe(dev, -EINVAL, "need 6 or 7 reg bases (got %d)\n", nreg);
++	ret = device_property_read_u32_array(dev, "reg", reg, nreg);
 +	if (ret)
-+		return dev_err_probe(dev, ret, "need the FG SOC, memory interface, CHGR, BAT_IF, USB_CHGPTH and MISC bases\n");
++		return dev_err_probe(dev, ret, "failed to read reg bases\n");
 +	fg->soc_base = reg[0];
 +	fg->memif_base = reg[1];
 +	fg->chgr_base = reg[2];
 +	fg->bat_if_base = reg[3];
 +	fg->usb_base = reg[4];
 +	fg->misc_base = reg[5];
++	if (nreg >= 7)
++		fg->dc_base = reg[6];
++
++	fg->wc_det_gpiod = devm_gpiod_get_optional(dev, "wc-det", GPIOD_IN);
++	if (IS_ERR(fg->wc_det_gpiod))
++		return dev_err_probe(dev, PTR_ERR(fg->wc_det_gpiod), "failed to get wc-det gpio\n");
 +
 +	ret = fg_check_type(fg, fg->soc_base, FG_TYPE, FG_SOC_SUBTYPE) ?:
 +	      fg_check_type(fg, fg->memif_base, FG_TYPE, FG_MEMIF_SUBTYPE) ?:
@@ -644,6 +743,11 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	      fg_check_type(fg, fg->misc_base, CHG_TYPE, MISC_SUBTYPE);
 +	if (ret)
 +		return ret;
++	if (fg->dc_base) {
++		ret = fg_check_type(fg, fg->dc_base, CHG_TYPE, DC_CHGPTH_SUBTYPE);
++		if (ret)
++			return ret;
++	}
 +
 +	ret = regmap_read(fg->regmap, fg->memif_base + MEMIF_DIG_MAJOR, &rev) ?:
 +	      regmap_read(fg->regmap, fg->memif_base + MEMIF_CFG, &req);
@@ -683,6 +787,17 @@ diff -urN a/drivers/power/supply/qcom_pmi8994_fg.c b/drivers/power/supply/qcom_p
 +	fg->usb_psy = devm_power_supply_register(dev, &usb_desc, &ucfg);
 +	if (IS_ERR(fg->usb_psy))
 +		return dev_err_probe(dev, PTR_ERR(fg->usb_psy), "failed to register usb\n");
++
++	if (fg->dc_base || fg->wc_det_gpiod) {
++		wcfg.drv_data = fg;
++		fg->wireless_psy = devm_power_supply_register(dev, &wireless_desc, &wcfg);
++		if (IS_ERR(fg->wireless_psy))
++			return dev_err_probe(dev, PTR_ERR(fg->wireless_psy),
++					     "failed to register wireless\n");
++		dev_info(dev, "wireless: %s (dc_base=0x%04x, wc_det=%s)\n",
++			 chg_wireless_online(fg) ? "online" : "offline",
++			 fg->dc_base, fg->wc_det_gpiod ? "yes" : "no");
++	}
 +
 +	return 0;
 +}

@@ -96,11 +96,14 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml
 
-# Cellular/RIL Stage 1 (#18): AIDL IRadio V4 HAL via libminradio + /dev/wwan0qmi0 (opt-in via persist.debug.cityman.modem=1)
+# Cellular/RIL Stage 3 (#18): AIDL IRadio V4 HAL (Config/Modem/Sim/Network/Data/Voice/Messaging)
+# via libminradio + /dev/wwan0qmi0 (opt-in via persist.debug.cityman.modem=1, 0% idle CPU when 0)
 PRODUCT_PACKAGES += \
     android.hardware.radio-service.cityman
 PRODUCT_COPY_FILES += \
-    frameworks/native/data/etc/android.hardware.telephony.data.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.data.xml
+    frameworks/native/data/etc/android.hardware.telephony.data.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.data.xml \
+    frameworks/native/data/etc/android.hardware.telephony.calling.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.calling.xml \
+    frameworks/native/data/etc/android.hardware.telephony.messaging.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.messaging.xml
 
 # Windows Hello 850 nm NIR Iris Biometric HAL: AIDL IFace V5 backed by Siiri (0x0861) + eye-safe PMI8994 IR LED
 PRODUCT_PACKAGES += \
@@ -156,7 +159,8 @@ PRODUCT_VENDOR_PROPERTIES += \
     vendor.sensors.wait_for_sensors_timeout_ms=10000
 
 PRODUCT_COPY_FILES += \
-    frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml
+    frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml \
+    frameworks/native/data/etc/android.software.freeform_window_management.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.freeform_window_management.xml
 
 PRODUCT_VENDOR_PROPERTIES += \
     ro.sf.lcd_density=560

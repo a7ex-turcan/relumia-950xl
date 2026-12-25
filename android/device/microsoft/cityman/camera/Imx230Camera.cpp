@@ -123,13 +123,14 @@ constexpr CcmNode kCcmNodes[] = {
 };
 constexpr int kCcmNodeCount = static_cast<int>(sizeof(kCcmNodes) / sizeof(kCcmNodes[0]));
 
-// Smooth 7-step coarse sweep strictly inside factory NVM optical travel (rest=630, inf=900,
-// 10 cm macro=1161, near_end=1457) so the Hall VCM never slams against the bottom mechanical stop.
-// W10M 0AEACA05.dcc AF settling time is ~55 ms + ~1-2 frames V4L2 latency -> 3 frames @ 31.71 fps.
-constexpr int kCoarseSweep[] = {870, 920, 980, 1050, 1130, 1220, 1320};
+// Smooth 8-step coarse sweep strictly inside factory NVM optical travel (rest=630, inf=900,
+// 10 cm macro=1161, near_end=1457) covering infinity through close-up macro without hitting stops.
+// W10M 0AEACA05.dcc AF settling time is ~55 ms + ~1 frame V4L2 latency -> 2 settle frames (3 total
+// = ~95 ms/step @ 31.71 fps), keeping tap-to-focus snappy and locked.
+constexpr int kCoarseSweep[] = {870, 920, 980, 1050, 1130, 1220, 1320, 1430};
 constexpr int kCoarseCount = sizeof(kCoarseSweep) / sizeof(kCoarseSweep[0]);
 constexpr int kFineStepDac = 18;
-constexpr int kAfSettleFrames = 3;
+constexpr int kAfSettleFrames = 2;
 
 int xioctl(int fd, unsigned long req, void* arg) {
     int r;
@@ -2238,6 +2239,20 @@ void Imx230Camera::setLensOis(bool enable) {
     }
 }
 
+void Imx230Camera::unpackRaw12ToRaw16(const uint8_t* raw, int width, int height, uint8_t* dst,
+                                      uint32_t dstStrideBytes) const {
+    const int srcBpl = (width * 3) / 2;
+    const uint32_t rowStride =
+            (dstStrideBytes >= static_cast<uint32_t>(width) * 2) ? dstStrideBytes
+                                                                 : static_cast<uint32_t>(width) * 2;
+    parallelForRows(height, [&](int yStart, int yEnd) {
+        for (int y = yStart; y < yEnd; y++) {
+            uint16_t* outRow = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(y) * rowStride);
+            unpackRaw12Row(raw + static_cast<size_t>(y) * srcBpl, width, outRow);
+        }
+    });
+}
+
 int64_t Imx230Camera::exposureNs() const {
     return static_cast<int64_t>(mExposure) * mLineNs;
 }
@@ -2304,14 +2319,34 @@ uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
     int x0 = (mPixW * 4) / 16, x1 = (mPixW * 12) / 16;
     int y0 = (mPixH * 4) / 16, y1 = (mPixH * 12) / 16;
     if (afRegion.weight > 0 && afRegion.x1 > afRegion.x0 && afRegion.y1 > afRegion.y0) {
-        x0 = std::clamp((afRegion.x0 * mPixW) / kFullW, 4, mPixW - 12);
-        x1 = std::clamp((afRegion.x1 * mPixW) / kFullW, x0 + 8, mPixW - 4);
-        y0 = std::clamp((afRegion.y0 * mPixH) / kFullH, 4, mPixH - 12);
-        y1 = std::clamp((afRegion.y1 * mPixH) / kFullH, y0 + 8, mPixH - 4);
+        int rx0 = (afRegion.x0 * mPixW) / kFullW;
+        int rx1 = (afRegion.x1 * mPixW) / kFullW;
+        int ry0 = (afRegion.y0 * mPixH) / kFullH;
+        int ry1 = (afRegion.y1 * mPixH) / kFullH;
+        // Ensure a generous minimum ROI around the tapped point so close-up taps always have
+        // enough edge samples without drifting off the selected subject.
+        const int minW = std::max(120, mPixW / 8);
+        const int minH = std::max(90, mPixH / 8);
+        if (rx1 - rx0 < minW) {
+            int cx = (rx0 + rx1) / 2;
+            rx0 = cx - minW / 2;
+            rx1 = cx + minW / 2;
+        }
+        if (ry1 - ry0 < minH) {
+            int cy = (ry0 + ry1) / 2;
+            ry0 = cy - minH / 2;
+            ry1 = cy + minH / 2;
+        }
+        x0 = std::clamp(rx0, 4, mPixW - 12);
+        x1 = std::clamp(rx1, x0 + 8, mPixW - 4);
+        y0 = std::clamp(ry0, 4, mPixH - 12);
+        y1 = std::clamp(ry1, y0 + 8, mPixH - 4);
     }
 
     // Noise-thresholded 2-pixel Brenner/Tenengrad gradient on hardware-demosaiced Y plane.
     // Stage each sampled row into L1 via memcpy so uncached DMABUF reads stay fast.
+    // Note: IMX230 on-sensor DPC removes hot pixels, so do NOT clip high-contrast edges (dx>140)
+    // which are the strongest focus cues on close-up text/objects.
     const int noiseFloor = 8 + (iso() / 64);
     uint64_t gradSum = 0;
     uint64_t lumaSum = 0;
@@ -2327,11 +2362,9 @@ uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
             const int c = r0[i];
             const int dx = std::abs(static_cast<int>(r0[i + 2]) - c);
             const int dy = std::abs(static_cast<int>(r2[i]) - c);
-            if (dx <= 140 && dy <= 140) {
-                const int mag2 = dx * dx + dy * dy;
-                if (mag2 > noiseFloor) {
-                    gradSum += static_cast<uint64_t>(mag2 - noiseFloor);
-                }
+            const int mag2 = dx * dx + dy * dy;
+            if (mag2 > noiseFloor) {
+                gradSum += static_cast<uint64_t>(mag2 - noiseFloor);
             }
             lumaSum += static_cast<uint64_t>(c);
         }
@@ -2401,8 +2434,10 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
     }
 
     auto measureSharpness = [&]() -> uint64_t {
-        return mUseHwIsp ? computeSharpnessNv12(frame, afRegion)
-                         : computeSharpnessRaw(frame, bpl, afRegion);
+        const MeteringRegion& reg = (mUserAfTrigger && mSweepAfRegion.weight > 0) ? mSweepAfRegion
+                                                                                  : afRegion;
+        return mUseHwIsp ? computeSharpnessNv12(frame, reg)
+                         : computeSharpnessRaw(frame, bpl, reg);
     };
 
     float curGrid[48];
@@ -2436,12 +2471,18 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                 mAfSettle = 0;
                 mAfState = ANDROID_CONTROL_AF_STATE_INACTIVE;
                 mLensMoving = false;
+                mUserAfTrigger = false;
+                mUserAfLocked = false;
+                mSweepAfRegion = {};
             } else if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_START) {
                 mAfPhase = AfPhase::CoarseSweep;
                 mSweepStep = 0;
                 mBestSharpness = 0;
                 mWorstSharpness = UINT64_MAX;
-                mBestDac = kFocusInf;
+                mBestDac = mFocusDac;
+                mUserAfTrigger = true;
+                mUserAfLocked = false;
+                mSweepAfRegion = afRegion;
                 mAfState = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
                 mLensMoving = true;
                 setLensFocus(kCoarseSweep[0]);
@@ -2452,7 +2493,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                 } else {
                     uint64_t s = measureSharpness();
                     if (s < mWorstSharpness) mWorstSharpness = s;
-                    if (mBestSharpness == 0 || s * 100 > mBestSharpness * 103) {
+                    if (mBestSharpness == 0 || s * 100 > mBestSharpness * 102) {
                         mBestSharpness = s;
                         mBestDac = mFocusDac;
                     }
@@ -2461,11 +2502,15 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                         setLensFocus(kCoarseSweep[mSweepStep]);
                         mAfSettle = kAfSettleFrames;
                     } else {
-                        const uint64_t minSignal = mUseHwIsp ? 140ULL : 90ULL;
+                        // On passive CAF, fall back to infinity on blank/flat scenes; on explicit
+                        // user tap-to-focus, trust any genuine focus peak (>1.08x) so close-ups
+                        // never get discarded back to infinity.
+                        const uint64_t minSignal = mUserAfTrigger ? 40ULL : (mUseHwIsp ? 140ULL : 90ULL);
+                        const uint64_t minRatioPct = mUserAfTrigger ? 108ULL : 125ULL;
                         if (mBestSharpness < minSignal ||
                             (mWorstSharpness < UINT64_MAX &&
                              mBestSharpness * 100 <
-                                     std::max<uint64_t>(mWorstSharpness, 1ULL) * 125)) {
+                                     std::max<uint64_t>(mWorstSharpness, 1ULL) * minRatioPct)) {
                             mBestDac = kFocusInf;
                         }
                         mFineCenterDac = mBestDac;
@@ -2526,12 +2571,16 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                     mSceneStableFrames = 0;
                     mAfPhase = AfPhase::Locked;
                     mLensMoving = false;
-                    mCafCooldown = 60;
-                    mAfState = (afMode == ANDROID_CONTROL_AF_MODE_AUTO)
-                                       ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
-                                       : ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                    mCafCooldown = mUserAfTrigger ? 90 : 60;
+                    const bool isUserLock =
+                            mUserAfTrigger || (afMode == ANDROID_CONTROL_AF_MODE_AUTO);
+                    mUserAfLocked = mUserAfTrigger;
+                    mUserAfTrigger = false;
+                    mAfState = isUserLock ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
+                                          : ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
                     LOG(INFO) << "BU242xx CDAF locked: dac=" << mFocusDac
-                              << " (center=" << mFineCenterDac << ", scores=" << mFineScores[0]
+                              << " (user=" << (isUserLock ? 1 : 0)
+                              << ", center=" << mFineCenterDac << ", scores=" << mFineScores[0]
                               << "/" << mFineScores[1] << "/" << mFineScores[2]
                               << ", settled=" << mLockedSharpness << ")";
                 }
@@ -2599,6 +2648,9 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                                 if (mSceneStableFrames >= 4) {
                                     mSceneChanged = false;
                                     mSceneStableFrames = 0;
+                                    mUserAfTrigger = false;
+                                    mUserAfLocked = false;
+                                    mSweepAfRegion = {};
                                     mAfPhase = AfPhase::CoarseSweep;
                                     mSweepStep = 0;
                                     mBestSharpness = 0;

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: relumia-950xl contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Stage-1 AIDL IRadio V4 HAL for Microsoft Lumia 950 XL (MSM8994, #18).
+// Stage-3 AIDL IRadio V4 HAL for Microsoft Lumia 950 XL (MSM8994, #18).
 
 cc_binary {
     name: "android.hardware.radio-service.cityman",
@@ -12,10 +12,13 @@ cc_binary {
     vendor: true,
     srcs: [
         "CitymanRadio.cpp",
+        "CitymanRadioVoiceMsg.cpp",
         "QmiQmuxClient.cpp",
         "service.cpp",
     ],
     shared_libs: [
         "android.hardware.radio-library.minradio",
+        "android.hardware.radio.messaging-V4-ndk",
+        "android.hardware.radio.voice-V4-ndk",
     ],
 }

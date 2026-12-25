@@ -221,11 +221,19 @@ ModemController::~ModemController() {
 
 void ModemController::attachHals(std::weak_ptr<CitymanRadioConfig> config,
                                  std::weak_ptr<CitymanRadioModem> modem,
-                                 std::weak_ptr<CitymanRadioSim> sim) {
+                                 std::weak_ptr<CitymanRadioSim> sim,
+                                 std::weak_ptr<CitymanRadioVoice> voice,
+                                 std::weak_ptr<CitymanRadioMessaging> messaging) {
     std::lock_guard<std::mutex> l(mLock);
     mConfigHal = std::move(config);
     mModemHal = std::move(modem);
     mSimHal = std::move(sim);
+    mVoiceHal = std::move(voice);
+    mMessagingHal = std::move(messaging);
+    mQmi.setIndicationCallback([this](uint8_t svc, uint16_t msgId, const uint8_t* tlvs,
+                                      size_t tlvLen) {
+        onQmiIndication(svc, msgId, tlvs, tlvLen);
+    });
 }
 
 void ModemController::startWatcher() {
@@ -306,6 +314,10 @@ void ModemController::syncModemState(bool readyProp) {
                     }
                 }
 
+                // Stage-3: register VOICE indications & WMS MT SMS transfer routing
+                const bool voiceOk = mQmi.voiceRegisterIndications();
+                const bool wmsOk = mQmi.wmsEnableMtRouting();
+
                 mActive = true;
                 mBaseband = rev;
                 mImei = imei;
@@ -325,7 +337,9 @@ void ModemController::syncModemState(bool readyProp) {
                 LOG(INFO) << "cityman-radio: QMUX connected: baseband='" << mBaseband
                           << "' imeiPresent=" << (hasImei ? "yes" : "no")
                           << " opMode=" << static_cast<int>(opMode)
-                          << " sim=" << cardStr << " apps=" << slot.apps.size();
+                          << " sim=" << cardStr << " apps=" << slot.apps.size()
+                          << " voice=" << (voiceOk ? "ok" : "off")
+                          << " wms=" << (wmsOk ? "ok" : "off");
             } else {
                 LOG(WARNING) << "cityman-radio: vendor.cityman.modem.ready=1 but /dev/wwan0qmi0 unavailable";
             }
