@@ -64,6 +64,9 @@ class Imx230Camera {
     void setPreferredPixSize(int w, int h, bool videoMode);
     int pixWidth() const { return mPixW; }
     int pixHeight() const { return mPixH; }
+    int pixYStride() const { return mPixYStride; }
+    size_t pixUvOff() const { return mPixUvOff; }
+    bool reconfigurePixDmabufLayout(size_t yStride, size_t uvOff);
 
     // Opens /dev/media0 + subdevs + BU242xx lens + VFE 4.6 PIX (NV12) or RDI0 (pRCC fallback)
     // and starts streaming 2x2 binned preview at 31.71 fps.
@@ -83,6 +86,7 @@ class Imx230Camera {
     void ensureMinDmabufQueued();
     int dequeueDmabuf(int64_t* outTimestampNs, int timeoutMs = 2500);
     const uint8_t* scratchDmabufPtr(int slot) const;
+    void syncScratchDmabuf(int slot, bool start) const;
     void invalidateDmabufId(int64_t bufferId);
     bool switchDmabufToMmap();
     bool need3AUpdate(uint8_t afTrigger) const;
@@ -181,6 +185,8 @@ class Imx230Camera {
     int mStreamH = kRawH;
     int mPixW = kPixW;
     int mPixH = kPixH;
+    int mPixYStride = kPixW;
+    size_t mPixUvOff = static_cast<size_t>(kPixW) * kPixH;
     int mPixComposeW = kPixW;
     int mPixComposeH = kPixH;
     int mPixCropTop = 0;

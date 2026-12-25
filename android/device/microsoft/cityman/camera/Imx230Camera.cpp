@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jpeglib.h>
+#include <linux/dma-buf.h>
 #include <linux/media.h>
 #include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
@@ -29,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -319,6 +321,61 @@ inline void unpackRaw12Row(const uint8_t* packed, int width, uint16_t* dst) {
     if (x < width) {
         dst[x] = static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 4) | (p[2] & 0x0F));
     }
+}
+
+// Fast NEON RAW12P single-row pack (inverse of unpackRaw12Row: 16 pixels -> 24 bytes via vst3_u8).
+inline void packRaw12Row(const uint16_t* src, int width, uint8_t* packed) {
+    uint8_t* p = packed;
+    int x = 0;
+#if defined(__aarch64__)
+    const uint16x8_t vMask0F = vdupq_n_u16(0x0F);
+    for (; x + 16 <= width; x += 16, p += 24) {
+        uint16x8x2_t in = vld2q_u16(src + x);
+        uint8x8x3_t out;
+        out.val[0] = vmovn_u16(vshrq_n_u16(in.val[0], 4));
+        out.val[1] = vmovn_u16(vshrq_n_u16(in.val[1], 4));
+        uint8x8_t lo0 = vmovn_u16(vandq_u16(in.val[0], vMask0F));
+        uint8x8_t lo1 = vmovn_u16(vandq_u16(in.val[1], vMask0F));
+        out.val[2] = vorr_u8(lo0, vshl_n_u8(lo1, 4));
+        vst3_u8(p, out);
+    }
+#endif
+    for (; x + 1 < width; x += 2, p += 3) {
+        const uint16_t a = src[x];
+        const uint16_t b = src[x + 1];
+        p[0] = static_cast<uint8_t>(a >> 4);
+        p[1] = static_cast<uint8_t>(b >> 4);
+        p[2] = static_cast<uint8_t>((a & 0x0F) | ((b & 0x0F) << 4));
+    }
+    if (x < width) {
+        const uint16_t a = src[x];
+        p[0] = static_cast<uint8_t>(a >> 4);
+        p[1] = 0;
+        p[2] = static_cast<uint8_t>(a & 0x0F);
+    }
+}
+
+// Estimates 12-bit Bayer green-channel high-frequency noise sigma on a 256x256 center window
+// (smooth neighbor pairs only so real scene edges do not bias the noise floor estimate).
+float measureRaw12NoiseSigma(const uint8_t* raw, int width, int height) {
+    const int bpl = (width * 3) / 2;
+    const int y0 = ((height / 2) - 128) & ~1;
+    const int x0 = ((width / 2) - 128) & ~1;
+    std::vector<uint16_t> row(width);
+    double sumSq = 0.0;
+    uint64_t cnt = 0;
+    for (int y = y0; y < y0 + 256 && y < height; y += 2) {
+        unpackRaw12Row(raw + static_cast<size_t>(y) * bpl, width, row.data());
+        for (int x = x0 + 1; x + 2 < x0 + 256 && x + 2 < width; x += 2) {
+            const int d = static_cast<int>(row[x]) - static_cast<int>(row[x + 2]);
+            if (std::abs(d) < 160) {
+                sumSq += static_cast<double>(d) * static_cast<double>(d);
+                cnt++;
+            }
+        }
+    }
+    if (cnt < 64) return 0.0f;
+    return static_cast<float>(std::sqrt(sumSq / (2.0 * static_cast<double>(cnt))));
 }
 
 // Fast NEON 2x2 Bayer quad-row unpack: unpacks 8 RGGB quads (32 raw pixels = 48 bytes) per
@@ -1151,6 +1208,16 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
         return false;
     }
 
+    const size_t minUvOff = static_cast<size_t>(mPixYStride) * mPixH;
+    if (mPixYStride < mPixW || (mPixYStride % 8) != 0) mPixYStride = mPixW;
+    if (!tryDmabuf) {
+        mPixYStride = mPixW;
+        mPixUvOff = static_cast<size_t>(mPixW) * mPixH;
+    } else if (mPixUvOff < minUvOff) {
+        mPixUvOff = minUvOff;
+    }
+    const size_t nv12Bytes = mPixUvOff + static_cast<size_t>(mPixYStride) * (mPixH / 2);
+
     struct v4l2_format fmt {};
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     fmt.fmt.pix_mp.width = mPixW;
@@ -1158,26 +1225,34 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
     fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     fmt.fmt.pix_mp.num_planes = 1;
+    fmt.fmt.pix_mp.plane_fmt[0].bytesperline = static_cast<uint32_t>(mPixYStride);
+    fmt.fmt.pix_mp.plane_fmt[0].sizeimage = static_cast<uint32_t>(nv12Bytes);
     if (xioctl(mVideoFd, VIDIOC_S_FMT, &fmt) < 0) {
         PLOG(ERROR) << "VIDIOC_S_FMT NV12 on " << mDevVideoPix;
         stopStreamOnly();
         mUseHwIsp = false;
         return false;
     }
+    mPixYStride = static_cast<int>(fmt.fmt.pix_mp.plane_fmt[0].bytesperline);
+    const size_t uvBytes = static_cast<size_t>(mPixYStride) * (mPixH / 2);
+    const size_t gotSize = fmt.fmt.pix_mp.plane_fmt[0].sizeimage;
+    mPixUvOff = (gotSize > static_cast<size_t>(mPixYStride) * mPixH + uvBytes)
+                        ? (gotSize - uvBytes)
+                        : (static_cast<size_t>(mPixYStride) * mPixH);
 
     // Attempt true zero-copy V4L2_MEMORY_DMABUF for HW PIX NV12 streams (both 1280x960 Photo
-    // preview and 1920x1080 Full HD Video) so VFE 4.6 writes directly into gralloc/encoder buffers.
-    const size_t nv12Bytes = static_cast<size_t>(mPixW) * mPixH * 3 / 2;
-    if (tryDmabuf && (mPixW % 16 == 0) && (mPixH % 16 == 0)) {
+    // preview and 1920x1080 Full HD Video with padded Y slice height via camss-video patch 0810)
+    // so VFE 4.6 writes directly into gralloc/encoder buffers with 0.00 ms CPU copy.
+    if (tryDmabuf && (mPixW % 16 == 0)) {
         bool dmabufOk = true;
         for (int i = 0; i < kNumScratchDmabufs; i++) {
-            mScratchFds[i] = allocSystemDmabuf(nv12Bytes);
+            mScratchFds[i] = allocSystemDmabuf(gotSize);
             if (mScratchFds[i] < 0) {
                 dmabufOk = false;
                 break;
             }
             mScratchPtrs[i] =
-                    mmap(nullptr, nv12Bytes, PROT_READ, MAP_SHARED, mScratchFds[i], 0);
+                    mmap(nullptr, gotSize, PROT_READ, MAP_SHARED, mScratchFds[i], 0);
             if (mScratchPtrs[i] == MAP_FAILED) {
                 mScratchPtrs[i] = nullptr;
             }
@@ -1193,7 +1268,7 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
             }
         }
         if (dmabufOk) {
-            mDmabufLen = nv12Bytes;
+            mDmabufLen = gotSize;
             mDmabufQueued = 0;
             mSlotUseSeq = 0;
             for (int i = 0; i < kMaxDmabufSlots; i++) {
@@ -1222,13 +1297,15 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
             mUseDmabuf = true;
             LOG(INFO) << "IMX230 VFE 4.6 HW PIX zero-copy DMABUF streaming started (" << kRawW
                       << "x" << kRawH << " -> " << mPixW << "x" << mPixH
-                      << " NV12, line=" << mLineNs << " ns, maxExp=" << mMaxExposure << ")";
+                      << " NV12, stride=" << mPixYStride << ", uvOff=" << mPixUvOff
+                      << ", size=" << mDmabufLen << ", line=" << mLineNs
+                      << " ns, maxExp=" << mMaxExposure << ")";
             return true;
         }
-        // Clean up failed DMABUF attempt and fall through cleanly to MMAP.
+        // Clean up failed DMABUF attempt and fall through cleanly to compact MMAP.
         for (int i = 0; i < kNumScratchDmabufs; i++) {
             if (mScratchPtrs[i]) {
-                munmap(mScratchPtrs[i], nv12Bytes);
+                munmap(mScratchPtrs[i], gotSize);
                 mScratchPtrs[i] = nullptr;
             }
             if (mScratchFds[i] >= 0) {
@@ -1238,6 +1315,10 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
         }
         mUseDmabuf = false;
         mDmabufQueued = 0;
+        mPixYStride = mPixW;
+        mPixUvOff = static_cast<size_t>(mPixW) * mPixH;
+        fmt.fmt.pix_mp.plane_fmt[0].bytesperline = static_cast<uint32_t>(mPixW);
+        fmt.fmt.pix_mp.plane_fmt[0].sizeimage = static_cast<uint32_t>(mPixUvOff + (mPixUvOff / 2));
         close(mVideoFd);
         mVideoFd = open(mDevVideoPix.c_str(), O_RDWR | O_NONBLOCK);
         if (mVideoFd < 0 || xioctl(mVideoFd, VIDIOC_S_FMT, &fmt) < 0) {
@@ -1567,6 +1648,20 @@ int Imx230Camera::dequeueDmabuf(int64_t* outTimestampNs, int timeoutMs) {
         }
         mFpsWindowStartNs = now;
         mFpsWindowFrames = 0;
+    } else if (idx < kNumScratchDmabufs && ++mFpsWindowFrames >= 90) {
+        double dt = static_cast<double>(now - mFpsWindowStartNs) * 1e-9;
+        if (dt > 0.0) {
+            double ispMs = mIspSamples > 0 ? (static_cast<double>(mIspAccumNs) / mIspSamples) * 1e-6
+                                           : 0.0;
+            LOG(INFO) << "IMX230 HW-PIX-SCRATCH rate: " << (mFpsWindowFrames / dt)
+                      << " fps, copy/isp=" << ispMs << " ms (exp=" << mExposure << "/"
+                      << mMaxExposure << ", iso=" << iso() << ", cct=" << static_cast<int>(mCct)
+                      << "K, wb=" << mRGain << "/" << mBGain << ", af=" << mFocusDac << ")";
+        }
+        mFpsWindowStartNs = now;
+        mFpsWindowFrames = 0;
+        mIspAccumNs = 0;
+        mIspSamples = 0;
     }
     return idx;
 }
@@ -1574,6 +1669,13 @@ int Imx230Camera::dequeueDmabuf(int64_t* outTimestampNs, int timeoutMs) {
 const uint8_t* Imx230Camera::scratchDmabufPtr(int slot) const {
     if (slot < 0 || slot >= kNumScratchDmabufs) return nullptr;
     return static_cast<const uint8_t*>(mScratchPtrs[slot]);
+}
+
+void Imx230Camera::syncScratchDmabuf(int slot, bool start) const {
+    if (slot < 0 || slot >= kNumScratchDmabufs || mScratchFds[slot] < 0) return;
+    struct dma_buf_sync sync {};
+    sync.flags = (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END) | DMA_BUF_SYNC_READ;
+    xioctl(mScratchFds[slot], DMA_BUF_IOCTL_SYNC, &sync);
 }
 
 void Imx230Camera::invalidateDmabufId(int64_t bufferId) {
@@ -1627,6 +1729,27 @@ void Imx230Camera::setPreferredPixSize(int w, int h, bool videoMode) {
         mPixH = kPixH;
         mPixCropTop = 0;
     }
+    mPixYStride = mPixW;
+    // Android Gralloc aligns NV12 Y slice height to 16 rows (e.g. 1920x1080 -> uvOff = 1920*1088).
+    const size_t alignedH = static_cast<size_t>((mPixH + 15) & ~15);
+    mPixUvOff = static_cast<size_t>(mPixYStride) * alignedH;
+}
+
+bool Imx230Camera::reconfigurePixDmabufLayout(size_t yStride, size_t uvOff) {
+    if (!mHwIspAvailable || !mUseHwIsp) return false;
+    if (yStride < static_cast<size_t>(mPixW) || (yStride % 8) != 0 ||
+        uvOff < yStride * static_cast<size_t>(mPixH)) {
+        return false;
+    }
+    LOG(INFO) << "reconfiguring VFE 4.6 PIX DMABUF layout: stride=" << yStride
+              << " uvOff=" << uvOff << " for " << mPixW << "x" << mPixH;
+    stopStreamOnly();
+    mPixYStride = static_cast<int>(yStride);
+    mPixUvOff = uvOff;
+    if (!configureAndStartPixStream(kNumBufs, /*tryDmabuf=*/true)) {
+        return false;
+    }
+    return mUseDmabuf && static_cast<size_t>(mPixYStride) == yStride && mPixUvOff == uvOff;
 }
 
 bool Imx230Camera::start() {
@@ -1742,7 +1865,9 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
     mDigitalGain = std::clamp(static_cast<int>(stillDg * 256.0f + 0.5f), 256, 640);
 
     bool ok = false;
-    if (configureAndStartRdiStream(kFullW, kFullH, 2)) {
+    const bool wantNightStack = (stillAg * stillDg >= 7.5f);  // ISO >= ~750
+    const int rdiBufs = wantNightStack ? 3 : 2;
+    if (configureAndStartRdiStream(kFullW, kFullH, rdiBufs)) {
         // Re-compute exact exposure lines using the live queried 20 MP line time.
         const float fullLineUs = static_cast<float>(mLineNs) * 1e-3f;
         mExposure = std::clamp(static_cast<int>(stillExpUs / fullLineUs + 0.5f), 4, mMaxExposure);
@@ -1753,21 +1878,146 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
         const uint8_t* raw = nullptr;
         size_t bytes = 0;
         int64_t ts = 0;
+        const size_t expectedBytes = static_cast<size_t>((kFullW * 3) / 2) * kFullH;
         // Discard 2 settle frames so exposure & readout are 100% applied in 1x1 native mode.
         for (int skip = 0; skip < 2; skip++) {
             int skipIdx = acquireFrame(&raw, &bytes, &ts, 2000);
             if (skipIdx >= 0) releaseFrame(skipIdx);
         }
-        int idx = acquireFrame(&raw, &bytes, &ts, 3000);
-        if (idx >= 0 && raw && bytes >= static_cast<size_t>((kFullW * 3) / 2) * kFullH) {
-            outRaw.assign(raw, raw + bytes);
-            releaseFrame(idx);
-            ok = true;
-            LOG(INFO) << "captured native 20 MP RAW12P frame (" << bytes
-                      << " B, exp=" << mExposure << ", iso=" << mStillIso << ", af=" << mFocusDac
-                      << ", cct=" << static_cast<int>(mCct) << "K)";
-        } else if (idx >= 0) {
-            releaseFrame(idx);
+
+        if (mStillIso >= 800) {
+            // Multi-frame NEON night stacking (4x 20 MP RAW12P frames with per-pixel motion guard).
+            constexpr int kNightFrames = 4;
+            const size_t totalPx = static_cast<size_t>(kFullW) * kFullH;
+            const int bpl = (kFullW * 3) / 2;
+            const int64_t tStack0 = bootTimeNs();
+            int gotFrames = 0;
+            float std1 = 0.0f;
+            std::vector<uint16_t> accum;
+            std::vector<uint8_t> counts;
+            uint64_t acceptedTotal = 0;
+
+            for (int f = 0; f < kNightFrames; f++) {
+                int idx = acquireFrame(&raw, &bytes, &ts, 3000);
+                if (idx < 0 || !raw || bytes < expectedBytes) {
+                    if (idx >= 0) releaseFrame(idx);
+                    break;
+                }
+                if (f == 0) {
+                    outRaw.assign(raw, raw + expectedBytes);
+                    std1 = measureRaw12NoiseSigma(outRaw.data(), kFullW, kFullH);
+                    accum.resize(totalPx);
+                    counts.assign(totalPx, 1);
+                    parallelForRows(kFullH, [&](int y0, int y1) {
+                        for (int y = y0; y < y1; y++) {
+                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW,
+                                           accum.data() + static_cast<size_t>(y) * kFullW);
+                        }
+                    });
+                    gotFrames = 1;
+                } else {
+                    std::atomic<uint64_t> frameAccepted{0};
+                    parallelForRows(kFullH, [&](int y0, int y1) {
+                        std::vector<uint16_t> refRow(kFullW);
+                        std::vector<uint16_t> curRow(kFullW);
+                        uint64_t localAcc = 0;
+                        for (int y = y0; y < y1; y++) {
+                            const size_t rowOff = static_cast<size_t>(y) * kFullW;
+                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW,
+                                           refRow.data());
+                            unpackRaw12Row(raw + static_cast<size_t>(y) * bpl, kFullW,
+                                           curRow.data());
+                            uint16_t* acc = accum.data() + rowOff;
+                            uint8_t* cnt = counts.data() + rowOff;
+                            int x = 0;
+#if defined(__aarch64__)
+                            const uint16x8_t vBaseThr = vdupq_n_u16(96);
+                            const uint16x8_t vZero16 = vdupq_n_u16(0);
+                            const uint8x8_t vOne8 = vdup_n_u8(1);
+                            const uint8x8_t vZero8 = vdup_n_u8(0);
+                            for (; x + 8 <= kFullW; x += 8) {
+                                uint16x8_t vRef = vld1q_u16(refRow.data() + x);
+                                uint16x8_t vCur = vld1q_u16(curRow.data() + x);
+                                uint16x8_t vDiff = vabdq_u16(vCur, vRef);
+                                uint16x8_t vThr = vaddq_u16(vBaseThr, vshrq_n_u16(vRef, 3));
+                                uint16x8_t vMask16 = vcleq_u16(vDiff, vThr);
+                                uint16x8_t vAdd = vbslq_u16(vMask16, vCur, vZero16);
+                                vst1q_u16(acc + x, vaddq_u16(vld1q_u16(acc + x), vAdd));
+                                uint8x8_t vMask8 = vmovn_u16(vMask16);
+                                uint8x8_t vInc = vbsl_u8(vMask8, vOne8, vZero8);
+                                vst1_u8(cnt + x, vadd_u8(vld1_u8(cnt + x), vInc));
+                                localAcc += static_cast<uint64_t>(vaddlv_u8(vInc));
+                            }
+#endif
+                            for (; x < kFullW; x++) {
+                                const int r = refRow[x];
+                                const int c = curRow[x];
+                                const int thr = 96 + (r >> 3);
+                                if (std::abs(c - r) <= thr) {
+                                    acc[x] = static_cast<uint16_t>(acc[x] + c);
+                                    cnt[x]++;
+                                    localAcc++;
+                                }
+                            }
+                        }
+                        frameAccepted.fetch_add(localAcc, std::memory_order_relaxed);
+                    });
+                    acceptedTotal += frameAccepted.load(std::memory_order_relaxed);
+                    gotFrames++;
+                }
+                releaseFrame(idx);
+            }
+
+            if (gotFrames >= 2) {
+                parallelForRows(kFullH, [&](int y0, int y1) {
+                    std::vector<uint16_t> outRow(kFullW);
+                    for (int y = y0; y < y1; y++) {
+                        const size_t rowOff = static_cast<size_t>(y) * kFullW;
+                        const uint16_t* acc = accum.data() + rowOff;
+                        const uint8_t* cnt = counts.data() + rowOff;
+                        for (int x = 0; x < kFullW; x++) {
+                            const uint32_t s = acc[x];
+                            const uint8_t c = cnt[x];
+                            uint32_t v;
+                            if (c == 4) v = (s + 2) >> 2;
+                            else if (c == 3) v = (s * 21845U + 32768U) >> 16;
+                            else if (c == 2) v = (s + 1) >> 1;
+                            else v = s;
+                            outRow[x] = static_cast<uint16_t>(std::min<uint32_t>(v, 4095U));
+                        }
+                        packRaw12Row(outRow.data(), kFullW,
+                                     outRaw.data() + static_cast<size_t>(y) * bpl);
+                    }
+                });
+                const float stdN = measureRaw12NoiseSigma(outRaw.data(), kFullW, kFullH);
+                const int64_t stackMs = (bootTimeNs() - tStack0) / 1000000LL;
+                const double accPct =
+                        100.0 * static_cast<double>(acceptedTotal) /
+                        std::max<double>(1.0, static_cast<double>(totalPx) * (gotFrames - 1));
+                LOG(INFO) << "captured native 20 MP RAW12P nightStack=" << gotFrames
+                          << "f (stackMs=" << stackMs << ", accepted=" << static_cast<int>(accPct)
+                          << "%, rawNoiseStd: 1f=" << std1 << " -> " << gotFrames
+                          << "f=" << stdN << ", exp=" << mExposure << ", iso=" << mStillIso
+                          << ", af=" << mFocusDac << ", cct=" << static_cast<int>(mCct) << "K)";
+                ok = true;
+            } else if (gotFrames == 1) {
+                ok = true;
+                LOG(INFO) << "captured native 20 MP RAW12P frame (1f night fallback, exp="
+                          << mExposure << ", iso=" << mStillIso << ", af=" << mFocusDac
+                          << ", cct=" << static_cast<int>(mCct) << "K)";
+            }
+        } else {
+            int idx = acquireFrame(&raw, &bytes, &ts, 3000);
+            if (idx >= 0 && raw && bytes >= expectedBytes) {
+                outRaw.assign(raw, raw + expectedBytes);
+                releaseFrame(idx);
+                ok = true;
+                LOG(INFO) << "captured native 20 MP RAW12P frame (" << bytes
+                          << " B, exp=" << mExposure << ", iso=" << mStillIso << ", af=" << mFocusDac
+                          << ", cct=" << static_cast<int>(mCct) << "K)";
+            } else if (idx >= 0) {
+                releaseFrame(idx);
+            }
         }
         stopStreamOnly();
     }
@@ -1913,7 +2163,7 @@ void Imx230Camera::computeLumaGridNv12(const uint8_t* nv12, float outGrid[48]) c
             const int y0 = gy * cellH + 16;
             const int x0 = gx * cellW + 16;
             for (int y = y0; y < gy * cellH + cellH - 8; y += 32) {
-                const uint8_t* row = nv12 + y * mPixW;
+                const uint8_t* row = nv12 + static_cast<size_t>(y) * mPixYStride;
                 for (int x = x0; x < gx * cellW + cellW - 8; x += 32) {
                     sum += row[x];
                     cnt++;
@@ -1959,16 +2209,22 @@ uint64_t Imx230Camera::computeSharpnessNv12(const uint8_t* nv12,
     }
 
     // Noise-thresholded 2-pixel Brenner/Tenengrad gradient on hardware-demosaiced Y plane.
+    // Stage each sampled row into L1 via memcpy so uncached DMABUF reads stay fast.
     const int noiseFloor = 8 + (iso() / 64);
     uint64_t gradSum = 0;
     uint64_t lumaSum = 0;
+    const int span = std::max(4, x1 - x0 + 2);
+    std::vector<uint8_t> row0(span);
+    std::vector<uint8_t> row2(span);
     for (int y = y0; y < y1 - 2; y += 2) {
-        const uint8_t* r0 = nv12 + y * mPixW;
-        const uint8_t* r2 = nv12 + (y + 2) * mPixW;
-        for (int x = x0; x < x1 - 2; x += 2) {
-            const int c = r0[x];
-            const int dx = std::abs(static_cast<int>(r0[x + 2]) - c);
-            const int dy = std::abs(static_cast<int>(r2[x]) - c);
+        memcpy(row0.data(), nv12 + static_cast<size_t>(y) * mPixYStride + x0, span);
+        memcpy(row2.data(), nv12 + static_cast<size_t>(y + 2) * mPixYStride + x0, span);
+        const uint8_t* r0 = row0.data();
+        const uint8_t* r2 = row2.data();
+        for (int i = 0; i < (x1 - x0) - 2; i += 2) {
+            const int c = r0[i];
+            const int dx = std::abs(static_cast<int>(r0[i + 2]) - c);
+            const int dy = std::abs(static_cast<int>(r2[i]) - c);
             if (dx <= 140 && dy <= 140) {
                 const int mag2 = dx * dx + dy * dy;
                 if (mag2 > noiseFloor) {
@@ -2281,7 +2537,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
     if (mUseHwIsp) {
         // --- Fast Closed-Loop AE & 0AEACA05.dcc Planckian AWB directly on VFE 4.6 HW NV12 ---
         const uint8_t* yPlane = frame;
-        const uint8_t* uvPlane = frame + static_cast<size_t>(mPixW) * mPixH;
+        const uint8_t* uvPlane = frame + mPixUvOff;
 
         double yWeighted = 0.0, yWeightSum = 0.0;
         int totalSamples = 0, hiSamples = 0;
@@ -2289,8 +2545,8 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
         int awbCount = 0;
 
         for (int y = mPixH / 12; y < (mPixH * 11) / 12; y += 16) {
-            const uint8_t* yRow = yPlane + y * mPixW;
-            const uint8_t* uvRow = uvPlane + (y >> 1) * mPixW;
+            const uint8_t* yRow = yPlane + static_cast<size_t>(y) * mPixYStride;
+            const uint8_t* uvRow = uvPlane + static_cast<size_t>(y >> 1) * mPixYStride;
             const bool midY = (y >= mPixH / 4 && y <= (mPixH * 3) / 4);
             for (int x = mPixW / 12; x < (mPixW * 11) / 12; x += 16) {
                 const int Y = yRow[x];
@@ -2558,7 +2814,8 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
     const int64_t t0 = bootTimeNs();
 
     const uint8_t* srcY = nv12;
-    const uint8_t* srcUv = nv12 + static_cast<size_t>(mPixW) * mPixH;
+    const uint8_t* srcUv = nv12 + mPixUvOff;
+    const size_t srcStride = static_cast<size_t>(mPixYStride);
     uint8_t* yBase = static_cast<uint8_t*>(dst.y);
     uint8_t* cbBase = static_cast<uint8_t*>(dst.cb);
     uint8_t* crBase = static_cast<uint8_t*>(dst.cr);
@@ -2574,24 +2831,24 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
     if (fullCrop && dstW == mPixW && dstH == mPixH) {
         const int srcW = mPixW;
         const int uvH = mPixH / 2;
-        if (yStride == static_cast<size_t>(srcW)) {
+        if (yStride == static_cast<size_t>(srcW) && srcStride == static_cast<size_t>(srcW)) {
             memcpy(yBase, srcY, static_cast<size_t>(srcW) * mPixH);
         } else {
             for (int y = 0; y < mPixH; y++) {
-                memcpy(yBase + y * yStride, srcY + y * srcW, srcW);
+                memcpy(yBase + y * yStride, srcY + y * srcStride, srcW);
             }
         }
         if (cStep == 2 && crBase == cbBase + 1) {
-            if (cStride == static_cast<size_t>(srcW)) {
+            if (cStride == static_cast<size_t>(srcW) && srcStride == static_cast<size_t>(srcW)) {
                 memcpy(cbBase, srcUv, static_cast<size_t>(srcW) * uvH);
             } else {
                 for (int y = 0; y < uvH; y++) {
-                    memcpy(cbBase + y * cStride, srcUv + y * srcW, srcW);
+                    memcpy(cbBase + y * cStride, srcUv + y * srcStride, srcW);
                 }
             }
         } else if (cStep == 2 && cbBase == crBase + 1) {
             for (int y = 0; y < uvH; y++) {
-                const uint8_t* s = srcUv + y * srcW;
+                const uint8_t* s = srcUv + y * srcStride;
                 uint8_t* d = crBase + y * cStride;
                 int x = 0;
 #if defined(__aarch64__)
@@ -2606,7 +2863,7 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
             }
         } else if (cStep == 1) {
             for (int y = 0; y < uvH; y++) {
-                const uint8_t* s = srcUv + y * srcW;
+                const uint8_t* s = srcUv + y * srcStride;
                 uint8_t* cb = cbBase + y * cStride;
                 uint8_t* cr = crBase + y * cStride;
                 int x = 0;
@@ -2624,7 +2881,7 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
             }
         } else {
             for (int y = 0; y < uvH; y++) {
-                const uint8_t* s = srcUv + y * srcW;
+                const uint8_t* s = srcUv + y * srcStride;
                 uint8_t* cb = cbBase + y * cStride;
                 uint8_t* cr = crBase + y * cStride;
                 for (int x = 0; x < srcW / 2; x++) {
@@ -2672,13 +2929,31 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
     }
 
     parallelForRows(dstH, [&](int yStart, int yEnd) {
+        // Stage source rows into L1-resident buffers via vectorized memcpy so reading from
+        // uncached / write-combining zero-copy VIDEO_ENCODER DMABUFs never stalls on scalar loads.
+        std::vector<uint8_t> rowBuf0(mPixW);
+        std::vector<uint8_t> rowBuf1(mPixW);
+        std::vector<uint8_t> uvRowBuf(mPixW);
+        int cachedSy = -100;
+        int cachedCySrc = -100;
+
         for (int y = yStart; y < yEnd; y++) {
             const int y16 = (offY << 4) + ((y * (fitH - 1)) << 4) / std::max(1, dstH - 1);
             const int sy = std::clamp(y16 >> 4, 0, mPixH - 2);
             const int wy = y16 & 0x0F;
             const int iwy = 16 - wy;
-            const uint8_t* r0 = srcY + sy * mPixW;
-            const uint8_t* r1 = r0 + mPixW;
+            if (sy != cachedSy) {
+                if (sy == cachedSy + 1) {
+                    rowBuf0.swap(rowBuf1);
+                    memcpy(rowBuf1.data(), srcY + static_cast<size_t>(sy + 1) * srcStride, mPixW);
+                } else {
+                    memcpy(rowBuf0.data(), srcY + static_cast<size_t>(sy) * srcStride, mPixW);
+                    memcpy(rowBuf1.data(), srcY + static_cast<size_t>(sy + 1) * srcStride, mPixW);
+                }
+                cachedSy = sy;
+            }
+            const uint8_t* r0 = rowBuf0.data();
+            const uint8_t* r1 = rowBuf1.data();
             uint8_t* yOut = yBase + y * yStride;
 
             for (int x = 0; x < dstW; x++) {
@@ -2695,7 +2970,11 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
                 const int cySrc = std::clamp(
                         (offY / 2) + (cyDst * std::max(1, fitH / 2 - 1)) / std::max(1, dstUvH - 1),
                         0, srcUvH - 1);
-                const uint8_t* uvSrcRow = srcUv + cySrc * mPixW;
+                if (cySrc != cachedCySrc) {
+                    memcpy(uvRowBuf.data(), srcUv + static_cast<size_t>(cySrc) * srcStride, mPixW);
+                    cachedCySrc = cySrc;
+                }
+                const uint8_t* uvSrcRow = uvRowBuf.data();
                 uint8_t* cbOut = cbBase + cyDst * cStride;
                 uint8_t* crOut = crBase + cyDst * cStride;
                 if (cStep == 2 && crOut == cbOut + 1) {
@@ -2847,7 +3126,11 @@ size_t Imx230Camera::renderNv12ToJpeg(const uint8_t* nv12, int srcW, int srcH, i
                                       int quality, int orientationDeg, const CropRect& activeCrop,
                                       uint8_t* dst, size_t maxDstBytes) const {
     const uint8_t* srcY = nv12;
-    const uint8_t* srcUv = nv12 + static_cast<size_t>(srcW) * srcH;
+    const size_t srcStride = (srcW == mPixW && srcH == mPixH) ? static_cast<size_t>(mPixYStride)
+                                                              : static_cast<size_t>(srcW);
+    const uint8_t* srcUv = nv12 + ((srcW == mPixW && srcH == mPixH)
+                                           ? mPixUvOff
+                                           : (static_cast<size_t>(srcW) * srcH));
 
     int sx0 = std::clamp((activeCrop.x * srcW) / kFullW, 0, srcW - 4);
     int sy0 = std::clamp((activeCrop.y * srcH) / kFullH, 0, srcH - 4);
@@ -2871,8 +3154,8 @@ size_t Imx230Camera::renderNv12ToJpeg(const uint8_t* nv12, int srcW, int srcH, i
 
     for (int y = 0; y < dstH; y++) {
         const int sy = std::clamp(offY + (y * (fitH - 1)) / std::max(1, dstH - 1), 0, srcH - 1);
-        const uint8_t* yRow = srcY + sy * srcW;
-        const uint8_t* uvRow = srcUv + (sy >> 1) * srcW;
+        const uint8_t* yRow = srcY + static_cast<size_t>(sy) * srcStride;
+        const uint8_t* uvRow = srcUv + static_cast<size_t>(sy >> 1) * srcStride;
         for (int x = 0; x < dstW; x++) {
             const int sx = std::clamp(offX + (x * (fitW - 1)) / std::max(1, dstW - 1), 0, srcW - 1);
             const int Y = yRow[sx];

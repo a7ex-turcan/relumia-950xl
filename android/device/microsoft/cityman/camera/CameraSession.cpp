@@ -481,7 +481,12 @@ ndk::ScopedAStatus CameraSession::processCaptureRequest(
                 }
             }
         }
-        if (!hasBlob && bestDmabufIdx >= 0) {
+        // Use direct zero-copy DMABUF whenever there is a single target stream (both 1280x960
+        // Photo preview and single-stream 1920x1080 Video) or when the target stream is not
+        // write-combining VIDEO_ENCODER. For dual-stream 1080p VIDEO_ENCODER + 1280x960 preview,
+        // staging through cacheable scratch DMABUF avoids ~44 ms/frame uncached WC readback while
+        // still writing to the encoder buffer at full WC burst speed (~1.5 ms).
+        if (!hasBlob && bestDmabufIdx >= 0 && (preq.buffers.size() == 1 || !bestIsEncoder)) {
             const CropRect cr = getCropRegion(preq.settings);
             if (cr.x == 0 && cr.y == 0 && cr.w == Imx230Camera::kFullW &&
                 cr.h == Imx230Camera::kFullH) {
@@ -625,16 +630,25 @@ bool CameraSession::verifyDmabufLayout(int32_t streamId, buffer_handle_t handle,
         const auto* yPtr = static_cast<const uint8_t*>(ycbcr.y);
         const auto* cbPtr = static_cast<const uint8_t*>(ycbcr.cb);
         const auto* crPtr = static_cast<const uint8_t*>(ycbcr.cr);
-        const bool exactNv12 =
-                (ycbcr.ystride == static_cast<size_t>(w) &&
-                 ycbcr.cstride == static_cast<size_t>(w) && ycbcr.chroma_step == 2 &&
-                 cbPtr == yPtr + static_cast<size_t>(w) * h && crPtr == cbPtr + 1);
-        mDmabufLayoutOk = exactNv12;
-        LOG(INFO) << "gralloc " << w << "x" << h << " layout check: yStride=" << ycbcr.ystride
-                  << " cStride=" << ycbcr.cstride << " cStep=" << ycbcr.chroma_step
-                  << " uvOff=" << (cbPtr - yPtr) << " zeroCopy=" << (exactNv12 ? "YES" : "NO");
+        const size_t uvOff = (cbPtr >= yPtr) ? static_cast<size_t>(cbPtr - yPtr) : 0;
+        const bool compatNv12 =
+                (ycbcr.ystride >= static_cast<size_t>(w) && (ycbcr.ystride % 8) == 0 &&
+                 ycbcr.cstride == ycbcr.ystride && ycbcr.chroma_step == 2 &&
+                 crPtr == cbPtr + 1 && uvOff >= ycbcr.ystride * static_cast<size_t>(h));
         int rf = mImporter.unlock(handle);
         if (rf >= 0) mImporter.closeFence(rf);
+
+        if (compatNv12 &&
+            (ycbcr.ystride != static_cast<size_t>(mCamera.pixYStride()) ||
+             uvOff != mCamera.pixUvOff())) {
+            mDmabufLayoutOk = mCamera.reconfigurePixDmabufLayout(ycbcr.ystride, uvOff);
+        } else {
+            mDmabufLayoutOk = compatNv12;
+        }
+        LOG(INFO) << "gralloc " << w << "x" << h << " layout check: yStride=" << ycbcr.ystride
+                  << " cStride=" << ycbcr.cstride << " cStep=" << ycbcr.chroma_step
+                  << " uvOff=" << uvOff
+                  << " zeroCopy=" << (mDmabufLayoutOk ? "YES" : "NO");
     } else {
         mDmabufLayoutOk = false;
     }
@@ -659,7 +673,8 @@ void CameraSession::completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs) {
         android_ycbcr srcYcbcr = mImporter.lockYCbCr(pb.handle, cpuRead, rect);
         if (srcYcbcr.y) {
             const auto* nv12Src = static_cast<const uint8_t*>(srcYcbcr.y);
-            const size_t nv12Bytes = static_cast<size_t>(pixW) * pixH * 3 / 2;
+            const size_t nv12Bytes =
+                    mCamera.pixUvOff() + static_cast<size_t>(mCamera.pixYStride()) * (pixH / 2);
             if (need3A) {
                 run3AFromBuffer(nv12Src, nv12Bytes, inf.req.settings);
             } else {
@@ -808,6 +823,10 @@ void CameraSession::workerLoop() {
                     sync_wait(pb.acquireFence, 1000);
                     mImporter.closeFence(pb.acquireFence);
                     pb.acquireFence = -1;
+                }
+                if ((!mDmabufLayoutChecked || mDmabufCheckedStreamId != pb.streamId) &&
+                    !inFlight.empty()) {
+                    drainDmabufInFlight(inFlight);
                 }
                 if (!verifyDmabufLayout(pb.streamId, pb.handle, mCamera.pixWidth(),
                                         mCamera.pixHeight())) {
@@ -1053,8 +1072,9 @@ void CameraSession::processOne(PendingRequest& req) {
     const bool flashJustFired = mTorchActive && !wasTorchActive && hasBlobStream;
     const bool firedFlashThisStill = mTorchActive && hasBlobStream;
 
-    // If running in DMABUF mode and this is NOT a 20 MP capture (e.g. digital zoom or video snapshot),
-    // switch smoothly to MMAP so arbitrary crop/resize works cleanly.
+    // If running in DMABUF mode and this is NOT a 20 MP capture (e.g. dual-stream WC
+    // VIDEO_ENCODER + viewfinder preview, digital zoom, or video snapshot), switch cleanly
+    // to cached V4L2_MEMORY_MMAP so CPU reads never stall on write-combining encoder buffers.
     if (mCamera.isDmabuf() && !needFull20MP) {
         mCamera.switchDmabufToMmap();
     }

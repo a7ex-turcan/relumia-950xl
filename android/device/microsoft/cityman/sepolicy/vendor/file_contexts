@@ -15,3 +15,6 @@
 
 # Hardware GPS/GNSS HAL (#18, gnss/Gnss.h), in AOSP's domain for GNSS HALs
 /vendor/bin/hw/android\.hardware\.gnss-service\.cityman                u:object_r:hal_gnss_default_exec:s0
+
+# Cellular/RIL Stage-1 HAL (#18, radio/CitymanRadio.h), in AOSP's domain for Radio HALs
+/vendor/bin/hw/android\.hardware\.radio-service\.cityman               u:object_r:hal_radio_default_exec:s0

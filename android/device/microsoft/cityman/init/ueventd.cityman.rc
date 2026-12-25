@@ -17,3 +17,6 @@
 
 # NFC (#15): the PN547 for NXP's HAL (the pn54x_i2c module)
 /dev/pn54x               0660  nfc     nfc
+
+# Cellular/RIL (#18): QMUX control port (DATA5_CNTL) for android.hardware.radio-service.cityman
+/dev/wwan0qmi0           0660  radio   radio

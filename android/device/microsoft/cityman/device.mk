@@ -96,6 +96,12 @@ PRODUCT_PACKAGES += \
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml
 
+# Cellular/RIL Stage 1 (#18): AIDL IRadio V4 HAL via libminradio + /dev/wwan0qmi0 (opt-in via persist.debug.cityman.modem=1)
+PRODUCT_PACKAGES += \
+    android.hardware.radio-service.cityman
+PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/android.hardware.telephony.data.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.data.xml
+
 # Windows Hello 850 nm NIR Iris Biometric HAL: AIDL IFace V5 backed by Siiri (0x0861) + eye-safe PMI8994 IR LED
 PRODUCT_PACKAGES += \
     android.hardware.biometrics.face-service.cityman

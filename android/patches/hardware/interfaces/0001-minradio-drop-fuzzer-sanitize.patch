@@ -1,0 +1,28 @@
+From: relumia-950xl
+Subject: [PATCH] minradio: drop fuzzer/ASan sanitizer defaults for device vendor builds
+
+android.hardware.radio-minradio@defaults enables ASan/UBSan/fuzzer
+instrumentation and disables stripping, which is intended for host/virtual
+fuzz builds and breaks normal vendor HAL builds. Drop sanitize and strip
+overrides so device Radio HALs can link android.hardware.radio-library.minradio.
+---
+diff --git a/radio/aidl/minradio/libminradio/Android.bp b/radio/aidl/minradio/libminradio/Android.bp
+index 1111111..2222222 100644
+--- a/radio/aidl/minradio/libminradio/Android.bp
++++ b/radio/aidl/minradio/libminradio/Android.bp
+@@ -43,15 +43,6 @@ cc_defaults {
+         "libbinder_ndk",
+         "libutils",
+     ],
+-    sanitize: {
+-        address: true,
+-        all_undefined: true,
+-        fuzzer: true,
+-        integer_overflow: true,
+-    },
+-    strip: {
+-        none: true,
+-    },
+ }
+ 
+ cc_library {

@@ -144,8 +144,10 @@ while [ $i -lt 20 ] && [ ! -e /dev/wwan0qmi0 ]; do
 	i=$((i + 1))
 done
 if [ -e /dev/wwan0qmi0 ]; then
+	chown radio:radio /dev/wwan0qmi0 2>/dev/null || true
+	chmod 0660 /dev/wwan0qmi0 2>/dev/null || true
 	/vendor/bin/cityman-qmi-peek -d /dev/wwan0qmi0 lowpower >/dev/null 2>&1 || log "DMS lowpower failed"
-	log "MSS running in low-power mode (GNSS QMI_LOC ready) at $(cut -d' ' -f1 /proc/uptime) s"
+	log "MSS running in low-power mode (GNSS QMI_LOC + QMUX ready) at $(cut -d' ' -f1 /proc/uptime) s"
 else
 	log "MSS running (no /dev/wwan0qmi0 yet; GNSS QMI_LOC over QRTR active)"
 fi

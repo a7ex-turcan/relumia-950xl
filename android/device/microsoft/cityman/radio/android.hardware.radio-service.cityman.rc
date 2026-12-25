@@ -1,0 +1,5 @@
+service vendor.radio-cityman /vendor/bin/hw/android.hardware.radio-service.cityman
+    class main
+    user radio
+    group radio inet misc log
+    capabilities BLOCK_SUSPEND

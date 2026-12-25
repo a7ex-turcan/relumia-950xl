@@ -1,0 +1,60 @@
+From: relumia-950xl
+Subject: [PATCH 0810] media: qcom: camss: support padded NV12 UV offset and DMABUF addr refresh
+
+Android Gralloc / Qualcomm Venus 1920x1080 NV12 buffers align the Y plane
+slice height to 16 rows (1920x1088), placing the UV plane at offset
+1920*1088 rather than 1920*1080. Because camss-video already honours a
+caller-requested plane_fmt[0].bytesperline and plane_fmt[0].sizeimage on
+line-based PIX streams, allow callers to encode the padded UV plane offset
+via sizeimage = uv_off + uv_bytes (defaulting cleanly to bpl * height when
+sizeimage equals the compact frame size).
+
+Also refresh buffer->addr[] from vb2_dma_sg_plane_desc() in
+video_buf_prepare() so reused V4L2_MEMORY_DMABUF queue slots always pick
+up the new DMA-BUF IOVA cleanly.
+---
+--- a/drivers/media/platform/qcom/camss/camss-video.c
++++ b/drivers/media/platform/qcom/camss/camss-video.c
+@@ -165,10 +165,19 @@
+ 	if (format->pixelformat == V4L2_PIX_FMT_NV12 ||
+ 			format->pixelformat == V4L2_PIX_FMT_NV21 ||
+ 			format->pixelformat == V4L2_PIX_FMT_NV16 ||
+-			format->pixelformat == V4L2_PIX_FMT_NV61)
+-		buffer->addr[1] = buffer->addr[0] +
+-				format->plane_fmt[0].bytesperline *
+-				format->height;
++			format->pixelformat == V4L2_PIX_FMT_NV61) {
++		u32 bpl = format->plane_fmt[0].bytesperline;
++		u32 uv_bytes = (format->pixelformat == V4L2_PIX_FMT_NV12 ||
++				format->pixelformat == V4L2_PIX_FMT_NV21)
++				? bpl * (format->height / 2)
++				: bpl * format->height;
++		u32 uv_off = bpl * format->height;
++
++		if (format->plane_fmt[0].sizeimage > uv_off + uv_bytes)
++			uv_off = format->plane_fmt[0].sizeimage - uv_bytes;
++
++		buffer->addr[1] = buffer->addr[0] + uv_off;
++	}
+ 
+ 	return 0;
+ }
+@@ -180,6 +189,7 @@
+ 	const struct v4l2_pix_format_mplane *format =
+ 						&video->active_fmt.fmt.pix_mp;
+ 	unsigned int i;
++	int ret;
+ 
+ 	for (i = 0; i < format->num_planes; i++) {
+ 		if (format->plane_fmt[i].sizeimage > vb2_plane_size(vb, i))
+@@ -188,6 +198,10 @@
+ 		vb2_set_plane_payload(vb, i, format->plane_fmt[i].sizeimage);
+ 	}
+ 
++	ret = video_buf_init(vb);
++	if (ret < 0)
++		return ret;
++
+ 	vbuf->field = V4L2_FIELD_NONE;
+ 
+ 	return 0;
