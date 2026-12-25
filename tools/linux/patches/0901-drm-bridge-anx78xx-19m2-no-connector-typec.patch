@@ -291,7 +291,7 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
  						       adjusted_mode);
  	if (err) {
  		DRM_ERROR("Failed to setup AVI infoframe: %d\n", err);
-@@ -1002,6 +1088,80 @@
+@@ -1002,6 +1088,88 @@
  	mutex_unlock(&anx78xx->lock);
  }
  
@@ -320,6 +320,14 @@ diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/dr
 +		if (err)
 +			return err;
 +		ch_status[i] = val & 0xff;
++	}
++	/* Default to 48 kHz 2-ch LPCM when called before HDMI audio starts */
++	if (ch_status[3] == 0) {
++		ch_status[0] = 0x00;
++		ch_status[1] = 0x00;
++		ch_status[2] = 0x00;
++		ch_status[3] = 0x02;
++		ch_status[4] = 0x00;
 +	}
 +	fs_code = ch_status[3] & 0x0f;
 +

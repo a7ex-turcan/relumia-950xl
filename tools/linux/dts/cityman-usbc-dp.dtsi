@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman (Lumia 950 XL): USB-C DisplayPort Alt-Mode hardware nodes (#20).
+ *
+ * Exposes UC120 PD PHY (blsp2_spi4) and ANX7816 bridge (blsp2_i2c5) in base DT
+ * with strict remote-safety isolation:
+ * - Neither tcpci_cityman_uc120 nor analogix-anx78xx is in modules.load; both
+ *   stay unloaded and at 0 power draw when persist.debug.cityman.dp=0.
+ * - connector uses data-role="dual" + PDO_FIXED_DATA_SWAP|USB_COMM (0x06019096)
+ *   so tcpm can accept/initiate DR_Swap with USB-C monitors (without
+ *   usb-role-switch, dwc3 stays strictly peripheral), links displayport=<&anx7816>
+ *   for OOB HPD delivery, and advertises Pin Assignment D only (0x00000846).
+ * - mdss_hdmi / mdss_hdmi_phy / MultiMedia4 stay in tools/linux/dtso/cityman-usbc-dp.dtso
+ *   for physical monitor testing so single-display Android boots avoid the mainline
+ *   mdp5 dual-CRTC enable_count runtime-PM imbalance when DP-1 is disconnected.
+ */
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&tlmm {
+	cityman_spi10_default: cityman-spi10-default-state {
+		pins = "gpio53", "gpio54", "gpio55", "gpio56";
+		function = "blsp_spi10";
+		drive-strength = <10>;
+		bias-disable;
+	};
+};
+
+&blsp2_spi4 {
+	pinctrl-0 = <&cityman_spi10_default>;
+	pinctrl-1 = <&cityman_spi10_default>;
+	status = "okay";
+
+	ice5lp2k@0 {
+		compatible = "microsoft,cityman-uc120";
+		reg = <0>;
+		spi-max-frequency = <4500000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <95 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+		clock-names = "xtal";
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "sink";
+			data-role = "dual";
+			try-power-role = "sink";
+			sink-pdos = <0x06019096>; /* 5V 1.5A fixed sink, USB_COMM | DATA_SWAP */
+			op-sink-microwatt = <7500000>;
+			displayport = <&anx7816>;
+
+			altmodes {
+				displayport {
+					svid = /bits/ 16 <0xff01>;
+					vdo = <0x00000846>; /* DP DFP_D, receptacle, Pin Assignment D only */
+				};
+			};
+		};
+	};
+};
+
+&blsp2_i2c5 {
+	status = "okay";
+
+	anx7816: hdmi-bridge@38 {
+		compatible = "analogix,anx7816";
+		reg = <0x38>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+		clock-names = "xtal";
+		clock-frequency = <19200000>;
+		pd-gpios = <&pmi8994_gpios 6 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pmi8994_gpios 7 GPIO_ACTIVE_LOW>;
+	};
+};

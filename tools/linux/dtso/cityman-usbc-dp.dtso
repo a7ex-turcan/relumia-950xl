@@ -49,14 +49,16 @@
 			compatible = "usb-c-connector";
 			label = "USB-C";
 			power-role = "sink";
-			data-role = "device";
-			sink-pdos = <0x00019096>; /* 5V 1.5A fixed sink */
+			data-role = "dual";
+			try-power-role = "sink";
+			sink-pdos = <0x06019096>; /* 5V 1.5A fixed sink, USB_COMM | DATA_SWAP */
 			op-sink-microwatt = <7500000>;
+			displayport = <&anx7816>;
 
 			altmodes {
 				displayport {
 					svid = /bits/ 16 <0xff01>;
-					vdo = <0x00001c46>; /* DP DFP_D, Pin D/C */
+					vdo = <0x00000846>; /* DP DFP_D, receptacle, Pin Assignment D only */
 				};
 			};
 		};

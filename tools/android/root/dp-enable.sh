@@ -23,7 +23,7 @@ load_mod() {
 
 echo "=== Loading USB-C DP & HDMI Audio modules ==="
 for m in snd-soc-hdmi-codec.ko analogix_dp.ko analogix-anx78xx.ko \
-	 roles.ko typec.ko tcpm.ko tcpci_cityman_uc120.ko; do
+	 roles.ko typec.ko tcpm.ko typec_displayport.ko tcpci_cityman_uc120.ko; do
 	load_mod "$m"
 done
 

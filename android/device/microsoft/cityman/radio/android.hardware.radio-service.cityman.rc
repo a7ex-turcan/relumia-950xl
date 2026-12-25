@@ -2,4 +2,4 @@ service vendor.radio-cityman /vendor/bin/hw/android.hardware.radio-service.citym
     class main
     user radio
     group radio inet misc log
-    capabilities BLOCK_SUSPEND
+    capabilities BLOCK_SUSPEND NET_ADMIN

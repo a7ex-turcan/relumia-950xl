@@ -33,12 +33,25 @@ find_mss_rproc() {
 }
 
 if [ "${1:-start}" = stop ]; then
+	# 1. Tell Radio HAL to disconnect QMUX & stop active WDS calls first
+	setprop vendor.cityman.modem.ready 0
+	sleep 0.5
+	# 2. Tear down rmnet_ipa0 (suspends IPA Pipe 5 + HOLB drop + terminates BAM DMA)
+	if [ -d /sys/class/net/rmnet_ipa0 ]; then
+		ip link set rmnet_ipa0 down 2>/dev/null || ifconfig rmnet_ipa0 down 2>/dev/null || true
+	fi
+	# 3. Close DPM hardware data port cleanly while MSS is still running
+	/vendor/bin/cityman-ipa-init close >/dev/null 2>&1 || true
+	# 4. Unload qcom_ipa_v2 BEFORE stopping MSS (releases BAM pipes while IPA clock is on)
+	if [ -d /sys/module/qcom_ipa_v2 ]; then
+		rmmod qcom_ipa_v2 2>/dev/null || log "rmmod qcom_ipa_v2 failed: $?"
+	fi
+	# 5. Stop MSS remoteproc & cityman_rmtfs
 	R=$(find_mss_rproc || true)
 	if [ -n "$R" ] && [ "$(cat "$R/state" 2>/dev/null)" = running ]; then
 		log "stopping MSS ($R)"
 		echo stop > "$R/state" 2>/dev/null || log "MSS stop write failed"
 	fi
-	setprop vendor.cityman.modem.ready 0
 	setprop vendor.cityman.rmtfs 0
 	exit 0
 fi
@@ -150,6 +163,23 @@ if [ -e /dev/wwan0qmi0 ]; then
 	log "MSS running in low-power mode (GNSS QMI_LOC + QMUX ready) at $(cut -d' ' -f1 /proc/uptime) s"
 else
 	log "MSS running (no /dev/wwan0qmi0 yet; GNSS QMI_LOC over QRTR active)"
+fi
+
+# Bring up MSM8994 IPA v2.0 data-plane (rmnet_ipa0) + QMI_IPA/QMI_DPM handshake (#18)
+if /vendor/bin/modprobe -d /vendor/lib/modules qcom_ipa_v2; then
+	i=0
+	while [ $i -lt 10 ] && [ ! -d /sys/class/net/rmnet_ipa0 ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	if [ -d /sys/class/net/rmnet_ipa0 ]; then
+		IPA_OUT=$(/vendor/bin/cityman-ipa-init init 2>&1) || true
+		log "IPA v2.0 ready: $IPA_OUT"
+	else
+		log "qcom_ipa_v2 loaded but rmnet_ipa0 missing"
+	fi
+else
+	log "modprobe qcom_ipa_v2 failed: $? (continuing without packet data)"
 fi
 
 setprop vendor.cityman.modem.ready 1

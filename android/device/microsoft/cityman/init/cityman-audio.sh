@@ -46,7 +46,7 @@ sync
 # the first probe, as it always has in the Linux shell.
 for m in qrtr qrtr-smd qcom_q6v5_pas apr q6core q6afe q6afe-dai q6asm q6asm-dai q6adm q6routing q6voice \
 	clk-spmi-pmic-div slimbus regmap-slimbus slim-qcom-ngd-ctrl \
-	snd-soc-wcd9330 snd-soc-tas2552 snd-soc-msm8994; do
+	snd-soc-wcd9330 snd-soc-tas2552 snd-soc-hdmi-codec snd-soc-msm8994; do
 	/vendor/bin/modprobe -d /vendor/lib/modules $m || log "modprobe $m failed: $?"
 done
 

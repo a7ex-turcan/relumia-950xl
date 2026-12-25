@@ -1,19 +1,21 @@
 From: relumia-950xl
-Subject: [PATCH 0507] net: wwan: add MSM8994 IPA v2.0 + BAM EE 2 QMAP driver
+Subject: [PATCH 0507] net: wwan: add MSM8994 IPA v2.0 + BAM EE 2 QMAP v1 driver
 
-Adds a minimal MSM8994 IPA v2.0 driver verified against W10M qcipa8994.sys and
-qcdsp28994.mbn: maps only 0xFD4E0000..0xFD4E8FFF (+0x20000 base offset),
-enables RPM_SMD_IPA_CLK (75 MHz) + MASTER_IPA ICC, binds BAM v1.4.0 EE 2
-pipes 3/2/4/5, and exposes rmnet_ipa0 (plus ro_probe=1 safe read-only mode).
+Adds an MSM8994 IPA v2.0 driver verified against W10M qcipa8994.sys,
+qcdsp28994.mbn, and Linux v6.12 bam_dma.c: maps only 0xFD4E0000..0xFD4E8FFF
+(+0x20000 offset), enables RPM_SMD_IPA_CLK + XO + MASTER_IPA ICC only while
+loaded, binds BAM v1.4.0 EE 2 pipes 3/2/4/5, and implements full QMAP v1
+4-byte raw-IP TX/RX descriptor rings with safe suspend/HOLB teardown.
 ---
 
 diff -urN a/drivers/net/wwan/Kconfig b/drivers/net/wwan/Kconfig
---- a/drivers/net/wwan/Kconfig	2026-12-25 16:57:30.897622824 +0000
-+++ b/drivers/net/wwan/Kconfig	2026-12-25 16:57:30.897622824 +0000
-@@ -120,6 +120,13 @@
+--- a/drivers/net/wwan/Kconfig	2026-12-25 20:30:27.856404968 +0000
++++ b/drivers/net/wwan/Kconfig	2026-12-25 20:30:27.856404968 +0000
+@@ -127,6 +127,14 @@
+ 	  Minimal MSM8994 IPA v2.0 driver (0xFD4E0000 + BAM v1.4.0 EE 2 at
+ 	  0xFD4C4000) exposing QMAP raw-IP rmnet_ipa0 for Lumia 950 XL.
  
- 	  If unsure, say N.
- 
++
 +config QCOM_MSM8994_IPA_V2
 +	tristate "Qualcomm MSM8994 IPA v2.0 + BAM EE 2 QMAP driver"
 +	depends on QCOM_BAM_DMA && INTERCONNECT
@@ -25,8 +27,8 @@ diff -urN a/drivers/net/wwan/Kconfig b/drivers/net/wwan/Kconfig
  
  endmenu
 diff -urN a/drivers/net/wwan/Makefile b/drivers/net/wwan/Makefile
---- a/drivers/net/wwan/Makefile	2026-12-25 16:57:30.897622824 +0000
-+++ b/drivers/net/wwan/Makefile	2026-12-25 16:57:30.897622824 +0000
+--- a/drivers/net/wwan/Makefile	2026-12-25 20:30:27.856404968 +0000
++++ b/drivers/net/wwan/Makefile	2026-12-25 20:30:27.856404968 +0000
 @@ -12,5 +12,6 @@
  obj-$(CONFIG_MHI_WWAN_MBIM) += mhi_wwan_mbim.o
  obj-$(CONFIG_QCOM_BAM_DMUX) += qcom_bam_dmux.o
@@ -36,28 +38,32 @@ diff -urN a/drivers/net/wwan/Makefile b/drivers/net/wwan/Makefile
  obj-$(CONFIG_MTK_T7XX) += t7xx/
 diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 --- a/drivers/net/wwan/qcom_ipa_v2.c	1970-01-01 00:00:00.000000000 +0000
-+++ b/drivers/net/wwan/qcom_ipa_v2.c	2026-12-25 16:57:30.897622824 +0000
-@@ -0,0 +1,551 @@
++++ b/drivers/net/wwan/qcom_ipa_v2.c	2026-12-25 20:30:27.856404968 +0000
+@@ -0,0 +1,870 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
-+ * Minimal Qualcomm MSM8994 IPA v2.0 + BAM v1.4.0 (EE 2) + QMAP rmnet_ipa0 driver
++ * Qualcomm MSM8994 IPA v2.0 + BAM v1.4.0 (EE 2) + QMAP v1 rmnet_ipa0 driver
 + * for the Microsoft Lumia 950 XL (cityman, #18).
 + *
-+ * Register map & safety boundaries verified from W10M qcipa8994.sys, qcdsp28994.mbn,
-+ * ACPI DSDT (IPA/BAME), and downstream msm8994.dtsi:
-+ *   - DT reg maps ONLY 0xFD4E0000..0xFD4E8FFF (IPA_REG_BASE_OFST_v2_0 = +0x20000),
++ * Register map, QMAP v1 framing, and BAM quirks verified from W10M qcipa8994.sys,
++ * qcdsp28994.mbn, ACPI DSDT (IPA/BAME), Linux v6.12 bam_dma.c, and live MSM8994 silicon:
++ *   - DT maps ONLY 0xFD4E0000..0xFD4E8FFF (IPA_REG_BASE_OFST_v2_0 = +0x20000),
 + *     structurally walling off 0xFD4C0000..3FFF and uC 0xFD4F0000..FFFF.
 + *   - RPM_SMD_IPA_CLK (75 MHz) + XO + MASTER_IPA->SLAVE_EBI_CH0 ICC are enabled
-+ *     before any MMIO access.
++ *     only while this module is loaded (0 idle power draw when modem=0).
 + *   - BAM pipes (qcom,bam-v1.4.0, EE 2): 3=CMD, 2=STATUS, 4=WWAN TX, 5=WWAN RX.
-+ *   - Module param ro_probe=1 performs a read-only silicon identity & DMA-bind probe
-+ *     with zero IPA Core writes for safe initial bring-up.
++ *   - QMAP v1 4-byte raw-IP header (no UL/DL checksum offload, no aggregation so
++ *     every 2048 B BAM RX descriptor holds 1 self-describing QMAP packet).
++ *   - TX passes DMA_PREP_INTERRUPT | DMA_CTRL_ACK (DESC_FLAG_EOT); RX passes
++ *     DMA_CTRL_ACK only (DESC_FLAG_INT per bam_dma.c:1072-1075).
 + */
++#include <linux/atomic.h>
 +#include <linux/clk.h>
 +#include <linux/delay.h>
-+#include <linux/dmaengine.h>
 +#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
 +#include <linux/if_arp.h>
++#include <linux/if_ether.h>
 +#include <linux/interconnect.h>
 +#include <linux/interrupt.h>
 +#include <linux/io.h>
@@ -65,38 +71,61 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +#include <linux/netdevice.h>
 +#include <linux/of.h>
 +#include <linux/platform_device.h>
++#include <linux/rcupdate.h>
 +#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/types.h>
 +
-+static bool ro_probe;
-+module_param(ro_probe, bool, 0444);
-+MODULE_PARM_DESC(ro_probe, "Read-only silicon probe (skip IPA core register writes & netdev)");
-+
-+/* Offsets relative to 0xFD4E0000 (IPA_REG_BASE_OFST_v2_0 = +0x20000) */
++/* IPA v2.0 registers relative to 0xFD4E0000 (IPA_REG_BASE_OFST_v2_0 = +0x20000) */
++#define IPA_COMP_SW_RESET		0x003c
 +#define IPA_VERSION			0x0034
 +#define IPA_COMP_CFG			0x0038
-+#define IPA_COMP_SW_RESET		0x003C
 +#define IPA_ROUTE			0x0044
 +#define IPA_SHARED_MEM_SIZE		0x0050
++#define IPA_BCR				0x01d0
++#define IPA_IRQ_STTS_EE0		0x1008
++#define IPA_IRQ_EN_EE0			0x100c
++#define IPA_IRQ_CLR_EE0			0x1010
++
 +#define IPA_ENDP_INIT_CTRL(n)		(0x0070 + 4 * (n))
-+#define IPA_ENDP_INIT_CFG(n)		(0x00C0 + 4 * (n))
++#define IPA_ENDP_INIT_CFG(n)		(0x00c0 + 4 * (n))
 +#define IPA_ENDP_INIT_HDR(n)		(0x0170 + 4 * (n))
-+#define IPA_ENDP_INIT_HDR_EXT(n)	(0x01C0 + 4 * (n))
++#define IPA_ENDP_INIT_HDR_EXT(n)	(0x01c0 + 4 * (n))
 +#define IPA_ENDP_INIT_HDR_META_MASK(n)	(0x0220 + 4 * (n))
-+#define IPA_ENDP_INIT_MODE(n)		(0x02C0 + 4 * (n))
++#define IPA_ENDP_INIT_MODE(n)		(0x02c0 + 4 * (n))
 +#define IPA_ENDP_INIT_AGGR(n)		(0x0320 + 4 * (n))
-+#define IPA_ENDP_STATUS(n)		(0x04C0 + 4 * (n))
-+#define IPA_IRQ_STTS_EE_0		0x1008
-+#define IPA_IRQ_EN_EE_0			0x100C
-+#define IPA_IRQ_CLR_EE_0		0x1010
-+#define IPA_SRAM_BASE			0x5000
++#define IPA_ENDP_INIT_ROUTE(n)		(0x0370 + 4 * (n))
++#define IPA_ENDP_INIT_HOL_BLOCK_EN(n)	(0x03c0 + 4 * (n))
++#define IPA_ENDP_INIT_HOL_BLOCK_TIMER(n) (0x0420 + 4 * (n))
++#define IPA_ENDP_STATUS(n)		(0x04c0 + 4 * (n))
 +
 +#define IPA_PIPE_STATUS			2
 +#define IPA_PIPE_CMD			3
-+#define IPA_PIPE_WAN_TX			4
-+#define IPA_PIPE_WAN_RX			5
++#define IPA_PIPE_TX			4
++#define IPA_PIPE_RX			5
++
++#define IPA_ENDP_CTRL_SUSPEND		BIT(0)
++#define IPA_ENDP_CTRL_DELAY		BIT(1)
++#define IPA_ENDP_MODE_MASK		0x0ffff1f3U
 +
 +#define IPA_RX_RING_SIZE		32
 +#define IPA_RX_BUF_SIZE			2048
++#define IPA_TX_RING_SIZE		64
++#define IPA_TX_STOP_THRESH		60
++#define IPA_TX_WAKE_THRESH		32
++
++static bool ro_probe;
++module_param(ro_probe, bool, 0644);
++MODULE_PARM_DESC(ro_probe, "Read-only silicon probe (skip IPA core writes and rmnet_ipa0)");
++
++static unsigned int mux_id = 1;
++module_param(mux_id, uint, 0644);
++MODULE_PARM_DESC(mux_id, "Default QMAP v1 mux_id (1 matches WDS_BIND_MUX_DATA_PORT; 0=accept all RX)");
++
++static int tx_dma_pipe = -1;
++module_param(tx_dma_pipe, int, 0644);
++MODULE_PARM_DESC(tx_dma_pipe, "If >=0, program Pipe 4 in IPA_DMA mode to this modem pipe index (else IPA_BASIC)");
 +
 +struct qmap_hdr {
 +	u8 cd_rsvd_pad;
@@ -104,11 +133,14 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	__be16 pkt_len;
 +} __packed;
 +
-+struct ipa_v2_rx_slot {
++struct ipa_v2;
++
++struct ipa_v2_slot {
 +	struct sk_buff *skb;
 +	dma_addr_t dma;
++	u32 len;
 +	struct ipa_v2 *ipa;
-+	int idx;
++	u16 idx;
 +};
 +
 +struct ipa_v2 {
@@ -119,132 +151,432 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	struct icc_path *icc_mem;
 +	int irq;
 +
-+	u32 version;
-+	u32 shared_mem_raw;
-+	u16 sram_size;
-+	u16 sram_baddr;
-+
 +	struct dma_chan *ch_cmd;
 +	struct dma_chan *ch_status;
 +	struct dma_chan *ch_tx;
 +	struct dma_chan *ch_rx;
 +
 +	struct net_device *ndev;
-+	struct ipa_v2_rx_slot rx_slots[IPA_RX_RING_SIZE];
++	u32 version;
++	u16 sram_size;
++	u16 sram_baddr;
 +	bool core_inited;
-+	bool rx_running;
 +	u8 mux_id;
++
++	spinlock_t rx_lock;
++	spinlock_t tx_lock;
++	bool rx_running;
++	bool tx_running;
++	atomic_t cb_inflight;
++
++	struct ipa_v2_slot rx_slots[IPA_RX_RING_SIZE];
++	struct ipa_v2_slot tx_slots[IPA_TX_RING_SIZE];
++	u16 tx_next;
++	u16 tx_inflight;
++
++	unsigned long rx_qmap_ctrl;
++	unsigned long rx_mux_err;
++	unsigned long rx_bad;
 +};
 +
-+static int ipa_v2_queue_rx(struct ipa_v2 *ipa, int idx);
++static inline u32 ipa_rd(struct ipa_v2 *ipa, u32 off)
++{
++	return readl(ipa->base + off);
++}
++
++static inline void ipa_wr(struct ipa_v2 *ipa, u32 off, u32 val)
++{
++	writel(val, ipa->base + off);
++}
++
++static inline void ipa_rmw(struct ipa_v2 *ipa, u32 off, u32 mask, u32 val)
++{
++	u32 cur = ipa_rd(ipa, off);
++
++	ipa_wr(ipa, off, (cur & ~mask) | (val & mask));
++}
++
++static void ipa_v2_config_pipes(struct ipa_v2 *ipa)
++{
++	u32 mode4;
++
++	/* Pipe 3 (CMD, AP->IPA) & Pipe 2 (STATUS, IPA->AP) */
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_CFG(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_CMD), 0);
++	ipa_rmw(ipa, IPA_ENDP_INIT_MODE(IPA_PIPE_CMD), IPA_ENDP_MODE_MASK, 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_AGGR(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_ROUTE(IPA_PIPE_CMD), 0);
++	ipa_wr(ipa, IPA_ENDP_STATUS(IPA_PIPE_CMD), 0x00000005);
++
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_CFG(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_AGGR(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_EN(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_TIMER(IPA_PIPE_STATUS), 0);
++	ipa_wr(ipa, IPA_ENDP_STATUS(IPA_PIPE_STATUS), 0x00000001);
++
++	/*
++	 * Pipe 4 (WWAN TX, AP->IPA): QMAP v1 4-byte raw-IP header, no UL csum offload,
++	 * no aggregation. Hold ENDP_DELAY until ndo_open().
++	 */
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_TX), IPA_ENDP_CTRL_DELAY);
++	ipa_wr(ipa, IPA_ENDP_INIT_CFG(IPA_PIPE_TX), 0x00000000);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR(IPA_PIPE_TX), 0x00280044);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_TX), 0x00000001);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_TX), 0x00000000);
++	mode4 = (tx_dma_pipe >= 0) ? (3U | ((u32)(tx_dma_pipe & 0x1f) << 4)) : 0U;
++	ipa_rmw(ipa, IPA_ENDP_INIT_MODE(IPA_PIPE_TX), IPA_ENDP_MODE_MASK, mode4);
++	ipa_wr(ipa, IPA_ENDP_INIT_AGGR(IPA_PIPE_TX), 0x00000000);
++	ipa_wr(ipa, IPA_ENDP_INIT_ROUTE(IPA_PIPE_TX), 0x00000000);
++
++	/*
++	 * Pipe 5 (WWAN RX, IPA->AP): QMAP v1 4-byte raw-IP header, no DL csum trailer,
++	 * AGGR_EN=0 (bypass aggregation so each 2048 B BAM descriptor carries 1 QMAP frame).
++	 * Hold ENDP_SUSPEND=1 + HOL_BLOCK_EN=1 (TIMER=0) until ndo_open() posts RX ring.
++	 */
++	ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_TIMER(IPA_PIPE_RX), 0x00000000);
++	ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_EN(IPA_PIPE_RX), 0x00000001);
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_RX), IPA_ENDP_CTRL_SUSPEND);
++	ipa_wr(ipa, IPA_ENDP_INIT_CFG(IPA_PIPE_RX), 0x00000000);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR(IPA_PIPE_RX), 0x002800c4);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_RX), 0x0000000b);
++	ipa_wr(ipa, IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_RX), 0xff000000);
++	ipa_wr(ipa, IPA_ENDP_INIT_AGGR(IPA_PIPE_RX), 0x00000000);
++}
++
++static void ipa_v2_init_core(struct ipa_v2 *ipa)
++{
++	/* Match W10M qcipa8994.sys InitializeIPACore without resetting MPSS-owned IPA state */
++	ipa_rmw(ipa, IPA_COMP_CFG, 0x3, 0x1);
++	ipa_rmw(ipa, IPA_ROUTE, 0x3fffff, 0x000004); /* default exception pipe = 2 (STATUS) */
++	ipa_wr(ipa, IPA_IRQ_EN_EE0, 0);
++	ipa_wr(ipa, IPA_IRQ_CLR_EE0, ~0U);
++	ipa_v2_config_pipes(ipa);
++	ipa->core_inited = true;
++}
++
++static irqreturn_t ipa_v2_irq(int irq, void *data)
++{
++	struct ipa_v2 *ipa = data;
++	u32 stts = ipa_rd(ipa, IPA_IRQ_STTS_EE0);
++
++	if (stts)
++		ipa_wr(ipa, IPA_IRQ_CLR_EE0, stts);
++	return IRQ_HANDLED;
++}
++
++static int ipa_v2_queue_rx_locked(struct ipa_v2 *ipa, u16 idx);
 +
 +static void ipa_v2_rx_cb(void *ctx)
 +{
-+	struct ipa_v2_rx_slot *slot = ctx;
++	struct ipa_v2_slot *slot = ctx;
 +	struct ipa_v2 *ipa = slot->ipa;
 +	struct net_device *ndev = ipa->ndev;
-+	struct sk_buff *skb = slot->skb;
-+	struct qmap_hdr *qh;
-+	u16 pkt_len;
++	struct device *dma_dev = ipa->ch_rx->device->dev;
++	struct sk_buff *skb;
++	dma_addr_t dma;
++	unsigned long flags;
++	bool running;
 +
++	atomic_inc(&ipa->cb_inflight);
++
++	spin_lock_irqsave(&ipa->rx_lock, flags);
++	skb = slot->skb;
++	dma = slot->dma;
 +	slot->skb = NULL;
-+	if (!skb)
-+		return;
++	slot->dma = 0;
++	running = ipa->rx_running;
++	spin_unlock_irqrestore(&ipa->rx_lock, flags);
 +
-+	dma_unmap_single(ipa->dev, slot->dma, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
-+
-+	if (!ipa->rx_running || !netif_running(ndev)) {
-+		dev_kfree_skb_any(skb);
++	if (!skb) {
++		atomic_dec(&ipa->cb_inflight);
 +		return;
 +	}
 +
-+	/* Parse 4-byte QMAP header (or pass raw IP if no QMAP framing) */
-+	qh = (struct qmap_hdr *)skb->data;
-+	pkt_len = ntohs(qh->pkt_len);
-+	if (!(qh->cd_rsvd_pad & 0x80) && pkt_len > 0 &&
-+	    pkt_len + sizeof(*qh) <= IPA_RX_BUF_SIZE) {
-+		u8 pad = qh->cd_rsvd_pad & 0x3f;
-+		u16 payload = (pkt_len > pad) ? (pkt_len - pad) : 0;
++	dma_unmap_single(dma_dev, dma, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 +
-+		if (payload >= 20) {
++	if (!running || !netif_running(ndev)) {
++		dev_kfree_skb_any(skb);
++		atomic_dec(&ipa->cb_inflight);
++		return;
++	}
++
++	/* Parse 4-byte QMAP v1 header */
++	{
++		const struct qmap_hdr *qh = (const struct qmap_hdr *)skb->data;
++		u16 pkt_len = ntohs(qh->pkt_len);
++		u8 pad = qh->cd_rsvd_pad & 0x3f;
++		u16 payload;
++		__be16 proto = 0;
++
++		if (qh->cd_rsvd_pad & 0x80) {
++			ipa->rx_qmap_ctrl++;
++			dev_kfree_skb_any(skb);
++		} else if (pkt_len + sizeof(*qh) > IPA_RX_BUF_SIZE || pkt_len <= pad ||
++			   (pkt_len - pad) < 20) {
++			ipa->rx_bad++;
++			ndev->stats.rx_dropped++;
++			dev_kfree_skb_any(skb);
++		} else if (ipa->mux_id && qh->mux_id != ipa->mux_id) {
++			ipa->rx_mux_err++;
++			ndev->stats.rx_dropped++;
++			dev_kfree_skb_any(skb);
++		} else {
++			payload = pkt_len - pad;
 +			skb_reserve(skb, sizeof(*qh));
 +			skb_put(skb, payload);
-+			skb->dev = ndev;
-+			skb->protocol = ((skb->data[0] & 0xf0) == 0x60) ?
-+					htons(ETH_P_IPV6) : htons(ETH_P_IP);
-+			ndev->stats.rx_packets++;
-+			ndev->stats.rx_bytes += payload;
-+			netif_rx(skb);
-+			goto requeue;
++			if ((skb->data[0] & 0xf0) == 0x40)
++				proto = htons(ETH_P_IP);
++			else if ((skb->data[0] & 0xf0) == 0x60)
++				proto = htons(ETH_P_IPV6);
++
++			if (!proto) {
++				ipa->rx_bad++;
++				ndev->stats.rx_dropped++;
++				dev_kfree_skb_any(skb);
++			} else {
++				skb->dev = ndev;
++				skb->protocol = proto;
++				skb_reset_network_header(skb);
++				ndev->stats.rx_packets++;
++				ndev->stats.rx_bytes += payload;
++				netif_rx(skb);
++			}
 +		}
 +	}
-+	dev_kfree_skb_any(skb);
 +
-+requeue:
-+	ipa_v2_queue_rx(ipa, slot->idx);
++	spin_lock_irqsave(&ipa->rx_lock, flags);
++	if (ipa->rx_running && ipa_v2_queue_rx_locked(ipa, slot->idx) == 0)
++		dma_async_issue_pending(ipa->ch_rx);
++	spin_unlock_irqrestore(&ipa->rx_lock, flags);
++
++	atomic_dec(&ipa->cb_inflight);
 +}
 +
-+static int ipa_v2_queue_rx(struct ipa_v2 *ipa, int idx)
++static int ipa_v2_queue_rx_locked(struct ipa_v2 *ipa, u16 idx)
 +{
-+	struct ipa_v2_rx_slot *slot = &ipa->rx_slots[idx];
++	struct ipa_v2_slot *slot = &ipa->rx_slots[idx];
++	struct device *dma_dev = ipa->ch_rx->device->dev;
 +	struct dma_async_tx_descriptor *desc;
 +	struct sk_buff *skb;
 +	dma_addr_t dma;
 +
-+	if (!ipa->ch_rx)
-+		return -ENODEV;
++	if (slot->skb)
++		return 0;
 +
 +	skb = netdev_alloc_skb(ipa->ndev, IPA_RX_BUF_SIZE);
 +	if (!skb)
 +		return -ENOMEM;
 +
-+	dma = dma_map_single(ipa->dev, skb->data, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
-+	if (dma_mapping_error(ipa->dev, dma)) {
++	dma = dma_map_single(dma_dev, skb->data, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
++	if (dma_mapping_error(dma_dev, dma)) {
++		dev_kfree_skb_any(skb);
++		return -EIO;
++	}
++
++	/*
++	 * Omit DMA_PREP_INTERRUPT on RX per bam_dma.c:1072-1075 so bam_dma sets
++	 * DESC_FLAG_INT (not DESC_FLAG_EOT) and fires callback on hardware EOT.
++	 */
++	desc = dmaengine_prep_slave_single(ipa->ch_rx, dma, IPA_RX_BUF_SIZE,
++					   DMA_DEV_TO_MEM, DMA_CTRL_ACK);
++	if (!desc) {
++		dma_unmap_single(dma_dev, dma, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
 +		dev_kfree_skb_any(skb);
 +		return -ENOMEM;
 +	}
 +
 +	slot->skb = skb;
 +	slot->dma = dma;
++	slot->len = IPA_RX_BUF_SIZE;
 +	slot->ipa = ipa;
 +	slot->idx = idx;
 +
-+	desc = dmaengine_prep_slave_single(ipa->ch_rx, dma, IPA_RX_BUF_SIZE,
-+					   DMA_DEV_TO_MEM,
-+					   DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
-+	if (!desc) {
-+		dma_unmap_single(ipa->dev, dma, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
-+		dev_kfree_skb_any(skb);
-+		slot->skb = NULL;
-+		return -EIO;
-+	}
 +	desc->callback = ipa_v2_rx_cb;
 +	desc->callback_param = slot;
 +	dmaengine_submit(desc);
-+	dma_async_issue_pending(ipa->ch_rx);
 +	return 0;
 +}
 +
 +static void ipa_v2_tx_cb(void *ctx)
 +{
-+	struct sk_buff *skb = ctx;
-+	dma_addr_t dma = *(dma_addr_t *)skb->cb;
-+	struct net_device *ndev = skb->dev;
-+	struct ipa_v2 *ipa = netdev_priv(ndev);
++	struct ipa_v2_slot *slot = ctx;
++	struct ipa_v2 *ipa = slot->ipa;
++	struct device *dma_dev = ipa->ch_tx->device->dev;
++	struct sk_buff *skb;
++	dma_addr_t dma;
++	u32 len;
++	unsigned long flags;
++	bool wake = false;
 +
-+	dma_unmap_single(ipa->dev, dma, skb->len, DMA_TO_DEVICE);
-+	dev_consume_skb_any(skb);
++	atomic_inc(&ipa->cb_inflight);
++
++	spin_lock_irqsave(&ipa->tx_lock, flags);
++	skb = slot->skb;
++	dma = slot->dma;
++	len = slot->len;
++	slot->skb = NULL;
++	slot->dma = 0;
++	slot->len = 0;
++	if (skb && ipa->tx_inflight > 0)
++		ipa->tx_inflight--;
++	if (ipa->tx_running && ipa->tx_inflight <= IPA_TX_WAKE_THRESH &&
++	    netif_queue_stopped(ipa->ndev))
++		wake = true;
++	spin_unlock_irqrestore(&ipa->tx_lock, flags);
++
++	if (skb) {
++		dma_unmap_single(dma_dev, dma, len, DMA_TO_DEVICE);
++		dev_consume_skb_any(skb);
++	}
++	if (wake)
++		netif_wake_queue(ipa->ndev);
++
++	atomic_dec(&ipa->cb_inflight);
++}
++
++static int ipa_v2_open(struct net_device *ndev)
++{
++	struct ipa_v2 *ipa = netdev_priv(ndev);
++	unsigned long flags;
++	int i, queued = 0;
++
++	if (!ipa->ch_tx || !ipa->ch_rx)
++		return -ENODEV;
++
++	spin_lock_irqsave(&ipa->rx_lock, flags);
++	ipa->rx_running = true;
++	for (i = 0; i < IPA_RX_RING_SIZE; i++) {
++		if (ipa_v2_queue_rx_locked(ipa, i) == 0)
++			queued++;
++	}
++	if (queued > 0)
++		dma_async_issue_pending(ipa->ch_rx);
++	spin_unlock_irqrestore(&ipa->rx_lock, flags);
++
++	if (queued == 0) {
++		spin_lock_irqsave(&ipa->rx_lock, flags);
++		ipa->rx_running = false;
++		spin_unlock_irqrestore(&ipa->rx_lock, flags);
++		return -ENOMEM;
++	}
++
++	spin_lock_irqsave(&ipa->tx_lock, flags);
++	ipa->tx_running = true;
++	spin_unlock_irqrestore(&ipa->tx_lock, flags);
++
++	/* Release IPA RX suspend/HOLB and TX delay only after RX ring is posted */
++	ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_EN(IPA_PIPE_RX), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_RX), 0);
++	ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_TX), 0);
++
++	netif_start_queue(ndev);
++	return 0;
++}
++
++static int ipa_v2_stop(struct net_device *ndev)
++{
++	struct ipa_v2 *ipa = netdev_priv(ndev);
++	struct device *rx_dev = ipa->ch_rx ? ipa->ch_rx->device->dev : NULL;
++	struct device *tx_dev = ipa->ch_tx ? ipa->ch_tx->device->dev : NULL;
++	unsigned long flags;
++	int i, tries = 0;
++
++	netif_stop_queue(ndev);
++
++	spin_lock_irqsave(&ipa->rx_lock, flags);
++	ipa->rx_running = false;
++	spin_unlock_irqrestore(&ipa->rx_lock, flags);
++
++	spin_lock_irqsave(&ipa->tx_lock, flags);
++	ipa->tx_running = false;
++	spin_unlock_irqrestore(&ipa->tx_lock, flags);
++
++	/* Suspend IPA Pipe 5 + enable HOLB drop & delay Pipe 4 BEFORE BAM terminate */
++	if (ipa->core_inited) {
++		ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_TIMER(IPA_PIPE_RX), 0);
++		ipa_wr(ipa, IPA_ENDP_INIT_HOL_BLOCK_EN(IPA_PIPE_RX), 1);
++		ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_RX), IPA_ENDP_CTRL_SUSPEND);
++		ipa_wr(ipa, IPA_ENDP_INIT_CTRL(IPA_PIPE_TX), IPA_ENDP_CTRL_DELAY);
++		udelay(200);
++	}
++
++	if (ipa->ch_rx)
++		dmaengine_terminate_async(ipa->ch_rx);
++	if (ipa->ch_tx)
++		dmaengine_terminate_async(ipa->ch_tx);
++
++	/* bam_dma lacks device_synchronize; drain any live vchan tasklet callbacks */
++	while (atomic_read(&ipa->cb_inflight) > 0 && tries++ < 500)
++		msleep(1);
++	synchronize_rcu();
++
++	if (rx_dev) {
++		for (i = 0; i < IPA_RX_RING_SIZE; i++) {
++			struct sk_buff *skb;
++			dma_addr_t dma;
++
++			spin_lock_irqsave(&ipa->rx_lock, flags);
++			skb = ipa->rx_slots[i].skb;
++			dma = ipa->rx_slots[i].dma;
++			ipa->rx_slots[i].skb = NULL;
++			ipa->rx_slots[i].dma = 0;
++			spin_unlock_irqrestore(&ipa->rx_lock, flags);
++
++			if (skb) {
++				dma_unmap_single(rx_dev, dma, IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
++				dev_kfree_skb_any(skb);
++			}
++		}
++	}
++
++	if (tx_dev) {
++		for (i = 0; i < IPA_TX_RING_SIZE; i++) {
++			struct sk_buff *skb;
++			dma_addr_t dma;
++			u32 len;
++
++			spin_lock_irqsave(&ipa->tx_lock, flags);
++			skb = ipa->tx_slots[i].skb;
++			dma = ipa->tx_slots[i].dma;
++			len = ipa->tx_slots[i].len;
++			ipa->tx_slots[i].skb = NULL;
++			ipa->tx_slots[i].dma = 0;
++			ipa->tx_slots[i].len = 0;
++			spin_unlock_irqrestore(&ipa->tx_lock, flags);
++
++			if (skb) {
++				dma_unmap_single(tx_dev, dma, len, DMA_TO_DEVICE);
++				dev_kfree_skb_any(skb);
++			}
++		}
++		spin_lock_irqsave(&ipa->tx_lock, flags);
++		ipa->tx_inflight = 0;
++		spin_unlock_irqrestore(&ipa->tx_lock, flags);
++	}
++
++	return 0;
 +}
 +
 +static netdev_tx_t ipa_v2_xmit(struct sk_buff *skb, struct net_device *ndev)
 +{
 +	struct ipa_v2 *ipa = netdev_priv(ndev);
++	struct device *dma_dev = ipa->ch_tx->device->dev;
 +	struct dma_async_tx_descriptor *desc;
++	struct ipa_v2_slot *slot = NULL;
 +	struct qmap_hdr *qh;
++	unsigned int orig_len = skb->len;
++	unsigned long flags;
 +	dma_addr_t dma;
-+	u16 orig_len = skb->len;
++	u16 i, idx;
 +
-+	if (!ipa->ch_tx || !ipa->core_inited) {
++	if (!orig_len || orig_len > 1500) {
 +		ndev->stats.tx_dropped++;
 +		dev_kfree_skb_any(skb);
 +		return NETDEV_TX_OK;
@@ -261,67 +593,65 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	qh->mux_id = ipa->mux_id;
 +	qh->pkt_len = htons(orig_len);
 +
-+	dma = dma_map_single(ipa->dev, skb->data, skb->len, DMA_TO_DEVICE);
-+	if (dma_mapping_error(ipa->dev, dma)) {
++	spin_lock_irqsave(&ipa->tx_lock, flags);
++	if (!ipa->tx_running) {
++		spin_unlock_irqrestore(&ipa->tx_lock, flags);
 +		ndev->stats.tx_dropped++;
 +		dev_kfree_skb_any(skb);
 +		return NETDEV_TX_OK;
 +	}
-+	*(dma_addr_t *)skb->cb = dma;
++	for (i = 0; i < IPA_TX_RING_SIZE; i++) {
++		idx = (ipa->tx_next + i) % IPA_TX_RING_SIZE;
++		if (!ipa->tx_slots[idx].skb) {
++			slot = &ipa->tx_slots[idx];
++			ipa->tx_next = (idx + 1) % IPA_TX_RING_SIZE;
++			break;
++		}
++	}
++	if (!slot) {
++		netif_stop_queue(ndev);
++		spin_unlock_irqrestore(&ipa->tx_lock, flags);
++		skb_pull(skb, sizeof(*qh));
++		return NETDEV_TX_BUSY;
++	}
 +
-+	desc = dmaengine_prep_slave_single(ipa->ch_tx, dma, skb->len,
-+					   DMA_MEM_TO_DEV,
++	dma = dma_map_single(dma_dev, skb->data, skb->len, DMA_TO_DEVICE);
++	if (dma_mapping_error(dma_dev, dma)) {
++		spin_unlock_irqrestore(&ipa->tx_lock, flags);
++		ndev->stats.tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
++
++	/* TX passes DMA_PREP_INTERRUPT | DMA_CTRL_ACK -> DESC_FLAG_EOT required by IPA */
++	desc = dmaengine_prep_slave_single(ipa->ch_tx, dma, skb->len, DMA_MEM_TO_DEV,
 +					   DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
 +	if (!desc) {
-+		dma_unmap_single(ipa->dev, dma, skb->len, DMA_TO_DEVICE);
++		spin_unlock_irqrestore(&ipa->tx_lock, flags);
++		dma_unmap_single(dma_dev, dma, skb->len, DMA_TO_DEVICE);
 +		ndev->stats.tx_dropped++;
 +		dev_kfree_skb_any(skb);
 +		return NETDEV_TX_OK;
 +	}
++
++	slot->skb = skb;
++	slot->dma = dma;
++	slot->len = skb->len;
++	slot->ipa = ipa;
++	slot->idx = idx;
++	ipa->tx_inflight++;
++	if (ipa->tx_inflight >= IPA_TX_STOP_THRESH)
++		netif_stop_queue(ndev);
++
++	desc->callback = ipa_v2_tx_cb;
++	desc->callback_param = slot;
++	dmaengine_submit(desc);
++	dma_async_issue_pending(ipa->ch_tx);
++	spin_unlock_irqrestore(&ipa->tx_lock, flags);
 +
 +	ndev->stats.tx_packets++;
 +	ndev->stats.tx_bytes += orig_len;
-+	desc->callback = ipa_v2_tx_cb;
-+	desc->callback_param = skb;
-+	dmaengine_submit(desc);
-+	dma_async_issue_pending(ipa->ch_tx);
 +	return NETDEV_TX_OK;
-+}
-+
-+static int ipa_v2_open(struct net_device *ndev)
-+{
-+	struct ipa_v2 *ipa = netdev_priv(ndev);
-+	int i;
-+
-+	ipa->rx_running = true;
-+	for (i = 0; i < IPA_RX_RING_SIZE; i++) {
-+		if (ipa_v2_queue_rx(ipa, i))
-+			break;
-+	}
-+	netif_start_queue(ndev);
-+	return 0;
-+}
-+
-+static int ipa_v2_stop(struct net_device *ndev)
-+{
-+	struct ipa_v2 *ipa = netdev_priv(ndev);
-+	int i;
-+
-+	netif_stop_queue(ndev);
-+	ipa->rx_running = false;
-+	if (ipa->ch_rx)
-+		dmaengine_terminate_sync(ipa->ch_rx);
-+	if (ipa->ch_tx)
-+		dmaengine_terminate_sync(ipa->ch_tx);
-+	for (i = 0; i < IPA_RX_RING_SIZE; i++) {
-+		if (ipa->rx_slots[i].skb) {
-+			dma_unmap_single(ipa->dev, ipa->rx_slots[i].dma,
-+					 IPA_RX_BUF_SIZE, DMA_FROM_DEVICE);
-+			dev_kfree_skb_any(ipa->rx_slots[i].skb);
-+			ipa->rx_slots[i].skb = NULL;
-+		}
-+	}
-+	return 0;
 +}
 +
 +static const struct net_device_ops ipa_v2_netdev_ops = {
@@ -330,69 +660,19 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	.ndo_start_xmit = ipa_v2_xmit,
 +};
 +
-+static void ipa_v2_setup(struct net_device *ndev)
++static void ipa_v2_netdev_setup(struct net_device *ndev)
 +{
 +	ndev->netdev_ops = &ipa_v2_netdev_ops;
 +	ndev->header_ops = NULL;
 +	ndev->type = ARPHRD_RAWIP;
-+	ndev->hard_header_len = sizeof(struct qmap_hdr);
-+	ndev->min_mtu = 68;
-+	ndev->max_mtu = 1500;
-+	ndev->mtu = 1500;
++	ndev->hard_header_len = 0;
++	ndev->needed_headroom = sizeof(struct qmap_hdr);
 +	ndev->addr_len = 0;
++	ndev->mtu = 1500;
++	ndev->min_mtu = 1280;
++	ndev->max_mtu = 1500;
 +	ndev->flags = IFF_POINTOPOINT | IFF_NOARP;
-+}
-+
-+static irqreturn_t ipa_v2_irq(int irq, void *data)
-+{
-+	struct ipa_v2 *ipa = data;
-+	u32 stts = readl(ipa->base + IPA_IRQ_STTS_EE_0);
-+
-+	if (stts)
-+		writel(stts, ipa->base + IPA_IRQ_CLR_EE_0);
-+	return IRQ_HANDLED;
-+}
-+
-+static void ipa_v2_init_core(struct ipa_v2 *ipa)
-+{
-+	u32 val;
-+	int i;
-+
-+	/* Enable IPA core (do not toggle SW_RESET here so a running MPSS is never disturbed) */
-+	val = readl(ipa->base + IPA_COMP_CFG);
-+	writel((val & ~0x3U) | 0x1U, ipa->base + IPA_COMP_CFG);
-+
-+	val = readl(ipa->base + IPA_ROUTE);
-+	writel((val & ~0x003FFFFFU) | 0x4U, ipa->base + IPA_ROUTE);
-+
-+	/* Clear APSS uC mailbox (40 B at SRAM + baddr) matching qcipa8994.sys */
-+	if (ipa->sram_baddr && ipa->sram_baddr + 0x28 <= 0x3F00) {
-+		for (i = 0; i < 0x28; i += 4)
-+			writel(0, ipa->base + IPA_SRAM_BASE + ipa->sram_baddr + i);
-+	}
-+
-+	/* Configure APSS EE 0 IRQs (bits 2,3,16,17) */
-+	writel(0xFFFFFFFFU, ipa->base + IPA_IRQ_CLR_EE_0);
-+	writel(0x0003000CU, ipa->base + IPA_IRQ_EN_EE_0);
-+
-+	/* Configure Pipe 3 (CMD), Pipe 2 (STATUS), Pipe 4 (TX), Pipe 5 (RX) per qcipa8994.sys */
-+	writel(0x05U, ipa->base + IPA_ENDP_STATUS(IPA_PIPE_CMD));
-+	writel(0x01U, ipa->base + IPA_ENDP_STATUS(IPA_PIPE_STATUS));
-+
-+	writel(0x00U, ipa->base + IPA_ENDP_INIT_CTRL(IPA_PIPE_WAN_TX));
-+	writel(0x0AU, ipa->base + IPA_ENDP_INIT_CFG(IPA_PIPE_WAN_TX));
-+	writel(0x00280048U, ipa->base + IPA_ENDP_INIT_HDR(IPA_PIPE_WAN_TX));
-+	writel(0x00000001U, ipa->base + IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_WAN_TX));
-+	writel(0x00000000U, ipa->base + IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_WAN_TX));
-+
-+	writel(0x00U, ipa->base + IPA_ENDP_INIT_CTRL(IPA_PIPE_WAN_RX));
-+	writel(0x04U, ipa->base + IPA_ENDP_INIT_CFG(IPA_PIPE_WAN_RX));
-+	writel(0x002800C4U, ipa->base + IPA_ENDP_INIT_HDR(IPA_PIPE_WAN_RX));
-+	writel(0x0000000BU, ipa->base + IPA_ENDP_INIT_HDR_EXT(IPA_PIPE_WAN_RX));
-+	writel(0xFF000000U, ipa->base + IPA_ENDP_INIT_HDR_META_MASK(IPA_PIPE_WAN_RX));
-+	writel(0x011F8FF1U, ipa->base + IPA_ENDP_INIT_AGGR(IPA_PIPE_WAN_RX));
-+
-+	ipa->core_inited = true;
++	ndev->tx_queue_len = 1000;
 +}
 +
 +static ssize_t info_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -400,97 +680,135 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	struct ipa_v2 *ipa = dev_get_drvdata(dev);
 +
 +	return sysfs_emit(buf,
-+			  "version=0x%08x sram_size=0x%04x sram_baddr=0x%04x ro_probe=%d core_inited=%d dma=%d%d%d%d netdev=%s\n",
++			  "version=0x%08x sram_size=0x%04x sram_baddr=0x%04x ro_probe=%d "
++			  "core_inited=%d dma=%d%d%d%d netdev=%s mux_id=%u tx_mode=%s "
++			  "rx_qmap_ctrl=%lu rx_mux_err=%lu rx_bad=%lu\n",
 +			  ipa->version, ipa->sram_size, ipa->sram_baddr, ro_probe ? 1 : 0,
 +			  ipa->core_inited ? 1 : 0,
-+			  ipa->ch_cmd ? 1 : 0, ipa->ch_status ? 1 : 0,
-+			  ipa->ch_tx ? 1 : 0, ipa->ch_rx ? 1 : 0,
-+			  ipa->ndev ? ipa->ndev->name : "none");
++			  !!ipa->ch_cmd, !!ipa->ch_status, !!ipa->ch_tx, !!ipa->ch_rx,
++			  ipa->ndev ? ipa->ndev->name : "none", ipa->mux_id,
++			  tx_dma_pipe >= 0 ? "dma" : "basic",
++			  ipa->rx_qmap_ctrl, ipa->rx_mux_err, ipa->rx_bad);
 +}
 +static DEVICE_ATTR_RO(info);
++
++static ssize_t mux_id_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct ipa_v2 *ipa = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%u\n", ipa->mux_id);
++}
++
++static ssize_t mux_id_store(struct device *dev, struct device_attribute *attr,
++			    const char *buf, size_t count)
++{
++	struct ipa_v2 *ipa = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret = kstrtouint(buf, 0, &val);
++
++	if (ret || val > 255)
++		return -EINVAL;
++	ipa->mux_id = val;
++	return count;
++}
++static DEVICE_ATTR_RW(mux_id);
 +
 +static int ipa_v2_probe(struct platform_device *pdev)
 +{
 +	struct device *dev = &pdev->dev;
-+	struct net_device *ndev;
 +	struct ipa_v2 *ipa;
++	struct net_device *ndev = NULL;
++	u32 smem;
 +	int ret;
 +
-+	ndev = alloc_netdev(sizeof(*ipa), "rmnet_ipa0", NET_NAME_ENUM, ipa_v2_setup);
-+	if (!ndev)
-+		return -ENOMEM;
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
 +
-+	ipa = netdev_priv(ndev);
++	if (!ro_probe) {
++		ndev = alloc_netdev(sizeof(*ipa), "rmnet_ipa0", NET_NAME_ENUM, ipa_v2_netdev_setup);
++		if (!ndev)
++			return -ENOMEM;
++		ipa = netdev_priv(ndev);
++		ipa->ndev = ndev;
++		SET_NETDEV_DEV(ndev, dev);
++	} else {
++		ipa = devm_kzalloc(dev, sizeof(*ipa), GFP_KERNEL);
++		if (!ipa)
++			return -ENOMEM;
++	}
++
 +	ipa->dev = dev;
-+	ipa->mux_id = 1;
++	ipa->mux_id = mux_id & 0xff;
++	spin_lock_init(&ipa->rx_lock);
++	spin_lock_init(&ipa->tx_lock);
++	atomic_set(&ipa->cb_inflight, 0);
 +	platform_set_drvdata(pdev, ipa);
 +
 +	ipa->base = devm_platform_ioremap_resource(pdev, 0);
 +	if (IS_ERR(ipa->base)) {
 +		ret = PTR_ERR(ipa->base);
-+		goto err_free;
++		goto err_free_ndev;
 +	}
 +
 +	ipa->core_clk = devm_clk_get(dev, "core");
 +	if (IS_ERR(ipa->core_clk)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->core_clk), "missing core clock\n");
-+		goto err_free;
++		ret = PTR_ERR(ipa->core_clk);
++		goto err_free_ndev;
 +	}
 +	ipa->xo_clk = devm_clk_get_optional(dev, "xo");
 +	if (IS_ERR(ipa->xo_clk)) {
 +		ret = PTR_ERR(ipa->xo_clk);
-+		goto err_free;
++		goto err_free_ndev;
 +	}
-+
 +	ipa->icc_mem = devm_of_icc_get(dev, "memory");
 +	if (IS_ERR(ipa->icc_mem)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->icc_mem), "missing memory icc\n");
-+		goto err_free;
++		ret = PTR_ERR(ipa->icc_mem);
++		goto err_free_ndev;
 +	}
 +
-+	ret = icc_set_bw(ipa->icc_mem, 0, 400000);
-+	if (ret)
-+		dev_warn(dev, "icc_set_bw failed: %d\n", ret);
-+
-+	clk_set_rate(ipa->core_clk, 75000000);
++	ret = icc_set_bw(ipa->icc_mem, 100000, 100000);
++	if (ret) {
++		dev_err(dev, "icc_set_bw failed: %d\n", ret);
++		goto err_free_ndev;
++	}
 +	ret = clk_prepare_enable(ipa->xo_clk);
 +	if (ret)
 +		goto err_icc;
++	clk_set_rate(ipa->core_clk, 75000000);
 +	ret = clk_prepare_enable(ipa->core_clk);
 +	if (ret)
 +		goto err_xo;
 +
-+	/* Safe read-only identity reads FIRST (clocked at 75 MHz) */
-+	ipa->version = readl(ipa->base + IPA_VERSION);
-+	ipa->shared_mem_raw = readl(ipa->base + IPA_SHARED_MEM_SIZE);
-+	ipa->sram_size = ipa->shared_mem_raw & 0xFFFF;
-+	ipa->sram_baddr = (ipa->shared_mem_raw >> 16) & 0xFFFF;
++	ipa->version = ipa_rd(ipa, IPA_VERSION);
++	smem = ipa_rd(ipa, IPA_SHARED_MEM_SIZE);
++	ipa->sram_size = smem & 0xffff;
++	ipa->sram_baddr = (smem >> 16) & 0xffff;
 +
 +	dev_info(dev, "MSM8994 IPA v2.0 probed: version=0x%08x sram_size=0x%04x sram_baddr=0x%04x (ro_probe=%d)\n",
 +		 ipa->version, ipa->sram_size, ipa->sram_baddr, ro_probe ? 1 : 0);
 +
-+	/* Request BAM v1.4.0 EE 2 DMA pipes */
 +	ipa->ch_cmd = dma_request_chan(dev, "cmd");
 +	if (IS_ERR(ipa->ch_cmd)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_cmd), "dma cmd failed\n");
++		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_cmd), "request IPA BAM cmd chan\n");
 +		ipa->ch_cmd = NULL;
 +		goto err_clk;
 +	}
 +	ipa->ch_status = dma_request_chan(dev, "status");
 +	if (IS_ERR(ipa->ch_status)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_status), "dma status failed\n");
++		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_status), "request IPA BAM status chan\n");
 +		ipa->ch_status = NULL;
 +		goto err_dma;
 +	}
 +	ipa->ch_tx = dma_request_chan(dev, "tx");
 +	if (IS_ERR(ipa->ch_tx)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_tx), "dma tx failed\n");
++		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_tx), "request IPA BAM tx chan\n");
 +		ipa->ch_tx = NULL;
 +		goto err_dma;
 +	}
 +	ipa->ch_rx = dma_request_chan(dev, "rx");
 +	if (IS_ERR(ipa->ch_rx)) {
-+		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_rx), "dma rx failed\n");
++		ret = dev_err_probe(dev, PTR_ERR(ipa->ch_rx), "request IPA BAM rx chan\n");
 +		ipa->ch_rx = NULL;
 +		goto err_dma;
 +	}
@@ -499,35 +817,29 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +		 dma_chan_name(ipa->ch_cmd), dma_chan_name(ipa->ch_status),
 +		 dma_chan_name(ipa->ch_tx), dma_chan_name(ipa->ch_rx));
 +
++	if (!ro_probe) {
++		ipa_v2_init_core(ipa);
++
++		ipa->irq = platform_get_irq_optional(pdev, 0);
++		if (ipa->irq > 0) {
++			ret = devm_request_irq(dev, ipa->irq, ipa_v2_irq, 0, "qcom-ipa-v2", ipa);
++			if (ret)
++				dev_warn(dev, "IPA IRQ %d request failed: %d\n", ipa->irq, ret);
++		}
++
++		ret = register_netdev(ndev);
++		if (ret) {
++			dev_err(dev, "register_netdev failed: %d\n", ret);
++			goto err_dma;
++		}
++		dev_info(dev, "registered %s (QMAP v1 mux_id=%u over IPA v2.0 BAM EE 2)\n",
++			 ndev->name, ipa->mux_id);
++	}
++
 +	device_create_file(dev, &dev_attr_info);
-+
-+	if (ro_probe) {
-+		/* Keep netdev unregistered in read-only probe mode */
-+		ipa->ndev = NULL;
-+		return 0;
-+	}
-+
-+	ipa->irq = platform_get_irq(pdev, 0);
-+	if (ipa->irq > 0) {
-+		ret = devm_request_irq(dev, ipa->irq, ipa_v2_irq, 0, "ipa-v2", ipa);
-+		if (ret)
-+			dev_warn(dev, "request_irq %d failed: %d\n", ipa->irq, ret);
-+	}
-+
-+	ipa_v2_init_core(ipa);
-+
-+	SET_NETDEV_DEV(ndev, dev);
-+	ret = register_netdev(ndev);
-+	if (ret) {
-+		dev_err(dev, "register_netdev failed: %d\n", ret);
-+		goto err_file;
-+	}
-+	ipa->ndev = ndev;
-+	dev_info(dev, "registered %s (QMAP raw-IP over IPA v2.0 BAM EE 2)\n", ndev->name);
++	device_create_file(dev, &dev_attr_mux_id);
 +	return 0;
 +
-+err_file:
-+	device_remove_file(dev, &dev_attr_info);
 +err_dma:
 +	if (ipa->ch_rx)
 +		dma_release_channel(ipa->ch_rx);
@@ -543,8 +855,9 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	clk_disable_unprepare(ipa->xo_clk);
 +err_icc:
 +	icc_set_bw(ipa->icc_mem, 0, 0);
-+err_free:
-+	free_netdev(ndev);
++err_free_ndev:
++	if (ndev)
++		free_netdev(ndev);
 +	return ret;
 +}
 +
@@ -553,9 +866,14 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +	struct ipa_v2 *ipa = platform_get_drvdata(pdev);
 +	struct net_device *ndev = ipa->ndev;
 +
++	device_remove_file(&pdev->dev, &dev_attr_mux_id);
 +	device_remove_file(&pdev->dev, &dev_attr_info);
++
++	/* 1. Unregister netdev (runs ipa_v2_stop() if UP) while clocks & BAM are active */
 +	if (ndev)
 +		unregister_netdev(ndev);
++
++	/* 2. Release BAM channels BEFORE dropping IPA core clock */
 +	if (ipa->ch_rx)
 +		dma_release_channel(ipa->ch_rx);
 +	if (ipa->ch_tx)
@@ -564,9 +882,12 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +		dma_release_channel(ipa->ch_status);
 +	if (ipa->ch_cmd)
 +		dma_release_channel(ipa->ch_cmd);
++
++	/* 3. Drop IPA clock + XO + ICC bandwidth to 0 */
 +	clk_disable_unprepare(ipa->core_clk);
 +	clk_disable_unprepare(ipa->xo_clk);
 +	icc_set_bw(ipa->icc_mem, 0, 0);
++
 +	if (ndev)
 +		free_netdev(ndev);
 +}
@@ -587,5 +908,5 @@ diff -urN a/drivers/net/wwan/qcom_ipa_v2.c b/drivers/net/wwan/qcom_ipa_v2.c
 +};
 +module_platform_driver(ipa_v2_driver);
 +
-+MODULE_DESCRIPTION("Qualcomm MSM8994 IPA v2.0 + BAM EE 2 QMAP driver");
++MODULE_DESCRIPTION("Qualcomm MSM8994 IPA v2.0 + BAM EE 2 QMAP v1 driver");
 +MODULE_LICENSE("GPL");

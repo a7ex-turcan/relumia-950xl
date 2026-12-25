@@ -352,6 +352,27 @@ service cityman_modem_stop /vendor/bin/cityman-modem.sh stop
     disabled
     oneshot
     seclabel u:r:vendor_qcom_init_sh:s0
+
+# Opt-in USB-C DisplayPort Alt-Mode bring-up (#20): off by default so remote PC USB3 ADB stays untouched
+on property:persist.debug.cityman.dp=1
+    start cityman_dp
+
+on property:persist.debug.cityman.dp=0
+    start cityman_dp_stop
+
+service cityman_dp /vendor/bin/cityman-dp.sh start
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
+
+service cityman_dp_stop /vendor/bin/cityman-dp.sh stop
+    user root
+    group root
+    disabled
+    oneshot
+    seclabel u:r:vendor_qcom_init_sh:s0
 # Powers the Wi-Fi chip at 30 s of uptime (#12): started at post-fs, above
 service cityman_wlan /vendor/bin/cityman-wlan.sh
     user root

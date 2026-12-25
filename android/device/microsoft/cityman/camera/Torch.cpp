@@ -198,7 +198,8 @@ std::vector<uint8_t> characteristics() {
     const int32_t partial = 1;
     add(ANDROID_REQUEST_PARTIAL_RESULT_COUNT, &partial, 1);
 
-    const uint8_t ctrlModes[] = {ANDROID_CONTROL_MODE_OFF, ANDROID_CONTROL_MODE_AUTO};
+    const uint8_t ctrlModes[] = {ANDROID_CONTROL_MODE_OFF, ANDROID_CONTROL_MODE_AUTO,
+                                 ANDROID_CONTROL_MODE_USE_SCENE_MODE};
     add(ANDROID_CONTROL_AVAILABLE_MODES, ctrlModes, std::size(ctrlModes));
     const uint8_t aeModes[] = {ANDROID_CONTROL_AE_MODE_OFF, ANDROID_CONTROL_AE_MODE_ON,
                                ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH};
@@ -225,8 +226,9 @@ std::vector<uint8_t> characteristics() {
     add(ANDROID_CONTROL_AWB_LOCK_AVAILABLE, &awbLockAvail, 1);
     const uint8_t effects[] = {ANDROID_CONTROL_EFFECT_MODE_OFF};
     add(ANDROID_CONTROL_AVAILABLE_EFFECTS, effects, 1);
-    const uint8_t scenes[] = {ANDROID_CONTROL_SCENE_MODE_DISABLED};
-    add(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scenes, 1);
+    const uint8_t scenes[] = {ANDROID_CONTROL_SCENE_MODE_DISABLED,
+                              ANDROID_CONTROL_SCENE_MODE_HDR};
+    add(ANDROID_CONTROL_AVAILABLE_SCENE_MODES, scenes, std::size(scenes));
     const uint8_t stab[] = {ANDROID_CONTROL_VIDEO_STABILIZATION_MODE_OFF};
     add(ANDROID_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, stab, 1);
     const int32_t maxRegions[] = {1, 0, 1};
@@ -290,6 +292,7 @@ std::vector<uint8_t> characteristics() {
             ANDROID_CONTROL_AWB_MODE,
             ANDROID_CONTROL_AWB_STATE,
             ANDROID_CONTROL_MODE,
+            ANDROID_CONTROL_SCENE_MODE,
             ANDROID_FLASH_MODE,
             ANDROID_FLASH_STATE,
             ANDROID_JPEG_ORIENTATION,

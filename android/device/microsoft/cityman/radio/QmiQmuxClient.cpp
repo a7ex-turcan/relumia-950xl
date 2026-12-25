@@ -680,19 +680,46 @@ bool QmiQmuxClient::setNetworkSelectionAutomatic() {
     return n >= 0 && checkResultOk(tlvs, static_cast<size_t>(n));
 }
 
-bool QmiQmuxClient::setWdaRawIp() {
+bool QmiQmuxClient::setWdaQmap(uint32_t epType, uint32_t ifaceId, uint32_t maxDatagrams,
+                               uint32_t maxSize) {
     std::lock_guard<std::mutex> l(mLock);
-    // QMI_WDA_SET_DATA_FORMAT (0x0020): TLV 0x11 = 2 (Raw IP), TLV 0x12/0x13 = 0 (no agg)
+    // QMI_WDA_SET_DATA_FORMAT (0x0020): Raw-IP (2) + QMAP v1 (5) + 1 datagram/2048 B + ep_info
     std::vector<uint8_t> req;
-    uint8_t rawIp[4];
-    put32(rawIp, 2);
-    appendTlv(req, 0x11, rawIp, sizeof(rawIp));
-    uint8_t zero32[4] = {0, 0, 0, 0};
-    appendTlv(req, 0x12, zero32, sizeof(zero32));
-    appendTlv(req, 0x13, zero32, sizeof(zero32));
+    const uint8_t qosOff = 0;
+    appendTlv(req, 0x10, &qosOff, 1);
+    uint8_t u32[4];
+    put32(u32, 2);  // Raw-IP
+    appendTlv(req, 0x11, u32, sizeof(u32));
+    put32(u32, 5);  // UL QMAP v1 (4-byte header, no UL checksum offload)
+    appendTlv(req, 0x12, u32, sizeof(u32));
+    put32(u32, 5);  // DL QMAP v1 (4-byte header, no DL checksum offload)
+    appendTlv(req, 0x13, u32, sizeof(u32));
+    put32(u32, maxDatagrams);
+    appendTlv(req, 0x15, u32, sizeof(u32));
+    put32(u32, maxSize);
+    appendTlv(req, 0x16, u32, sizeof(u32));
+    uint8_t ep[8];
+    put32(ep, epType);
+    put32(ep + 4, ifaceId);
+    appendTlv(req, 0x17, ep, sizeof(ep));
 
     uint8_t tlvs[256];
     int n = askLocked(kSvcWda, 0x0020, req.data(), req.size(), tlvs, sizeof(tlvs));
+    return n >= 0 && checkResultOk(tlvs, static_cast<size_t>(n));
+}
+
+bool QmiQmuxClient::bindWdsMuxDataPort(uint32_t epType, uint32_t ifaceId, uint8_t muxId) {
+    std::lock_guard<std::mutex> l(mLock);
+    // QMI_WDS_BIND_MUX_DATA_PORT (0x00A2): TLV 0x10 ep_info, TLV 0x11 mux_id
+    std::vector<uint8_t> req;
+    uint8_t ep[8];
+    put32(ep, epType);
+    put32(ep + 4, ifaceId);
+    appendTlv(req, 0x10, ep, sizeof(ep));
+    appendTlv(req, 0x11, &muxId, 1);
+
+    uint8_t tlvs[256];
+    int n = askLocked(kSvcWds, 0x00A2, req.data(), req.size(), tlvs, sizeof(tlvs));
     return n >= 0 && checkResultOk(tlvs, static_cast<size_t>(n));
 }
 

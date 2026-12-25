@@ -36,7 +36,7 @@ diff --git a/drivers/usb/typec/tcpm/tcpci_cityman_uc120.c b/drivers/usb/typec/tc
 new file mode 100644
 --- /dev/null
 +++ b/drivers/usb/typec/tcpm/tcpci_cityman_uc120.c
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,516 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Sink-only USB Type-C / PD controller driver for the Lattice iCE5LP2K
@@ -155,27 +155,46 @@ new file mode 100644
 +static int uc120_tcpc_init(struct tcpc_dev *tcpc)
 +{
 +	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
-+	u8 sig = 0;
++	u8 sig = 0, r4 = 0;
++	u8 mask = 0xff, w1c = 0xff;
 +	int ret;
 +
 +	mutex_lock(&uc->lock);
 +	ret = uc120_spi_read(uc, UC120_REG_CHIP_SIG, &sig, 1);
-+	mutex_unlock(&uc->lock);
-+	if (ret)
-+		return ret;
++	if (ret || sig == 0x00 || sig == 0xff) {
++		mutex_unlock(&uc->lock);
++		return ret ? ret : -ENODEV;
++	}
 +
-+	return (sig != 0x00 && sig != 0xff) ? 0 : -ENODEV;
++	/*
++	 * Unmask PD TX/RX and CC interrupts (silicon defaults to 0xFC which
++	 * masks PD_TX_DONE/PD_RX), ensure IRQ + core enable bits in MAIN_CTRL,
++	 * and clear stale status latches (matching W10M ice5lp_2k.sys).
++	 */
++	ret = uc120_spi_write(uc, UC120_REG_IRQ_MASK, &mask, 1);
++	if (!ret)
++		ret = uc120_spi_read(uc, UC120_REG_MAIN_CTRL, &r4, 1);
++	if (!ret) {
++		r4 |= 0x07;
++		ret = uc120_spi_write(uc, UC120_REG_MAIN_CTRL, &r4, 1);
++	}
++	if (!ret)
++		ret = uc120_spi_write(uc, UC120_REG_IRQ_STATUS, &w1c, 1);
++	mutex_unlock(&uc->lock);
++	return ret;
 +}
 +
 +static int uc120_tcpc_get_vbus(struct tcpc_dev *tcpc)
 +{
 +	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
-+	u8 r5 = 0;
++	u8 r5 = 0, r7 = 0;
 +
 +	mutex_lock(&uc->lock);
 +	uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	uc120_spi_read(uc, UC120_REG_CC_STATUS, &r7, 1);
 +	mutex_unlock(&uc->lock);
-+	return !!(r5 & UC120_ROLE_VBUS_PRESENT);
++	return !!(r5 & UC120_ROLE_VBUS_PRESENT) ||
++	       (((r7 & UC120_CC_RP_MASK) >> UC120_CC_RP_SHIFT) != 0);
 +}
 +
 +static int uc120_tcpc_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
@@ -309,6 +328,12 @@ new file mode 100644
 +		return ret;
 +	}
 +
++	if (type != TCPC_TX_SOP) {
++		if (uc->tcpm)
++			tcpm_pd_transmit_complete(uc->tcpm, TCPC_TX_FAILED);
++		return 0;
++	}
++
 +	if (!msg)
 +		return -EINVAL;
 +
@@ -387,8 +412,10 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (st & UC120_IRQ_CC_EVENT_MASK)
++	if (st & UC120_IRQ_CC_EVENT_MASK) {
 +		tcpm_cc_change(uc->tcpm);
++		tcpm_vbus_change(uc->tcpm);
++	}
 +
 +	return IRQ_HANDLED;
 +}
@@ -463,6 +490,16 @@ new file mode 100644
 +		 r7, (r7 & UC120_CC_ORIENT_BIT) ? "CC2" : "CC1",
 +		 (r7 & UC120_CC_RP_MASK) >> UC120_CC_RP_SHIFT, sig);
 +
++	if (spi->irq > 0) {
++		ret = devm_request_threaded_irq(dev, spi->irq, NULL,
++						uc120_irq_handler,
++						IRQF_ONESHOT,
++						"uc120-irq", uc);
++		if (ret)
++			dev_warn(dev, "failed to request UC120 IRQ %d: %d\n",
++				 spi->irq, ret);
++	}
++
 +	uc->tcpc.fwnode = device_get_named_child_node(dev, "connector");
 +	if (uc->tcpc.fwnode) {
 +		uc->tcpc.init = uc120_tcpc_init;
@@ -482,16 +519,6 @@ new file mode 100644
 +			return dev_err_probe(dev, PTR_ERR(uc->tcpm),
 +					     "failed to register TCPM port\n");
 +		}
-+	}
-+
-+	if (spi->irq > 0) {
-+		ret = devm_request_threaded_irq(dev, spi->irq, NULL,
-+						uc120_irq_handler,
-+						IRQF_TRIGGER_LOW | IRQF_ONESHOT,
-+						"uc120-irq", uc);
-+		if (ret)
-+			dev_warn(dev, "failed to request UC120 IRQ %d: %d\n",
-+				 spi->irq, ret);
 +	}
 +
 +	return 0;

@@ -578,3 +578,16 @@ new file mode 100644
 +	.clk_names = hdmi_phy_8994_clk_names,
 +	.num_clks = ARRAY_SIZE(hdmi_phy_8994_clk_names),
 +};
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_audio.c b/drivers/gpu/drm/msm/hdmi/hdmi_audio.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_audio.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_audio.c
+@@ -86,6 +86,9 @@ int msm_hdmi_audio_update(struct hdmi *hdmi)
+ 		info->level_shift_value, info->downmix_inhibit, audio->rate);
+ 	DBG("video: power_on=%d, pixclock=%lu", hdmi->power_on, hdmi->pixclock);
+ 
++	if (!hdmi->power_on)
++		return 0;
++
+ 	if (enabled && !(hdmi->power_on && hdmi->pixclock)) {
+ 		DBG("disabling audio: no video");
+ 		enabled = false;

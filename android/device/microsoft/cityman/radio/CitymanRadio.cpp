@@ -19,12 +19,18 @@
 #include <android-base/properties.h>
 #include <libminradio/network/structs.h>
 #include <libminradio/response.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 namespace android::hardware::radio::cityman {
 
@@ -478,8 +484,9 @@ bool ModemController::startDataCall(const std::string& apn, uint8_t ipFamily, ui
                                     WdsRuntimeSettings& outSettings) {
     std::lock_guard<std::mutex> l(mLock);
     if (!mActive || mLastSlot.cardState != 1) return false;
-    // Best-effort WDA raw-IP setup before starting WDS packet interface.
-    mQmi.setWdaRawIp();
+    // Configure QMAP v1 raw-IP + bind WDS mux_id=1 on embedded IPA port (4, 0).
+    mQmi.setWdaQmap(/*epType=*/4, /*ifaceId=*/0, /*maxDatagrams=*/1, /*maxSize=*/2048);
+    mQmi.bindWdsMuxDataPort(/*epType=*/4, /*ifaceId=*/0, /*muxId=*/1);
     if (!mQmi.startWdsDataCall(apn, ipFamily, outHandle)) return false;
     mQmi.getWdsRuntimeSettings(outSettings);
     return true;
@@ -802,6 +809,85 @@ ScopedAStatus CitymanRadioNetwork::setNetworkSelectionModeManual(int32_t serial,
 
 // --- CitymanRadioData ---
 
+namespace {
+
+int subnetMaskToPrefixLen(const std::string& mask) {
+    if (mask.empty()) return 32;
+    struct in_addr a{};
+    if (inet_pton(AF_INET, mask.c_str(), &a) != 1) return 32;
+    uint32_t m = ntohl(a.s_addr);
+    if (m == 0) return 32;
+    // Verify contiguous leading ones
+    uint32_t inv = ~m;
+    if ((inv & (inv + 1)) != 0) return 32;
+    return __builtin_popcount(m);
+}
+
+bool configureRmnetIpv4(const std::string& ifname, const WdsRuntimeSettings& cfg, int prefixLen) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return false;
+
+    struct ifreq ifr{};
+    std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+
+    ifr.ifr_mtu = std::clamp<int>(static_cast<int>(cfg.mtu ? cfg.mtu : 1500), 1280, 1500);
+    if (ioctl(s, SIOCSIFMTU, &ifr) < 0) {
+        LOG(WARNING) << "cityman-radio: SIOCSIFMTU(" << ifname << ") failed: errno=" << errno;
+    }
+
+    if (!cfg.ipv4Addr.empty()) {
+        struct sockaddr_in* sin = reinterpret_cast<struct sockaddr_in*>(&ifr.ifr_addr);
+        std::memset(sin, 0, sizeof(*sin));
+        sin->sin_family = AF_INET;
+        if (inet_pton(AF_INET, cfg.ipv4Addr.c_str(), &sin->sin_addr) == 1) {
+            if (ioctl(s, SIOCSIFADDR, &ifr) < 0) {
+                LOG(WARNING) << "cityman-radio: SIOCSIFADDR(" << ifname
+                             << ") failed: errno=" << errno;
+            }
+        }
+        std::memset(sin, 0, sizeof(*sin));
+        sin->sin_family = AF_INET;
+        const std::string& mask = cfg.ipv4Subnet.empty() ? std::string("255.255.255.255")
+                                                         : cfg.ipv4Subnet;
+        if (inet_pton(AF_INET, mask.c_str(), &sin->sin_addr) == 1) {
+            ioctl(s, SIOCSIFNETMASK, &ifr);
+        }
+    }
+
+    bool upOk = false;
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags |= IFF_UP;
+        upOk = (ioctl(s, SIOCSIFFLAGS, &ifr) == 0);
+        if (!upOk) {
+            LOG(WARNING) << "cityman-radio: SIOCSIFFLAGS UP(" << ifname
+                         << ") failed: errno=" << errno;
+        }
+    }
+    close(s);
+    LOG(INFO) << "cityman-radio: configured " << ifname << " mtu=" << cfg.mtu
+              << " prefix=/" << prefixLen << " up=" << (upOk ? "ok" : "fail");
+    return upOk;
+}
+
+void teardownRmnetIpv4(const std::string& ifname) {
+    if (ifname.empty()) return;
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return;
+    struct ifreq ifr{};
+    std::strncpy(ifr.ifr_name, ifname.c_str(), IFNAMSIZ - 1);
+    if (ioctl(s, SIOCGIFFLAGS, &ifr) == 0) {
+        ifr.ifr_flags &= ~IFF_UP;
+        ioctl(s, SIOCSIFFLAGS, &ifr);
+    }
+    struct sockaddr_in* sin = reinterpret_cast<struct sockaddr_in*>(&ifr.ifr_addr);
+    std::memset(sin, 0, sizeof(*sin));
+    sin->sin_family = AF_INET;
+    ioctl(s, SIOCSIFADDR, &ifr);
+    close(s);
+}
+
+}  // namespace
+
 CitymanRadioData::CitymanRadioData(std::shared_ptr<minimal::SlotContext> context,
                                    std::shared_ptr<ModemController> controller)
     : minimal::RadioData(std::move(context)), mController(std::move(controller)) {}
@@ -819,7 +905,6 @@ ScopedAStatus CitymanRadioData::setupDataCall(
     }
     const std::string ifname = findRmnetInterface();
     if (ifname.empty()) {
-        // No kernel rmnet data-plane netdev yet (MSM8994 needs BAM-DMUX / IPA v2.5).
         aidlData::SetupDataCallResult fail{};
         fail.cause = aidlData::DataCallFailCause::SERVICE_OPTION_NOT_SUBSCRIBED;
         fail.suggestedRetryTime = -1;
@@ -842,6 +927,9 @@ ScopedAStatus CitymanRadioData::setupDataCall(
         return ScopedAStatus::ok();
     }
 
+    const int prefixLen = subnetMaskToPrefixLen(cfg.ipv4Subnet);
+    configureRmnetIpv4(ifname, cfg, prefixLen);
+
     const int32_t cid = setupDataCallCid();
     {
         std::lock_guard<std::mutex> l(mCallsLock);
@@ -857,13 +945,13 @@ ScopedAStatus CitymanRadioData::setupDataCall(
     res.ifname = ifname;
     if (!cfg.ipv4Addr.empty()) {
         aidlData::LinkAddress la{};
-        la.address = cfg.ipv4Addr + "/32";
+        la.address = cfg.ipv4Addr + "/" + std::to_string(prefixLen);
         res.addresses.push_back(std::move(la));
     }
     if (!cfg.dns1.empty()) res.dnses.push_back(cfg.dns1);
     if (!cfg.dns2.empty()) res.dnses.push_back(cfg.dns2);
     if (!cfg.ipv4Gateway.empty()) res.gateways.push_back(cfg.ipv4Gateway);
-    res.mtuV4 = static_cast<int32_t>(cfg.mtu);
+    res.mtuV4 = static_cast<int32_t>(cfg.mtu ? cfg.mtu : 1500);
 
     setupDataCallBase(res);
     respond()->setupDataCallResponse(noError(serial), res);
@@ -879,6 +967,7 @@ ScopedAStatus CitymanRadioData::deactivateDataCall(int32_t serial, int32_t cid,
         return ScopedAStatus::ok();
     }
     uint32_t handle = 0;
+    bool noneLeft = false;
     {
         std::lock_guard<std::mutex> l(mCallsLock);
         auto it = mCidToWdsHandle.find(cid);
@@ -886,8 +975,10 @@ ScopedAStatus CitymanRadioData::deactivateDataCall(int32_t serial, int32_t cid,
             handle = it->second;
             mCidToWdsHandle.erase(it);
         }
+        noneLeft = mCidToWdsHandle.empty();
     }
     if (handle != 0) mController->stopDataCall(handle);
+    if (noneLeft) teardownRmnetIpv4(findRmnetInterface());
     deactivateDataCallBase(cid);
     respond()->deactivateDataCallResponse(noError(serial));
     indicate()->dataCallListChanged(RadioIndicationType::UNSOLICITED, getDataCallListBase());

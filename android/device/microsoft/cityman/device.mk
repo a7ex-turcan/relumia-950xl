@@ -59,6 +59,7 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 PRODUCT_PACKAGES += \
     cityman-audio.sh \
     cityman-chg-watch.sh \
+    cityman-dp.sh \
     cityman-modem.sh \
     cityman-prof.sh \
     cityman-root.sh \
@@ -99,7 +100,8 @@ PRODUCT_COPY_FILES += \
 # Cellular/RIL Stage 3 (#18): AIDL IRadio V4 HAL (Config/Modem/Sim/Network/Data/Voice/Messaging)
 # via libminradio + /dev/wwan0qmi0 (opt-in via persist.debug.cityman.modem=1, 0% idle CPU when 0)
 PRODUCT_PACKAGES += \
-    android.hardware.radio-service.cityman
+    android.hardware.radio-service.cityman \
+    cityman-ipa-init
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.telephony.data.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.data.xml \
     frameworks/native/data/etc/android.hardware.telephony.calling.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.calling.xml \

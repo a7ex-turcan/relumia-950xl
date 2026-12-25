@@ -90,11 +90,14 @@ hostseen=0
 vbase=0
 host_now() {
 	host=0
-	if [ "$(cat $U/online 2>/dev/null)" = 1 ]; then
-		case "$(cat $U/usb_type 2>/dev/null)" in
+	read -r uon < $U/online 2>/dev/null || uon=""
+	if [ "$uon" = 1 ]; then
+		read -r utype < $U/usb_type 2>/dev/null || utype=""
+		case "$utype" in
 		*"[DCP]"*)
 			hirq=$(dwc3_irqs)
-			if [ $hostseen = 0 ] && [ "$(cat $STATE 2>/dev/null)" = configured ] &&
+			read -r hst < $STATE 2>/dev/null || hst=""
+			if [ $hostseen = 0 ] && [ "$hst" = configured ] &&
 				[ $((${hirq:-0} - vbase)) -ge 8 ]; then
 				hostseen=1
 				say "a host on a port the charger calls DCP (configured, $((${hirq:-0} - vbase)) dwc3 interrupts)"
@@ -127,7 +130,8 @@ hold() {
 flip() {
 	[ -n "$POLG" ] || { echo "no POL gpio"; return; }
 	[ -d /sys/class/gpio/gpio$POLG ] || echo $POLG > /sys/class/gpio/export
-	if [ "$(cat /sys/class/gpio/gpio$POLG/value 2>/dev/null)" = 1 ]; then
+	read -r pv < /sys/class/gpio/gpio$POLG/value 2>/dev/null || pv=""
+	if [ "$pv" = 1 ]; then
 		echo low > /sys/class/gpio/gpio$POLG/direction && echo "POL low"
 	else
 		echo high > /sys/class/gpio/gpio$POLG/direction && echo "POL high"
@@ -164,13 +168,15 @@ watcher() {
 			echo w > $SYSRQ
 		fi
 		[ $((up - beat)) -lt 60 ] && dumped=0
-		fb=$(getprop persist.debug.cityman.usb_fallback_min)
-		if [ "${fb:-0}" -gt 0 ] 2>/dev/null && [ "$host" = 1 ] && [ $((up - okt)) -ge $((fb * 60)) ]; then
-			say "no configured link for $((up - okt)) s with a host on VBUS (the loop ran" \
-				"$((up - beat)) s ago): rebooting into the Linux shell"
-			sleep 2
-			setprop sys.powerctl reboot,bootloader
-			sleep 120
+		if [ "$host" = 1 ] && [ $((up - okt)) -ge 50 ]; then
+			fb=$(getprop persist.debug.cityman.usb_fallback_min)
+			if [ "${fb:-0}" -gt 0 ] 2>/dev/null && [ $((up - okt)) -ge $((fb * 60)) ]; then
+				say "no configured link for $((up - okt)) s with a host on VBUS (the loop ran" \
+					"$((up - beat)) s ago): rebooting into the Linux shell"
+				sleep 2
+				setprop sys.powerctl reboot,bootloader
+				sleep 120
+			fi
 		fi
 	done
 }
@@ -180,7 +186,7 @@ hold
 uptime_s
 okt=$up
 echo "$up $okt $host" > $HB
-susp=$(cat $SUSP 2>/dev/null)
+read -r susp < $SUSP 2>/dev/null || susp=""
 resumed=0
 irq0=0
 watcher &
@@ -190,6 +196,11 @@ last=""
 bad=0
 wait=30
 n=0
+tick=0
+cfg=$(getprop sys.usb.config)
+prev_st=""
+prev_fn=""
+prev_host=""
 while :; do
 	sleep 5
 	case "$(getprop debug.cityman.usb_rebind)" in
@@ -198,7 +209,7 @@ while :; do
 	esac
 	host_now
 	hold
-	s=$(cat $SUSP 2>/dev/null)
+	read -r s < $SUSP 2>/dev/null || s=""
 	if [ "$s" != "$susp" ]; then
 		susp=$s
 		resumed=1
@@ -214,9 +225,15 @@ while :; do
 			say "the host enumerated the gadget after the resume ($((irq - irq0)) dwc3 interrupts)"
 		fi
 	fi
-	st=$(cat $STATE 2>/dev/null)
-	fn=$(cat $FN 2>/dev/null)
-	cfg=$(getprop sys.usb.config)
+	read -r st < $STATE 2>/dev/null || st=""
+	read -r fn < $FN 2>/dev/null || fn=""
+	if [ $((tick % 6)) = 0 ] || [ "$st" != "$prev_st" ] || [ "$fn" != "$prev_fn" ] || [ "$host" != "$prev_host" ]; then
+		cfg=$(getprop sys.usb.config)
+		prev_st=$st
+		prev_fn=$fn
+		prev_host=$host
+	fi
+	tick=$((tick + 1))
 	[ "$st" = configured ] && [ -n "$fn" ] && [ $resumed = 0 ] && seen=1
 	now="'$st', bound to ${fn:-nothing}, host $host, $cfg, configured since the bind $seen, unproven since a resume $resumed"
 	[ "$now" != "$last" ] && say "$now"

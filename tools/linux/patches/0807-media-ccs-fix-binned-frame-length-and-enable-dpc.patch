@@ -86,14 +86,18 @@ Sony IMX230 (module 0x0a/0xeaca rev 5, sensor 0x0230):
  
  	return 0;
  }
-@@ -1747,11 +1755,29 @@
+@@ -1747,11 +1755,33 @@
  			goto out;
  
  		binning_mode = 1;
 +		if ((CCS_LIM(sensor, BINNING_WEIGHTING_CAPABILITY) &
 +		     CCS_BINNING_WEIGHTING_CAPABILITY_AVERAGED) ||
-+		    sensor->minfo.sensor_model_id == 0x0230)
-+			ccs_write(sensor, BINNING_WEIGHTING, 0);
++		    sensor->minfo.sensor_model_id == 0x0230) {
++			u8 weight = (sensor->minfo.sensor_model_id == 0x0230 &&
++				     sensor->binning_horizontal == 4 &&
++				     sensor->binning_vertical == 4) ? 2 : 0;
++			ccs_write(sensor, BINNING_WEIGHTING, weight);
++		}
  	}
  	rval = ccs_write(sensor, BINNING_MODE, binning_mode);
  	if (rval < 0)

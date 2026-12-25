@@ -70,7 +70,7 @@ trap 'LIM=0; setlim 500 "shutdown"; exit 0' TERM
 
 log "governor up: battery limits $(($(cat $P/constant_charge_current_max) / 1000)) mA" \
 	"$(($(cat $P/constant_charge_voltage_max) / 1000)) mV; $(cat $REGS)"
-HOT=0; n=0
+HOT=0; n=0; chg_prop=
 while :; do
 	read -r t < $P/temp 2>/dev/null || t=
 	read -r v < $P/voltage_now 2>/dev/null || v=
@@ -125,7 +125,10 @@ while :; do
 	fi
 	setjeita "$jwant" "$jwhy" || give_up "jeita $jwant failed"
 
-	want=$(getprop debug.cityman.chg_ma); why="debug.cityman.chg_ma"
+	if [ $((n % 3)) = 0 ] || [ -z "$chg_prop" ]; then
+		chg_prop=$(getprop debug.cityman.chg_ma)
+	fi
+	want=$chg_prop; why="debug.cityman.chg_ma"
 	case "$want" in 500|900|1200) ;; 0) want=500 ;; *) want=1200; why="target" ;; esac
 	[ "$on" = 1 ] || { want=500; why="no USB"; }
 	case "$type" in CDP|DCP) ;; *) [ "$on" = 1 ] && { want=500; why="port $type"; } ;; esac
@@ -141,10 +144,17 @@ while :; do
 	state "$LIM mA ($why), jeita $JBAND"
 
 	if [ $((n % 60)) = 0 ]; then
-		log "$(cat $P/capacity)% $((v / 1000)) mV $(($(cat $P/current_now) / 1000)) mA $t dC" \
-			"$h, $type online=$on, limit $LIM, in force $(($(cat $U/input_current_limit) / 1000)), jeita $JBAND"
+		read -r cap < $P/capacity 2>/dev/null || cap=0
+		read -r cur < $P/current_now 2>/dev/null || cur=0
+		read -r icl < $U/input_current_limit 2>/dev/null || icl=0
+		log "$cap% $((v / 1000)) mV $((cur / 1000)) mA $t dC" \
+			"$h, $type online=$on, limit $LIM, in force $((icl / 1000)), jeita $JBAND"
 	fi
 	n=$((n + 1))
-	sleep 5 &
+	if [ $HOT = 0 ] && [ "$h" = Good ] && [ "$t" -lt 430 ] && [ "$t" -ge 120 ] && [ "$v" -le 4370000 ]; then
+		sleep 10 &
+	else
+		sleep 5 &
+	fi
 	wait $!
 done

@@ -153,8 +153,10 @@ class QmiQmuxClient {
     bool getServingSystem(NasServingInfo& outInfo);
     bool setNetworkSelectionAutomatic();
 
-    // WDA / WDS (Stage-2 packet data plumbing)
-    bool setWdaRawIp();
+    // WDA / WDS (Stage-4 QMAP v1 + IPA v2.0 packet data plumbing)
+    bool setWdaQmap(uint32_t epType = 4, uint32_t ifaceId = 0, uint32_t maxDatagrams = 1,
+                    uint32_t maxSize = 2048);
+    bool bindWdsMuxDataPort(uint32_t epType = 4, uint32_t ifaceId = 0, uint8_t muxId = 1);
     bool startWdsDataCall(const std::string& apn, uint8_t ipFamily, uint32_t& outPacketHandle);
     bool stopWdsDataCall(uint32_t packetHandle);
     bool getWdsRuntimeSettings(WdsRuntimeSettings& out);

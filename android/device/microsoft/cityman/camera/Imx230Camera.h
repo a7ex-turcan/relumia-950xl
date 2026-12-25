@@ -98,9 +98,10 @@ class Imx230Camera {
     void releaseFrame(int bufIndex);
 
     // On-demand full-resolution 20 MP (5344x4016 pRCC) capture over VFE0 RDI0: temporarily
-    // switches ISPIF to RDI0 at 1x1 native resolution, grabs one settled frame, and restores
-    // hardware PIX NV12 preview.
-    bool captureFullResFrame(std::vector<uint8_t>& outRaw);
+    // switches ISPIF to RDI0 at 1x1 native resolution, grabs one settled frame (or 3-bracket
+    // -1.5/0/+1.5 EV HDR+ fusion when hdrMode=true, or 4-frame night stack at ISO>=800), and
+    // restores hardware PIX NV12 preview.
+    bool captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMode = false);
 
     // Updates AE, 0AEACA05.dcc Planckian AWB + live VFE 4.6 HW WB/CCM, and zero-wave CDAF.
     void update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSteps, bool aeLock,
@@ -189,6 +190,7 @@ class Imx230Camera {
     bool mStreaming = false;
     int mStreamW = kRawW;
     int mStreamH = kRawH;
+    int mPaW = kFullW;
     int mPixW = kPixW;
     int mPixH = kPixH;
     int mPixYStride = kPixW;

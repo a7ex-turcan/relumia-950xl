@@ -998,7 +998,11 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     const uint8_t awbState = (awbLock == ANDROID_CONTROL_AWB_LOCK_ON)
                                      ? ANDROID_CONTROL_AWB_STATE_LOCKED
                                      : ANDROID_CONTROL_AWB_STATE_CONVERGED;
-    const uint8_t ctrlMode = ANDROID_CONTROL_MODE_AUTO;
+    const uint8_t sceneMode = getU8Setting(reqSettings, ANDROID_CONTROL_SCENE_MODE,
+                                           ANDROID_CONTROL_SCENE_MODE_DISABLED);
+    const uint8_t ctrlMode = (sceneMode == ANDROID_CONTROL_SCENE_MODE_HDR)
+                                     ? ANDROID_CONTROL_MODE_USE_SCENE_MODE
+                                     : ANDROID_CONTROL_MODE_AUTO;
     const uint8_t flashMode = getU8Setting(reqSettings, ANDROID_FLASH_MODE, ANDROID_FLASH_MODE_OFF);
     const uint8_t lensState = mCamera.lensState();
     const float focusDist = mCamera.focusDistanceDiopters();
@@ -1048,6 +1052,7 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_SENSOR_NEUTRAL_COLOR_POINT, neutral, 3);
     add(ANDROID_SENSOR_NOISE_PROFILE, noiseProfile, 8);
     add(ANDROID_CONTROL_MODE, &ctrlMode, 1);
+    add(ANDROID_CONTROL_SCENE_MODE, &sceneMode, 1);
     add(ANDROID_CONTROL_AE_EXPOSURE_COMPENSATION, &aeComp, 1);
     add(ANDROID_CONTROL_AE_LOCK, &aeLock, 1);
     add(ANDROID_CONTROL_AE_MODE, &aeMode, 1);
@@ -1120,6 +1125,10 @@ void CameraSession::processOne(PendingRequest& req) {
     std::vector<uint8_t> fullResRaw;
     bool releasedEarly = false;
 
+    const uint8_t reqSceneMode = getU8Setting(req.settings, ANDROID_CONTROL_SCENE_MODE,
+                                              ANDROID_CONTROL_SCENE_MODE_DISABLED);
+    const bool wantHdrStill = (reqSceneMode == ANDROID_CONTROL_SCENE_MODE_HDR);
+
     if (mCamera.isDmabuf() && needFull20MP) {
         // Zero-copy DMABUF path for a 20 MP still capture: fill any accompanying 1280x960 preview
         // buffer directly via VFE DMABUF first, finish any active CDAF sweep on scratch buffers,
@@ -1181,7 +1190,7 @@ void CameraSession::processOne(PendingRequest& req) {
             }
         }
 
-        if (!mCamera.captureFullResFrame(fullResRaw)) {
+        if (!mCamera.captureFullResFrame(fullResRaw, wantHdrStill)) {
             LOG(WARNING) << "20 MP switch failed in DMABUF mode";
         }
         if (mFlashArmedForStill) {
@@ -1251,7 +1260,7 @@ void CameraSession::processOne(PendingRequest& req) {
                 mCamera.releaseFrame(widx);
             }
 
-            if (!mCamera.captureFullResFrame(fullResRaw)) {
+            if (!mCamera.captureFullResFrame(fullResRaw, wantHdrStill)) {
                 LOG(WARNING) << "20 MP switch failed; falling back to next preview frame";
             }
         }

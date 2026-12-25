@@ -1,0 +1,737 @@
+From: relumia-950xl
+Subject: [PATCH] audio: mainline: wire IN_CALL, ITelephony and Voice Call UCM2 for q6voice (#18)
+
+Adds runtime UCM2 verb switching (HasVerb/SetVerb), integer ALSA kcontrol
+writes, VoiceCallController for hostless CS-Voice PCM bring-up on
+AudioMode::IN_CALL, ITelephony (voice volume -> "Voice RX Volume"),
+mic mute -> "Voice TX Mute", and IN_TELEPHONY_RX/OUT_TELEPHONY_TX ports
+when the primary card exposes a "Voice Call" UCM2 verb.
+---
+
+diff --git a/interfaces/audio/mainline/Android.bp b/interfaces/audio/mainline/Android.bp
+index 685d309..bf85339 100644
+--- a/interfaces/audio/mainline/Android.bp
++++ b/interfaces/audio/mainline/Android.bp
+@@ -66,6 +66,7 @@ cc_binary {
+         "routing/DeviceInventory.cpp",
+         "routing/PcmArbiter.cpp",
+         "routing/RoutingController.cpp",
++        "routing/VoiceCallController.cpp",
+         "stream/NullDevice.cpp",
+         "stream/StreamMainline.cpp",
+         "ucm/UcmDeviceMapper.cpp",
+diff --git a/interfaces/audio/mainline/ModuleMainline.cpp b/interfaces/audio/mainline/ModuleMainline.cpp
+index 72428bf..426b8d8 100644
+--- a/interfaces/audio/mainline/ModuleMainline.cpp
++++ b/interfaces/audio/mainline/ModuleMainline.cpp
+@@ -13,6 +13,7 @@
+ #include <Log.h>
+ #include <Utils.h>
+ #include <android-base/file.h>
++#include <aidl/android/hardware/audio/core/BnTelephony.h>
+ #include <core-impl/utils.h>
+ 
+ #include "alsa/AlsaMixer.h"
+@@ -90,6 +91,46 @@ std::vector<passthrough::EncodedFormat> ParseFormatList(const std::vector<std::s
+     return formats;
+ }
+ 
++class TelephonyMainline final : public BnTelephony {
++  public:
++    explicit TelephonyMainline(std::shared_ptr<routing::VoiceCallController> voice_call)
++        : voice_call_(std::move(voice_call)) {}
++
++    ndk::ScopedAStatus getSupportedAudioModes(
++            std::vector<::aidl::android::media::audio::common::AudioMode>* _aidl_return) override {
++        using ::aidl::android::media::audio::common::AudioMode;
++        *_aidl_return = {AudioMode::NORMAL, AudioMode::RINGTONE, AudioMode::IN_CALL,
++                         AudioMode::IN_COMMUNICATION};
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus switchAudioMode(
++            ::aidl::android::media::audio::common::AudioMode in_mode) override {
++        if (voice_call_) voice_call_->OnAudioModeChanged(in_mode);
++        return ndk::ScopedAStatus::ok();
++    }
++
++    ndk::ScopedAStatus setTelecomConfig(const TelecomConfig& in_config,
++                                        TelecomConfig* _aidl_return) override {
++        if (in_config.voiceVolume.has_value()) {
++            config_.voiceVolume = in_config.voiceVolume;
++            if (voice_call_) voice_call_->SetVoiceVolume(in_config.voiceVolume->value);
++        }
++        if (in_config.ttyMode != TelecomConfig::TtyMode::UNSPECIFIED) {
++            config_.ttyMode = in_config.ttyMode;
++        }
++        if (in_config.isHacEnabled.has_value()) {
++            config_.isHacEnabled = in_config.isHacEnabled;
++        }
++        *_aidl_return = config_;
++        return ndk::ScopedAStatus::ok();
++    }
++
++  private:
++    std::shared_ptr<routing::VoiceCallController> voice_call_;
++    TelecomConfig config_{};
++};
++
+ }  // namespace
+ 
+ std::shared_ptr<ModuleMainline> ModuleMainline::Create(const Properties& properties) {
+@@ -107,6 +148,8 @@ ModuleMainline::ModuleMainline(std::unique_ptr<Configuration>&& config,
+       properties_(properties),
+       inventory_(std::move(inventory)),
+       routing_(std::make_shared<routing::RoutingController>(inventory_)),
++      voice_call_(std::make_shared<routing::VoiceCallController>(inventory_)),
++      telephony_(voice_call_->IsAvailable() ? ndk::SharedRefBase::make<TelephonyMainline>(voice_call_) : nullptr),
+       pcm_arbiter_(std::make_shared<routing::PcmArbiter>()),
+       mic_muted_(std::make_shared<std::atomic<bool>>(false)),
+       fast_output_port_id_(FindFastOutputPort()),
+@@ -146,11 +189,61 @@ StreamDeps ModuleMainline::MakeStreamDeps() const {
+ // --- Optional sub-interfaces -------------------------------------------------
+ 
+ ndk::ScopedAStatus ModuleMainline::getTelephony(std::shared_ptr<ITelephony>* _aidl_return) {
+-    // Voice calls need modem specific plumbing that a generic HAL can not offer.
+-    *_aidl_return = nullptr;
++    *_aidl_return = telephony_;
+     return ndk::ScopedAStatus::ok();
+ }
+ 
++ndk::ScopedAStatus ModuleMainline::updateAudioMode(
++        ::aidl::android::media::audio::common::AudioMode in_mode) {
++    if (voice_call_ && voice_call_->IsAvailable()) {
++        voice_call_->OnAudioModeChanged(in_mode);
++    }
++    return Module::updateAudioMode(in_mode);
++}
++
++ndk::ScopedAStatus ModuleMainline::setAudioPatch(const AudioPatch& in_requested,
++                                                 AudioPatch* _aidl_return) {
++    ndk::ScopedAStatus status = Module::setAudioPatch(in_requested, _aidl_return);
++    if (!status.isOk() || !voice_call_ || !voice_call_->IsAvailable()) return status;
++
++    auto find_dev_type = [this](int32_t config_id)
++            -> std::optional<::aidl::android::media::audio::common::AudioDeviceType> {
++        const auto& configs = getConfig().portConfigs;
++        for (const auto& c : configs) {
++            if (c.id == config_id && c.ext.getTag() == AudioPortExt::Tag::device) {
++                return c.ext.get<AudioPortExt::Tag::device>().device.type.type;
++            }
++        }
++        return std::nullopt;
++    };
++
++    using ::aidl::android::media::audio::common::AudioDeviceType;
++    bool from_tel_rx = false;
++    bool to_tel_tx = false;
++    std::optional<AudioDeviceType> out_dev;
++    std::optional<AudioDeviceType> in_dev;
++
++    for (int32_t src_id : _aidl_return->sourcePortConfigIds) {
++        if (auto dt = find_dev_type(src_id); dt.has_value()) {
++            if (*dt == AudioDeviceType::IN_TELEPHONY_RX) from_tel_rx = true;
++            else in_dev = dt;
++        }
++    }
++    for (int32_t dst_id : _aidl_return->sinkPortConfigIds) {
++        if (auto dt = find_dev_type(dst_id); dt.has_value()) {
++            if (*dt == AudioDeviceType::OUT_TELEPHONY_TX) to_tel_tx = true;
++            else out_dev = dt;
++        }
++    }
++    if ((from_tel_rx || voice_call_->IsActive()) && out_dev.has_value()) {
++        voice_call_->OnOutputDeviceRouted(*out_dev);
++    }
++    if ((to_tel_tx || voice_call_->IsActive()) && in_dev.has_value()) {
++        voice_call_->OnInputDeviceRouted(*in_dev);
++    }
++    return status;
++}
++
+ ndk::ScopedAStatus ModuleMainline::getBluetooth(std::shared_ptr<IBluetooth>* _aidl_return) {
+     // Bluetooth is served by the dedicated "bluetooth" module instance.
+     *_aidl_return = nullptr;
+@@ -203,6 +295,7 @@ ndk::ScopedAStatus ModuleMainline::setMicMute(bool in_mute) {
+     // Applied by the input streams: captured data is replaced by silence.
+     LOG(INFO) << __func__ << ": " << in_mute;
+     mic_muted_->store(in_mute, std::memory_order_relaxed);
++    if (voice_call_) voice_call_->SetMicMute(in_mute);
+     return ndk::ScopedAStatus::ok();
+ }
+ 
+@@ -455,6 +548,7 @@ binder_status_t ModuleMainline::dump(int fd, const char** args, uint32_t num_arg
+     text += "Properties: " + properties_.ToString() + "\n";
+     text += inventory_->Dump();
+     text += routing_->Dump();
++    if (voice_call_) text += voice_call_->Dump();
+     text += pcm_arbiter_->Dump();
+     ::android::base::WriteStringToFd(text, fd);
+     return Module::dump(fd, args, num_args);
+diff --git a/interfaces/audio/mainline/ModuleMainline.h b/interfaces/audio/mainline/ModuleMainline.h
+index 49a9f63..3037348 100644
+--- a/interfaces/audio/mainline/ModuleMainline.h
++++ b/interfaces/audio/mainline/ModuleMainline.h
+@@ -19,6 +19,7 @@
+ #include "routing/DeviceInventory.h"
+ #include "routing/PcmArbiter.h"
+ #include "routing/RoutingController.h"
++#include "routing/VoiceCallController.h"
+ #include "stream/StreamMainline.h"
+ 
+ namespace aidl::android::hardware::audio::core::mainline {
+@@ -49,6 +50,10 @@ class ModuleMainline final : public Module {
+     ndk::ScopedAStatus setMicMute(bool in_mute) override;
+     ndk::ScopedAStatus getSupportedPlaybackRateFactors(
+             SupportedPlaybackRateFactors* _aidl_return) override;
++    ndk::ScopedAStatus setAudioPatch(
++            const AudioPatch& in_requested, AudioPatch* _aidl_return) override;
++    ndk::ScopedAStatus updateAudioMode(
++            ::aidl::android::media::audio::common::AudioMode in_mode) override;
+     ndk::ScopedAStatus setAudioPortConfig(
+             const ::aidl::android::media::audio::common::AudioPortConfig& in_requested,
+             ::aidl::android::media::audio::common::AudioPortConfig* out_suggested,
+@@ -101,6 +106,8 @@ class ModuleMainline final : public Module {
+     const Properties properties_;
+     const std::shared_ptr<routing::DeviceInventory> inventory_;
+     const std::shared_ptr<routing::RoutingController> routing_;
++    const std::shared_ptr<routing::VoiceCallController> voice_call_;
++    std::shared_ptr<ITelephony> telephony_;
+     const std::shared_ptr<routing::PcmArbiter> pcm_arbiter_;
+     const std::shared_ptr<std::atomic<bool>> mic_muted_;
+     const int32_t fast_output_port_id_;
+diff --git a/interfaces/audio/mainline/alsa/AlsaMixer.cpp b/interfaces/audio/mainline/alsa/AlsaMixer.cpp
+index 0f90a6b..41cff7f 100644
+--- a/interfaces/audio/mainline/alsa/AlsaMixer.cpp
++++ b/interfaces/audio/mainline/alsa/AlsaMixer.cpp
+@@ -140,4 +140,50 @@ bool InitializeMixer(int card, const MixerInitOptions& options) {
+     return true;
+ }
+ 
++bool SetControlInt(int card, const std::string& name, long value) {
++    const std::string ctl_name = "hw:" + std::to_string(card);
++    snd_ctl_t* ctl = nullptr;
++    int err = snd_ctl_open(&ctl, ctl_name.c_str(), 0);
++    if (err < 0 || ctl == nullptr) {
++        LOG(WARNING) << __func__ << ": snd_ctl_open(" << ctl_name
++                     << ") failed: " << ErrorString(err);
++        return false;
++    }
++    snd_ctl_elem_id_t* id = nullptr;
++    snd_ctl_elem_id_alloca(&id);
++    snd_ctl_elem_id_set_interface(id, SND_CTL_ELEM_IFACE_MIXER);
++    snd_ctl_elem_id_set_name(id, name.c_str());
++
++    snd_ctl_elem_info_t* info = nullptr;
++    snd_ctl_elem_info_alloca(&info);
++    snd_ctl_elem_info_set_id(info, id);
++    if ((err = snd_ctl_elem_info(ctl, info)) < 0) {
++        LOG(WARNING) << __func__ << ": control '" << name << "' not found on " << ctl_name
++                     << ": " << ErrorString(err);
++        snd_ctl_close(ctl);
++        return false;
++    }
++
++    snd_ctl_elem_value_t* val = nullptr;
++    snd_ctl_elem_value_alloca(&val);
++    snd_ctl_elem_value_set_id(val, id);
++    const unsigned int count = snd_ctl_elem_info_get_count(info);
++    const snd_ctl_elem_type_t type = snd_ctl_elem_info_get_type(info);
++    for (unsigned int i = 0; i < count; ++i) {
++        if (type == SND_CTL_ELEM_TYPE_BOOLEAN) {
++            snd_ctl_elem_value_set_boolean(val, i, value != 0 ? 1 : 0);
++        } else {
++            snd_ctl_elem_value_set_integer(val, i, value);
++        }
++    }
++    err = snd_ctl_elem_write(ctl, val);
++    snd_ctl_close(ctl);
++    if (err < 0) {
++        LOG(WARNING) << __func__ << ": write '" << name << "'=" << value
++                     << " failed: " << ErrorString(err);
++        return false;
++    }
++    return true;
++}
++
+ }  // namespace aidl::android::hardware::audio::core::mainline::alsa
+diff --git a/interfaces/audio/mainline/alsa/AlsaMixer.h b/interfaces/audio/mainline/alsa/AlsaMixer.h
+index 1a5d419..785209d 100644
+--- a/interfaces/audio/mainline/alsa/AlsaMixer.h
++++ b/interfaces/audio/mainline/alsa/AlsaMixer.h
+@@ -27,4 +27,7 @@ struct MixerInitOptions {
+ // opened.
+ bool InitializeMixer(int card, const MixerInitOptions& options);
+ 
++// Writes a single integer ALSA control element (e.g. "Voice RX Volume", "Voice TX Mute").
++bool SetControlInt(int card, const std::string& name, long value);
++
+ }  // namespace aidl::android::hardware::audio::core::mainline::alsa
+diff --git a/interfaces/audio/mainline/routing/ConfigurationBuilder.cpp b/interfaces/audio/mainline/routing/ConfigurationBuilder.cpp
+index 69b946b..848b9e9 100644
+--- a/interfaces/audio/mainline/routing/ConfigurationBuilder.cpp
++++ b/interfaces/audio/mainline/routing/ConfigurationBuilder.cpp
+@@ -426,6 +426,48 @@ std::unique_ptr<Configuration> BuildConfiguration(DeviceInventory& inventory,
+     c->routes.push_back(MakeRoute(usb_input_ports, usb_in.id));
+     c->ports.push_back(std::move(usb_in));
+ 
++    // Expose telephony hardware device ports when the primary card has a "Voice Call" UCM verb,
++    // enabling AudioPolicyManager::updateCallRoutingInternal() to drive explicit RX/TX patches.
++    if (inventory.primary_card() >= 0) {
++        ucm::UcmManager* ucm = inventory.UcmForCard(inventory.primary_card());
++        if (ucm != nullptr && ucm->HasVerb("Voice Call")) {
++            alsa::HwCapabilities tel_caps;
++            tel_caps.formats = {SND_PCM_FORMAT_S16_LE};
++            tel_caps.rates = {8000, 16000, 48000};
++            tel_caps.min_channels = 1;
++            tel_caps.max_channels = 2;
++
++            AudioPort tel_rx;
++            tel_rx.id = c->nextPortId++;
++            tel_rx.name = "Telephony Rx";
++            tel_rx.flags = MakeFlags(true, 0);
++            tel_rx.profiles = alsa::ProfilesFromCapabilities(tel_caps, true);
++            AudioPortDeviceExt rx_ext;
++            rx_ext.device.type.type = AudioDeviceType::IN_TELEPHONY_RX;
++            tel_rx.ext = AudioPortExt::make<AudioPortExt::Tag::device>(rx_ext);
++            c->initialConfigs.push_back(MakeDynamicPortConfig(tel_rx));
++            for (const int32_t sink : output_device_ports) {
++                c->routes.push_back(MakeRoute({tel_rx.id}, sink));
++            }
++            c->ports.push_back(std::move(tel_rx));
++
++            AudioPort tel_tx;
++            tel_tx.id = c->nextPortId++;
++            tel_tx.name = "Telephony Tx";
++            tel_tx.flags = MakeFlags(false, 0);
++            tel_tx.profiles = alsa::ProfilesFromCapabilities(tel_caps, false);
++            AudioPortDeviceExt tx_ext;
++            tx_ext.device.type.type = AudioDeviceType::OUT_TELEPHONY_TX;
++            tel_tx.ext = AudioPortExt::make<AudioPortExt::Tag::device>(tx_ext);
++            c->initialConfigs.push_back(MakeDynamicPortConfig(tel_tx));
++            if (!input_device_ports.empty()) {
++                c->routes.push_back(MakeRoute(input_device_ports, tel_tx.id));
++            }
++            c->ports.push_back(std::move(tel_tx));
++            LOG(INFO) << __func__ << ": exposed Telephony Rx/Tx ports for 'Voice Call' UCM verb";
++        }
++    }
++
+     c->portConfigs.insert(c->portConfigs.end(), c->initialConfigs.begin(), c->initialConfigs.end());
+ 
+     LOG(INFO) << __func__ << ": " << c->ports.size() << " port(s), " << c->routes.size()
+diff --git a/interfaces/audio/mainline/routing/VoiceCallController.cpp b/interfaces/audio/mainline/routing/VoiceCallController.cpp
+new file mode 100644
+index 0000000..ffc8977
+--- /dev/null
++++ b/interfaces/audio/mainline/routing/VoiceCallController.cpp
+@@ -0,0 +1,285 @@
++/*
++ * SPDX-FileCopyrightText: relumia-950xl contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#define LOG_TAG "MainlineAudio_VoiceCall"
++
++#include "routing/VoiceCallController.h"
++
++#include <algorithm>
++#include <cmath>
++#include <sstream>
++
++#include <android-base/logging.h>
++
++#include "alsa/AlsaError.h"
++#include "alsa/AlsaMixer.h"
++
++namespace aidl::android::hardware::audio::core::mainline::routing {
++
++using ::aidl::android::media::audio::common::AudioDeviceType;
++using ::aidl::android::media::audio::common::AudioMode;
++
++namespace {
++
++constexpr const char* kVoiceCallVerb = "Voice Call";
++constexpr const char* kVoiceVolControl = "Voice RX Volume";
++constexpr const char* kVoiceMuteControl = "Voice TX Mute";
++constexpr long kVoiceVolMaxStep = 5;
++
++snd_pcm_t* OpenAndPrepareHostless(int card, int device, snd_pcm_stream_t stream) {
++    const std::string pcm_name = "hw:" + std::to_string(card) + "," + std::to_string(device);
++    snd_pcm_t* pcm = nullptr;
++    int err = snd_pcm_open(&pcm, pcm_name.c_str(), stream, SND_PCM_NONBLOCK);
++    if (err < 0 || pcm == nullptr) {
++        LOG(WARNING) << "VoiceCall: snd_pcm_open(" << pcm_name << ", "
++                     << (stream == SND_PCM_STREAM_PLAYBACK ? "playback" : "capture")
++                     << ") failed: " << alsa::ErrorString(err);
++        return nullptr;
++    }
++
++    snd_pcm_hw_params_t* hw = nullptr;
++    snd_pcm_hw_params_alloca(&hw);
++    if ((err = snd_pcm_hw_params_any(pcm, hw)) < 0 ||
++        (err = snd_pcm_hw_params_set_access(pcm, hw, SND_PCM_ACCESS_RW_INTERLEAVED)) < 0 ||
++        (err = snd_pcm_hw_params_set_format(pcm, hw, SND_PCM_FORMAT_S16_LE)) < 0) {
++        LOG(WARNING) << "VoiceCall: hw_params basic failed on " << pcm_name << ": "
++                     << alsa::ErrorString(err);
++        snd_pcm_close(pcm);
++        return nullptr;
++    }
++
++    unsigned int channels = 1;
++    if (snd_pcm_hw_params_set_channels_near(pcm, hw, &channels) < 0) {
++        channels = 2;
++        snd_pcm_hw_params_set_channels_near(pcm, hw, &channels);
++    }
++
++    unsigned int rate = 16000;
++    if (snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, nullptr) < 0) {
++        rate = 48000;
++        snd_pcm_hw_params_set_rate_near(pcm, hw, &rate, nullptr);
++    }
++
++    snd_pcm_uframes_t period = 320;
++    snd_pcm_hw_params_set_period_size_near(pcm, hw, &period, nullptr);
++    snd_pcm_uframes_t buffer = period * 2;
++    snd_pcm_hw_params_set_buffer_size_near(pcm, hw, &buffer);
++
++    if ((err = snd_pcm_hw_params(pcm, hw)) < 0) {
++        LOG(WARNING) << "VoiceCall: snd_pcm_hw_params(" << pcm_name
++                     << ") failed: " << alsa::ErrorString(err);
++        snd_pcm_close(pcm);
++        return nullptr;
++    }
++    if ((err = snd_pcm_prepare(pcm)) < 0) {
++        LOG(WARNING) << "VoiceCall: snd_pcm_prepare(" << pcm_name
++                     << ") failed: " << alsa::ErrorString(err);
++        snd_pcm_close(pcm);
++        return nullptr;
++    }
++
++    LOG(INFO) << "VoiceCall: prepared hostless " << pcm_name << " ("
++              << (stream == SND_PCM_STREAM_PLAYBACK ? "playback" : "capture") << ", " << rate
++              << " Hz, " << channels << " ch)";
++    return pcm;
++}
++
++}  // namespace
++
++VoiceCallController::VoiceCallController(std::shared_ptr<DeviceInventory> inventory)
++    : inventory_(std::move(inventory)), card_(inventory_ ? inventory_->primary_card() : -1) {
++    if (card_ < 0 || !inventory_) return;
++    ucm::UcmManager* ucm = inventory_->UcmForCard(card_);
++    if (ucm == nullptr) return;
++    if (ucm->HasVerb(kVoiceCallVerb)) {
++        saved_verb_ = ucm->verb();
++        cs_voice_pcm_ = FindCsVoicePcmDeviceLocked();
++        available_ = (cs_voice_pcm_ >= 0);
++        LOG(INFO) << "VoiceCallController: card " << card_ << " has \"" << kVoiceCallVerb
++                  << "\" verb, CS-Voice PCM=" << cs_voice_pcm_
++                  << " available=" << (available_ ? "yes" : "no");
++    }
++}
++
++VoiceCallController::~VoiceCallController() {
++    std::lock_guard guard(lock_);
++    if (active_) StopCallLocked();
++}
++
++bool VoiceCallController::IsActive() const {
++    std::lock_guard guard(lock_);
++    return active_;
++}
++
++int VoiceCallController::FindCsVoicePcmDeviceLocked() const {
++    for (const alsa::CardInfo& card : inventory_->cards()) {
++        if (card.index != card_) continue;
++        for (const alsa::PcmDeviceInfo& pcm : card.pcms) {
++            if (pcm.name.find("CS-Voice") != std::string::npos ||
++                pcm.id.find("CS-Voice") != std::string::npos) {
++                return pcm.device;
++            }
++        }
++    }
++    return -1;
++}
++
++std::string VoiceCallController::MapOutputToUcm(AudioDeviceType type) {
++    switch (type) {
++        case AudioDeviceType::OUT_SPEAKER:
++            return "Speaker";
++        case AudioDeviceType::OUT_HEADSET:
++        case AudioDeviceType::OUT_HEADPHONE:
++            return "Headphones";
++        case AudioDeviceType::OUT_SPEAKER_EARPIECE:
++        default:
++            return "Earpiece";
++    }
++}
++
++std::string VoiceCallController::MapInputToUcm(AudioDeviceType type) {
++    switch (type) {
++        case AudioDeviceType::IN_HEADSET:
++            return "Headset Mic";
++        default:
++            return "Mic";
++    }
++}
++
++bool VoiceCallController::OpenHostlessPcmLocked(int pcm_dev) {
++    if (pcm_dev < 0) return false;
++    CloseHostlessPcmLocked();
++    playback_pcm_ = OpenAndPrepareHostless(card_, pcm_dev, SND_PCM_STREAM_PLAYBACK);
++    capture_pcm_ = OpenAndPrepareHostless(card_, pcm_dev, SND_PCM_STREAM_CAPTURE);
++    if (playback_pcm_ == nullptr && capture_pcm_ == nullptr) {
++        return false;
++    }
++    return true;
++}
++
++void VoiceCallController::CloseHostlessPcmLocked() {
++    if (capture_pcm_ != nullptr) {
++        snd_pcm_close(capture_pcm_);
++        capture_pcm_ = nullptr;
++    }
++    if (playback_pcm_ != nullptr) {
++        snd_pcm_close(playback_pcm_);
++        playback_pcm_ = nullptr;
++    }
++}
++
++void VoiceCallController::ApplyControlsLocked() {
++    const long vol_step = std::clamp<long>(
++            std::lround(std::clamp(voice_volume_, 0.0f, 1.0f) * kVoiceVolMaxStep), 0,
++            kVoiceVolMaxStep);
++    alsa::SetControlInt(card_, kVoiceVolControl, vol_step);
++    alsa::SetControlInt(card_, kVoiceMuteControl, mic_muted_ ? 1 : 0);
++}
++
++void VoiceCallController::StartCallLocked() {
++    if (active_ || !available_) return;
++    ucm::UcmManager* ucm = inventory_->UcmForCard(card_);
++    if (ucm == nullptr) return;
++
++    saved_verb_ = ucm->verb();
++    if (!ucm->SetVerb(kVoiceCallVerb)) {
++        LOG(ERROR) << "VoiceCall: failed to switch UCM verb to \"" << kVoiceCallVerb << "\"";
++        return;
++    }
++    ucm->EnableDevice(rx_device_);
++    ucm->EnableDevice(tx_device_);
++
++    if (!OpenHostlessPcmLocked(cs_voice_pcm_)) {
++        LOG(ERROR) << "VoiceCall: failed to open CS-Voice PCM " << cs_voice_pcm_;
++        ucm->SetVerb(saved_verb_);
++        return;
++    }
++    active_ = true;
++    ApplyControlsLocked();
++    LOG(INFO) << "VoiceCall: started (rx=" << rx_device_ << ", tx=" << tx_device_
++              << ", pcm=hw:" << card_ << "," << cs_voice_pcm_ << ")";
++}
++
++void VoiceCallController::StopCallLocked() {
++    if (!active_) return;
++    CloseHostlessPcmLocked();
++    active_ = false;
++    if (ucm::UcmManager* ucm = inventory_->UcmForCard(card_); ucm != nullptr) {
++        ucm->SetVerb(saved_verb_.empty() ? "HiFi" : saved_verb_);
++    }
++    LOG(INFO) << "VoiceCall: stopped, restored verb \"" << saved_verb_ << "\"";
++}
++
++void VoiceCallController::OnAudioModeChanged(AudioMode mode) {
++    if (!available_) return;
++    std::lock_guard guard(lock_);
++    if (mode == AudioMode::IN_CALL) {
++        StartCallLocked();
++    } else if (active_) {
++        StopCallLocked();
++    }
++}
++
++void VoiceCallController::OnOutputDeviceRouted(AudioDeviceType type) {
++    if (!available_) return;
++    std::lock_guard guard(lock_);
++    const std::string target = MapOutputToUcm(type);
++    if (rx_device_ == target) return;
++    rx_device_ = target;
++    if (active_) {
++        if (ucm::UcmManager* ucm = inventory_->UcmForCard(card_); ucm != nullptr) {
++            ucm->EnableDevice(rx_device_);
++            LOG(INFO) << "VoiceCall: switched RX device -> " << rx_device_;
++        }
++    }
++}
++
++void VoiceCallController::OnInputDeviceRouted(AudioDeviceType type) {
++    if (!available_) return;
++    std::lock_guard guard(lock_);
++    const std::string target = MapInputToUcm(type);
++    if (tx_device_ == target) return;
++    tx_device_ = target;
++    if (active_) {
++        if (ucm::UcmManager* ucm = inventory_->UcmForCard(card_); ucm != nullptr) {
++            ucm->EnableDevice(tx_device_);
++            LOG(INFO) << "VoiceCall: switched TX device -> " << tx_device_;
++        }
++    }
++}
++
++void VoiceCallController::SetVoiceVolume(float volume_0_to_1) {
++    if (!available_) return;
++    std::lock_guard guard(lock_);
++    voice_volume_ = std::clamp(volume_0_to_1, 0.0f, 1.0f);
++    if (active_) {
++        const long step = std::clamp<long>(std::lround(voice_volume_ * kVoiceVolMaxStep), 0,
++                                           kVoiceVolMaxStep);
++        alsa::SetControlInt(card_, kVoiceVolControl, step);
++        LOG(INFO) << "VoiceCall: voice volume " << voice_volume_ << " -> step " << step;
++    }
++}
++
++void VoiceCallController::SetMicMute(bool muted) {
++    if (!available_) return;
++    std::lock_guard guard(lock_);
++    mic_muted_ = muted;
++    if (active_) {
++        alsa::SetControlInt(card_, kVoiceMuteControl, muted ? 1 : 0);
++        LOG(INFO) << "VoiceCall: mic mute -> " << (muted ? 1 : 0);
++    }
++}
++
++std::string VoiceCallController::Dump() const {
++    std::lock_guard guard(lock_);
++    std::ostringstream out;
++    out << "VoiceCall: available=" << (available_ ? "yes" : "no")
++        << " active=" << (active_ ? "yes" : "no") << " pcm=hw:" << card_ << "," << cs_voice_pcm_
++        << " rx=" << rx_device_ << " tx=" << tx_device_ << " vol=" << voice_volume_
++        << " mute=" << (mic_muted_ ? 1 : 0) << "\n";
++    return out.str();
++}
++
++}  // namespace aidl::android::hardware::audio::core::mainline::routing
+diff --git a/interfaces/audio/mainline/routing/VoiceCallController.h b/interfaces/audio/mainline/routing/VoiceCallController.h
+new file mode 100644
+index 0000000..88f4170
+--- /dev/null
++++ b/interfaces/audio/mainline/routing/VoiceCallController.h
+@@ -0,0 +1,69 @@
++/*
++ * SPDX-FileCopyrightText: relumia-950xl contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#pragma once
++
++#include <memory>
++#include <mutex>
++#include <string>
++
++#include <alsa/asoundlib.h>
++#include <aidl/android/media/audio/common/AudioDeviceType.h>
++#include <aidl/android/media/audio/common/AudioMode.h>
++
++#include "routing/DeviceInventory.h"
++
++namespace aidl::android::hardware::audio::core::mainline::routing {
++
++// Drives hostless cellular voice calls (e.g. Qualcomm MSM8994 Q6Voice CS-Voice)
++// when the primary card's ALSA UCM2 profile exposes a "Voice Call" verb.
++// VoIP (IN_COMMUNICATION) is deliberately left on the normal HiFi PCM path.
++class VoiceCallController {
++  public:
++    explicit VoiceCallController(std::shared_ptr<DeviceInventory> inventory);
++    ~VoiceCallController();
++
++    VoiceCallController(const VoiceCallController&) = delete;
++    VoiceCallController& operator=(const VoiceCallController&) = delete;
++
++    bool IsAvailable() const { return available_; }
++    bool IsActive() const;
++
++    void OnAudioModeChanged(::aidl::android::media::audio::common::AudioMode mode);
++    void OnOutputDeviceRouted(::aidl::android::media::audio::common::AudioDeviceType type);
++    void OnInputDeviceRouted(::aidl::android::media::audio::common::AudioDeviceType type);
++    void SetVoiceVolume(float volume_0_to_1);
++    void SetMicMute(bool muted);
++
++    std::string Dump() const;
++
++  private:
++    int FindCsVoicePcmDeviceLocked() const;
++    bool OpenHostlessPcmLocked(int pcm_dev);
++    void CloseHostlessPcmLocked();
++    void ApplyControlsLocked();
++    void StartCallLocked();
++    void StopCallLocked();
++
++    static std::string MapOutputToUcm(::aidl::android::media::audio::common::AudioDeviceType type);
++    static std::string MapInputToUcm(::aidl::android::media::audio::common::AudioDeviceType type);
++
++    const std::shared_ptr<DeviceInventory> inventory_;
++    const int card_;
++    bool available_ = false;
++
++    mutable std::mutex lock_;
++    bool active_ = false;
++    std::string saved_verb_ = "HiFi";
++    std::string rx_device_ = "Earpiece";
++    std::string tx_device_ = "Mic";
++    float voice_volume_ = 0.8f;
++    bool mic_muted_ = false;
++    int cs_voice_pcm_ = -1;
++    snd_pcm_t* playback_pcm_ = nullptr;
++    snd_pcm_t* capture_pcm_ = nullptr;
++};
++
++}  // namespace aidl::android::hardware::audio::core::mainline::routing
+diff --git a/interfaces/audio/mainline/ucm/UcmManager.cpp b/interfaces/audio/mainline/ucm/UcmManager.cpp
+index 16f7148..22aff0a 100644
+--- a/interfaces/audio/mainline/ucm/UcmManager.cpp
++++ b/interfaces/audio/mainline/ucm/UcmManager.cpp
+@@ -265,4 +265,30 @@ int UcmManager::DisableDevice(const std::string& name) {
+     return SetLocked("_disdev", name.c_str());
+ }
+ 
++bool UcmManager::HasVerb(const std::string& verb) {
++    std::lock_guard guard(lock_);
++    for (const auto& [name, comment] : GetPairList("_verbs")) {
++        if (name == verb) return true;
++    }
++    return false;
++}
++
++bool UcmManager::SetVerb(const std::string& verb) {
++    {
++        std::lock_guard guard(lock_);
++        if (verb_ == verb) return true;
++        for (const UcmDevice& dev : devices_) {
++            if (IsDeviceEnabledLocked(dev.name)) {
++                SetLocked("_disdev", dev.name.c_str());
++            }
++        }
++        if (SetLocked("_verb", verb.c_str()) < 0) return false;
++        verb_ = verb;
++    }
++    LoadDevices();
++    LOG(INFO) << "card " << card_index_ << ": switched UCM verb to '" << verb << "' ("
++              << devices_.size() << " devices)";
++    return true;
++}
++
+ }  // namespace aidl::android::hardware::audio::core::mainline::ucm
+diff --git a/interfaces/audio/mainline/ucm/UcmManager.h b/interfaces/audio/mainline/ucm/UcmManager.h
+index e85fa6f..ea3a170 100644
+--- a/interfaces/audio/mainline/ucm/UcmManager.h
++++ b/interfaces/audio/mainline/ucm/UcmManager.h
+@@ -60,6 +60,9 @@ class UcmManager {
+ 
+     // Enables a device, first disabling every enabled device that conflicts
+     // with it. Returns 0 or a negative errno.
++    bool HasVerb(const std::string& verb);
++    bool SetVerb(const std::string& verb);
++
+     int EnableDevice(const std::string& name);
+     int DisableDevice(const std::string& name);
+     bool IsDeviceEnabled(const std::string& name);

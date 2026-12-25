@@ -22,3 +22,14 @@ cc_binary {
         "android.hardware.radio.voice-V4-ndk",
     ],
 }
+
+cc_binary {
+    name: "cityman-ipa-init",
+    vendor: true,
+    srcs: ["cityman-ipa-init.c"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

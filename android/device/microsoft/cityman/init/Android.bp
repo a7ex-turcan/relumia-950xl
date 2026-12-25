@@ -64,3 +64,9 @@ sh_binary {
     src: "cityman-modem.sh",
     vendor: true,
 }
+
+sh_binary {
+    name: "cityman-dp.sh",
+    src: "cityman-dp.sh",
+    vendor: true,
+}

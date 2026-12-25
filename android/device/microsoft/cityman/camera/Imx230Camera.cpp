@@ -1144,8 +1144,8 @@ void Imx230Camera::querySensorLineNs() {
     int64_t pixRate = 0, hBlank = 0;
     if (getExtCtrlFd(mPixelArrayFd, kCtrlPixelRate, &pixRate) &&
         getExtCtrlFd(mPixelArrayFd, kCtrlHBlank, &hBlank) && pixRate > 10000000LL) {
-        // ccs reports HBLANK relative to the full pixel array width (5344).
-        int64_t linePixels = static_cast<int64_t>(kFullW) + hBlank;
+        // ccs reports HBLANK = LINE_LENGTH_PCK - pa_src.width (not full 5344 width).
+        int64_t linePixels = static_cast<int64_t>(mPaW) + hBlank;
         int64_t ns = (linePixels * 1000000000LL) / pixRate;
         if (ns >= 5000LL && ns <= 100000LL) {
             mLineNs = ns;
@@ -1190,16 +1190,17 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
         setSubdevSelection(mDevBinner, 0, V4L2_SEL_TGT_COMPOSE, binW, binH, &gotBinW, &gotBinH);
         setSubdevFmt(mDevBinner, 1, gotBinW, gotBinH, kMediaBusFmtSrggb12);
     }
-    // If 4x4 binning was not accepted by ccs binner, gracefully fall back to 2x2 16:9 2672x1504.
+    // If 4x4 binning (0xFF0D) was not accepted by ccs binner, fall back to W10M 0xFF0E
+    // (3584x2016 -> 2x2 1792x1008, VBLANK=99, FLL=1107 -> exact 60.0 fps in RAW12 @ 600 MHz!).
     if (mHighSpeed60 && (gotBinW != binW || gotBinH != binH)) {
         LOG(INFO) << "4x4 binner returned " << gotBinW << "x" << gotBinH
-                  << "; falling back to 2x2 16:9 2672x1504";
-        paLeft = 0;
-        paTop = 504;
-        paW = 5344;
-        paH = 3008;
-        binW = 2672;
-        binH = 1504;
+                  << "; falling back to W10M 0xFF0E 2x2 1792x1008 (60.0 fps RAW12)";
+        paLeft = 880;
+        paTop = 1000;
+        paW = 3584;
+        paH = 2016;
+        binW = 1792;
+        binH = 1008;
         setSubdevSelection(mDevPixelArray, 0, V4L2_SEL_TGT_CROP, paW, paH, nullptr, nullptr,
                            paLeft, paTop);
         setSubdevFmt(mDevPixelArray, 0, paW, paH, kMediaBusFmtSrggb12);
@@ -1231,17 +1232,22 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
             return false;
         }
     }
+    mPaW = static_cast<int>(paW);
     mStreamW = static_cast<int>(binW);
     mStreamH = static_cast<int>(binH);
     mUseHwIsp = true;
     querySensorLineNs();
     setCtrlFd(mPixelArrayFd, kCtrlTestPattern, 0);
-    // Program VBLANK for target rate: 4x4 720p60 -> 60.0 fps (FLL=1107, vblank=383);
-    // 2x2 16:9 1080p30 -> ~32.8 fps (FLL=2024, vblank=520, keeps 30 ms low-light exposure);
-    // 2x2 4:3 Photo -> 31.71 fps (FLL=2094, vblank=86).
+    // Program VBLANK for target rate (LLP=6024, RAW12 @ 600 MHz -> 15.060 us/line):
+    //   0xFF0D 4x4 1284x724 -> 60.0 fps (FLL=1107, vblank=383)
+    //   0xFF0E 2x2 1792x1008 -> 60.0 fps (FLL=1107, vblank=99)
+    //   0xFF03 2x2 2672x1504 -> 32.8 fps (FLL=2024, vblank=520, keeps 30 ms low-light exposure)
+    //   2x2 4:3 Photo 2672x2008 -> 31.71 fps (FLL=2094, vblank=86)
     int targetVblank = 86;
     if (mHighSpeed60 && binH <= 800) {
         targetVblank = 383;
+    } else if (mHighSpeed60 && binH <= 1020) {
+        targetVblank = 99;
     } else if (mSensorCrop16x9 && binH <= 1600) {
         targetVblank = mHighSpeed60 ? 86 : 520;
     }
@@ -1346,8 +1352,8 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
             applyExposureAndGain();
             mStreaming = true;
             mUseDmabuf = true;
-            LOG(INFO) << "IMX230 VFE 4.6 HW PIX zero-copy DMABUF streaming started (" << kRawW
-                      << "x" << kRawH << " -> " << mPixW << "x" << mPixH
+            LOG(INFO) << "IMX230 VFE 4.6 HW PIX zero-copy DMABUF streaming started (" << mStreamW
+                      << "x" << mStreamH << " -> " << mPixW << "x" << mPixH
                       << " NV12, stride=" << mPixYStride << ", uvOff=" << mPixUvOff
                       << ", size=" << mDmabufLen << ", line=" << mLineNs
                       << " ns, maxExp=" << mMaxExposure << ")";
@@ -1433,7 +1439,7 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
     // Re-apply exposure/gain after STREAMON so ccs is guaranteed to apply our values.
     applyExposureAndGain();
     mStreaming = true;
-    LOG(INFO) << "IMX230 VFE 4.6 HW PIX streaming started (" << kRawW << "x" << kRawH << " -> "
+    LOG(INFO) << "IMX230 VFE 4.6 HW PIX streaming started (" << mStreamW << "x" << mStreamH << " -> "
               << mPixComposeW << "x" << mPixComposeH << " crop +" << mPixCropTop << " -> " << mPixW
               << "x" << mPixH << " NV12, line=" << mLineNs << " ns, maxExp=" << mMaxExposure << ")";
     return true;
@@ -1472,6 +1478,7 @@ bool Imx230Camera::configureAndStartRdiStream(int w, int h, int numBufs) {
             return false;
         }
     }
+    mPaW = kFullW;
     mStreamW = w;
     mStreamH = h;
     mUseHwIsp = false;
@@ -1887,13 +1894,14 @@ void Imx230Camera::stop() {
     mUseHwIsp = false;
 }
 
-bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
+bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMode) {
     if (!mStreaming) return false;
     const bool wasHwIsp = mUseHwIsp;
     const bool wasDmabuf = mUseDmabuf;
     const int64_t prevLineNs = mLineNs;
     const int64_t tStart = bootTimeNs();
-    LOG(INFO) << "switching IMX230 to native 20 MP (" << kFullW << "x" << kFullH << ") for still";
+    LOG(INFO) << "switching IMX230 to native 20 MP (" << kFullW << "x" << kFullH
+              << (hdrMode ? ", HDR+" : "") << ") for still";
     stopStreamOnly();
     const int64_t tStopped = bootTimeNs();
     LOG(INFO) << "20 MP switch: PIX stopped in " << ((tStopped - tStart) / 1000000LL) << " ms";
@@ -1921,8 +1929,8 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
     mDigitalGain = std::clamp(static_cast<int>(stillDg * 256.0f + 0.5f), 256, 640);
 
     bool ok = false;
-    const bool wantNightStack = (stillAg * stillDg >= 7.5f);  // ISO >= ~750
-    const int rdiBufs = wantNightStack ? 3 : 2;
+    const bool wantNightStack = (!hdrMode && stillAg * stillDg >= 7.5f);  // ISO >= ~750
+    const int rdiBufs = (wantNightStack || hdrMode) ? 3 : 2;
     if (configureAndStartRdiStream(kFullW, kFullH, rdiBufs)) {
         // Re-compute exact exposure lines using the live queried 20 MP line time.
         const float fullLineUs = static_cast<float>(mLineNs) * 1e-3f;
@@ -1941,7 +1949,203 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
             if (skipIdx >= 0) releaseFrame(skipIdx);
         }
 
-        if (mStillIso >= 800) {
+        if (hdrMode) {
+            // 20 MP NEON 3-bracket HDR+ exposure fusion (-1.5 / 0 / +1.5 EV) in linear Bayer
+            // space prior to 16-wide NEON Hamilton-Adams demosaic.
+            constexpr int kPatchW = 256;
+            constexpr int kPatchH = 192;
+            constexpr int kMaxQShift = 8;
+            const int bpl = (kFullW * 3) / 2;
+            const int64_t tHdr0 = bootTimeNs();
+
+            auto extractNormPatch = [&](const uint8_t* rawBuf, float scale, uint8_t* dstPatch) {
+                const int cx = ((kFullW / 2) - kPatchW) & ~1;
+                const int cy = ((kFullH / 2) - kPatchH) & ~1;
+                for (int iy = 0; iy < kPatchH; iy++) {
+                    const uint8_t* row = rawBuf + static_cast<size_t>(cy + iy * 2) * bpl;
+                    uint8_t* out = dstPatch + static_cast<size_t>(iy) * kPatchW;
+                    for (int ix = 0; ix < kPatchW; ix++) {
+                        const int gx = cx + ix * 2;
+                        float lin = std::max(0.0f, static_cast<float>(row[(gx >> 1) * 3 + 1]) - 16.0f);
+                        int v = static_cast<int>(lin * scale + 16.5f);
+                        out[ix] = static_cast<uint8_t>(std::clamp(v, 0, 255));
+                    }
+                }
+            };
+            auto hdrSad = [&](const uint8_t* a, const uint8_t* b, int qx, int qy) -> uint64_t {
+                uint64_t sad = 0;
+                constexpr int kWinW = kPatchW - 2 * kMaxQShift;
+                constexpr int kWinH = kPatchH - 2 * kMaxQShift;
+                for (int y = kMaxQShift; y < kMaxQShift + kWinH; y++) {
+                    const uint8_t* ra = a + static_cast<size_t>(y) * kPatchW + kMaxQShift;
+                    const uint8_t* rb =
+                            b + static_cast<size_t>(y + qy) * kPatchW + (kMaxQShift + qx);
+                    int x = 0;
+#if defined(__aarch64__)
+                    uint32x4_t vRow = vdupq_n_u32(0);
+                    for (; x + 16 <= kWinW; x += 16) {
+                        uint8x16_t d = vabdq_u8(vld1q_u8(ra + x), vld1q_u8(rb + x));
+                        vRow = vpadalq_u16(vRow, vpaddlq_u8(d));
+                    }
+                    sad += vaddvq_u32(vRow);
+#endif
+                    for (; x < kWinW; x++) {
+                        sad += static_cast<uint64_t>(std::abs(int(ra[x]) - int(rb[x])));
+                    }
+                }
+                return sad;
+            };
+            auto alignPatch = [&](const uint8_t* refP, const uint8_t* curP, int& dx, int& dy) {
+                uint64_t best = hdrSad(refP, curP, 0, 0);
+                int bqx = 0, bqy = 0;
+                for (int qy = -kMaxQShift; qy <= kMaxQShift; qy += 2) {
+                    for (int qx = -kMaxQShift; qx <= kMaxQShift; qx += 2) {
+                        if (qx == 0 && qy == 0) continue;
+                        uint64_t s = hdrSad(refP, curP, qx, qy);
+                        if (s < best) { best = s; bqx = qx; bqy = qy; }
+                    }
+                }
+                for (int qy = std::max(-kMaxQShift, bqy - 1);
+                     qy <= std::min(kMaxQShift, bqy + 1); qy++) {
+                    for (int qx = std::max(-kMaxQShift, bqx - 1);
+                         qx <= std::min(kMaxQShift, bqx + 1); qx++) {
+                        uint64_t s = hdrSad(refP, curP, qx, qy);
+                        if (s < best) { best = s; bqx = qx; bqy = qy; }
+                    }
+                }
+                const uint64_t z = hdrSad(refP, curP, 0, 0);
+                if (best * 100ULL >= z * 98ULL) { bqx = 0; bqy = 0; }
+                dx = bqx * 2;
+                dy = bqy * 2;
+            };
+
+            const int baseExp = mExposure;
+            const int baseGain = mGain;
+            const int baseDg = mDigitalGain;
+            const float baseAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(baseGain));
+            const float baseEv = static_cast<float>(baseExp) * baseAg * (baseDg / 256.0f);
+
+            // Frame 0: EV 0 (reference)
+            int idx0 = acquireFrame(&raw, &bytes, &ts, 3000);
+            if (idx0 >= 0 && raw && bytes >= expectedBytes) {
+                outRaw.assign(raw, raw + expectedBytes);
+                releaseFrame(idx0);
+
+                // Frame 1: EV -1.5 (highlight protection, ~0.35x exposure)
+                float underEvTarget = std::max(4.0f, baseEv * 0.35f);
+                mDigitalGain = 256;
+                mGain = std::clamp(static_cast<int>(512.0f - 512.0f / std::clamp(baseAg * 0.5f, 1.0f, 8.0f) + 0.5f), 0, 448);
+                float underAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(mGain));
+                mExposure = std::clamp(static_cast<int>(underEvTarget / underAg + 0.5f), 4, mMaxExposure);
+                const float ratioUnder = baseEv / std::max(1.0f, static_cast<float>(mExposure) * underAg);
+                applyExposureAndGain();
+                for (int s = 0; s < 2; s++) {
+                    int si = acquireFrame(&raw, &bytes, &ts, 2000);
+                    if (si >= 0) releaseFrame(si);
+                }
+                std::vector<uint8_t> rawUnder;
+                int idxU = acquireFrame(&raw, &bytes, &ts, 3000);
+                if (idxU >= 0 && raw && bytes >= expectedBytes) {
+                    rawUnder.assign(raw, raw + expectedBytes);
+                }
+                if (idxU >= 0) releaseFrame(idxU);
+
+                // Frame 2: EV +1.5 (shadow lift, ~2.5x exposure)
+                float overEvTarget = baseEv * 2.5f;
+                int overExp = std::clamp(static_cast<int>(static_cast<float>(baseExp) * 2.5f + 0.5f), 4, mMaxExposure);
+                float remOverAg = overEvTarget / std::max(1.0f, static_cast<float>(overExp));
+                float overAg = std::clamp(remOverAg, 1.0f, 8.0f);
+                float overDg = std::clamp(remOverAg / overAg, 1.0f, 2.5f);
+                mExposure = overExp;
+                mGain = std::clamp(static_cast<int>(512.0f - 512.0f / overAg + 0.5f), 0, 448);
+                mDigitalGain = std::clamp(static_cast<int>(overDg * 256.0f + 0.5f), 256, 640);
+                const float actualOverAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(mGain));
+                const float ratioOver = std::max(1.0f, (static_cast<float>(mExposure) * actualOverAg * (mDigitalGain / 256.0f)) / std::max(1.0f, baseEv));
+                applyExposureAndGain();
+                for (int s = 0; s < 2; s++) {
+                    int si = acquireFrame(&raw, &bytes, &ts, 2000);
+                    if (si >= 0) releaseFrame(si);
+                }
+                std::vector<uint8_t> rawOver;
+                int idxO = acquireFrame(&raw, &bytes, &ts, 3000);
+                if (idxO >= 0 && raw && bytes >= expectedBytes) {
+                    rawOver.assign(raw, raw + expectedBytes);
+                }
+                if (idxO >= 0) releaseFrame(idxO);
+
+                if (!rawUnder.empty() && !rawOver.empty()) {
+                    std::vector<uint8_t> refP(kPatchW * kPatchH), uP(kPatchW * kPatchH), oP(kPatchW * kPatchH);
+                    extractNormPatch(outRaw.data(), 1.0f, refP.data());
+                    extractNormPatch(rawUnder.data(), ratioUnder, uP.data());
+                    extractNormPatch(rawOver.data(), 1.0f / ratioOver, oP.data());
+                    int dxU = 0, dyU = 0, dxO = 0, dyO = 0;
+                    alignPatch(refP.data(), uP.data(), dxU, dyU);
+                    alignPatch(refP.data(), oP.data(), dxO, dyO);
+
+                    const float invRatioOver = 1.0f / ratioOver;
+                    std::atomic<uint64_t> hlCount{0}, shCount{0};
+                    parallelForRows(kFullH, [&](int y0, int y1) {
+                        std::vector<uint16_t> r0(kFullW), rU(kFullW), rO(kFullW), rOut(kFullW);
+                        uint64_t lHl = 0, lSh = 0;
+                        for (int y = y0; y < y1; y++) {
+                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW, r0.data());
+                            const int syU = std::clamp(y + dyU, 0, kFullH - 1);
+                            const int syO = std::clamp(y + dyO, 0, kFullH - 1);
+                            unpackRaw12Row(rawUnder.data() + static_cast<size_t>(syU) * bpl, kFullW, rU.data());
+                            unpackRaw12Row(rawOver.data() + static_cast<size_t>(syO) * bpl, kFullW, rO.data());
+                            for (int x = 0; x < kFullW; x++) {
+                                const int p0 = r0[x];
+                                const float v0 = std::max(0.0f, static_cast<float>(p0 - 256));
+                                float fused = v0;
+                                if (p0 >= 3100) {
+                                    const int sxU = std::clamp(x + dxU, 0, kFullW - 1);
+                                    const float vu = std::max(0.0f, static_cast<float>(rU[sxU] - 256)) * ratioUnder;
+                                    const float t = std::clamp((static_cast<float>(p0) - 3100.0f) / 700.0f, 0.0f, 1.0f);
+                                    float ext = v0 * (1.0f - t) + vu * t;
+                                    // Smooth highlight rolloff above 3000 linear into [3000..3839]
+                                    if (ext > 3000.0f) {
+                                        float over = ext - 3000.0f;
+                                        ext = 3000.0f + (839.0f * over) / (over + 839.0f);
+                                    }
+                                    fused = ext;
+                                    lHl++;
+                                } else if (p0 <= 1150) {
+                                    const int sxO = std::clamp(x + dxO, 0, kFullW - 1);
+                                    const int pO = rO[sxO];
+                                    if (pO < 3650) {
+                                        const float vo = std::max(0.0f, static_cast<float>(pO - 256)) * invRatioOver;
+                                        const float thr = std::max(96.0f, v0 * 0.35f);
+                                        if (std::fabs(vo - v0) <= thr) {
+                                            const float wO = std::clamp((1150.0f - static_cast<float>(p0)) / 650.0f, 0.0f, 0.72f);
+                                            fused = v0 * (1.0f - wO) + vo * wO;
+                                            lSh++;
+                                        }
+                                    }
+                                }
+                                rOut[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(fused + 256.5f), 0, 4095));
+                            }
+                            packRaw12Row(rOut.data(), kFullW, outRaw.data() + static_cast<size_t>(y) * bpl);
+                        }
+                        hlCount.fetch_add(lHl, std::memory_order_relaxed);
+                        shCount.fetch_add(lSh, std::memory_order_relaxed);
+                    });
+                    const int64_t hdrMs = (bootTimeNs() - tHdr0) / 1000000LL;
+                    const double tot = static_cast<double>(kFullW) * kFullH;
+                    LOG(INFO) << "captured native 20 MP RAW12P hdr3f (hdrMs=" << hdrMs
+                              << ", ratios=" << ratioUnder << "/" << ratioOver
+                              << ", align=(" << dxU << "," << dyU << ")(" << dxO << "," << dyO
+                              << "), hl=" << static_cast<int>(100.0 * hlCount / tot)
+                              << "%, sh=" << static_cast<int>(100.0 * shCount / tot)
+                              << "%, exp=" << baseExp << ", iso=" << mStillIso
+                              << ", af=" << mFocusDac << ", cct=" << static_cast<int>(mCct) << "K)";
+                } else {
+                    LOG(WARNING) << "HDR+ bracket incomplete; returning base EV0 20 MP frame";
+                }
+                ok = true;
+            } else if (idx0 >= 0) {
+                releaseFrame(idx0);
+            }
+        } else if (mStillIso >= 800) {
             // Multi-frame NEON night stacking (4x 20 MP RAW12P frames with handheld Bayer-aligned
             // (dx, dy) registration in [-16, +16] px + per-pixel motion guard).
             constexpr int kNightFrames = 4;

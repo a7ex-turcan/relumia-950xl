@@ -38,7 +38,7 @@ diff -urN a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
 diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 --- a/sound/soc/qcom/qdsp6/q6voice.c	1970-01-01 00:00:00.000000000 +0000
 +++ b/sound/soc/qcom/qdsp6/q6voice.c	2026-12-25 16:57:30.897622824 +0000
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,749 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm Q6Voice Core Voice Driver (CVD) for MSM8994 (Lumia 950 XL, #18).
@@ -142,6 +142,7 @@ diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 +	struct q6voice_svc *cvp;
 +
 +	bool active;
++	unsigned int open_substreams;
 +	u16 mvm_handle;
 +	u16 cvs_handle;
 +	u16 cvp_handle;
@@ -419,6 +420,14 @@ diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 +
 +/* --- ASoC FE DAI & DAPM/Mixer Controls --- */
 +
++static int q6voice_dai_startup(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
++{
++	mutex_lock(&g_voice.lock);
++	g_voice.open_substreams++;
++	mutex_unlock(&g_voice.lock);
++	return 0;
++}
++
 +static int q6voice_dai_prepare(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 +{
 +	int ret;
@@ -433,12 +442,15 @@ diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 +static void q6voice_dai_shutdown(struct snd_pcm_substream *substream, struct snd_soc_dai *dai)
 +{
 +	mutex_lock(&g_voice.lock);
-+	if (g_voice.active)
++	if (g_voice.open_substreams > 0)
++		g_voice.open_substreams--;
++	if (g_voice.open_substreams == 0 && g_voice.active)
 +		q6voice_stop_locked(&g_voice);
 +	mutex_unlock(&g_voice.lock);
 +}
 +
 +static const struct snd_soc_dai_ops q6voice_dai_ops = {
++	.startup = q6voice_dai_startup,
 +	.prepare = q6voice_dai_prepare,
 +	.shutdown = q6voice_dai_shutdown,
 +};
