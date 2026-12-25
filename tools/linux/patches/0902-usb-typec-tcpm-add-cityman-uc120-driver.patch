@@ -1,0 +1,528 @@
+From: relumia-950xl
+Subject: [PATCH 0902] usb: typec: tcpm: add sink-only Lumia 950 XL UC120 SPI driver
+
+Adds a strictly sink-only SPI Type-C Port Controller Manager driver for the
+Lattice iCE5LP2K ("UC120") USB-C PD PHY on BLSP2 SPI4 (TLMM 53..56, INT#
+TLMM 95). Exposes a read-only sysfs status attribute (reg05 alive, reg07
+orientation) and optional TCPM port registration without ever touching VBUS
+sourcing (BOOST1_B / PMI8994 GPIO 5).
+---
+
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -89,4 +89,12 @@
+ 	  This driver enables Type-C role switching, orientation, Alternate
+ 	  mode and Power Delivery support both for VBUS and VCONN.
+ 
++config TYPEC_UC120
++	tristate "Microsoft Lumia 950 XL Lattice UC120 sink-only SPI USB-C PD driver"
++	depends on SPI
++	help
++	  Sink-only SPI Type-C Port Controller Manager driver for the Lattice
++	  iCE5LP2K ("UC120") USB-C PD PHY on the Microsoft Lumia 950 XL (cityman).
++	  Strictly sink-only: never enables VBUS sourcing or VCONN.
++
+ endif # TYPEC_TCPM
+diff --git a/drivers/usb/typec/tcpm/Makefile b/drivers/usb/typec/tcpm/Makefile
+--- a/drivers/usb/typec/tcpm/Makefile
++++ b/drivers/usb/typec/tcpm/Makefile
+@@ -10,3 +10,4 @@
+ obj-$(CONFIG_TYPEC_TCPCI_MAXIM)		+= tcpci_maxim.o
+ tcpci_maxim-y				+= tcpci_maxim_core.o maxim_contaminant.o
+ obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom/
++obj-$(CONFIG_TYPEC_UC120)		+= tcpci_cityman_uc120.o
+diff --git a/drivers/usb/typec/tcpm/tcpci_cityman_uc120.c b/drivers/usb/typec/tcpm/tcpci_cityman_uc120.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/typec/tcpm/tcpci_cityman_uc120.c
+@@ -0,0 +1,489 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Sink-only USB Type-C / PD controller driver for the Lattice iCE5LP2K
++ * ("UC120") USB-C PD PHY on Microsoft Lumia 950 XL (cityman, BLSP2 SPI4).
++ *
++ * Protocol derived from W10M ice5lp_2k.sys disassembly and verified live on
++ * Lumia 950 XL silicon (25 Dec 2026: reg03=0xFC, reg04=0x03, reg05=0x40 VBUS,
++ * reg07=0x72 CC2+Rp3A, reg0a=0x85):
++ *   - SPI Mode 0, <= 4.5 MHz, 8-bit command byte = (reg << 3) | is_write
++ *   - SPI Read: full-duplex transfer of len + 2 bytes; discard rx[0..1],
++ *     register payload starts at rx[2] (auto-incrementing per byte).
++ *   - Reg 0x00: PD_TX_CTRL (write length 1..30 to TX, 0x20 for Hard Reset)
++ *   - Reg 0x01: PD_STATUS_LEN (bits [7:5] status, bits [4:0] RX byte count)
++ *   - Reg 0x02: IRQ_STATUS (W1C 0xFF: bit 0 TX done, bit 1 RX, bits [5:2] CC)
++ *   - Reg 0x03: IRQ_MASK
++ *   - Reg 0x04: MAIN_CTRL (bit 0 IRQ en, bit 1 CC toggle, bit 2 core en)
++ *   - Reg 0x05: ROLE_PD_CTRL (bit 0 PD RX en, bit 2 data role, bit 5 power
++ *               role, bit 6 VBUS present)
++ *   - Reg 0x07: CC_STATUS (bit 6 orientation 0=CC1/1=CC2, bits [5:4] Rp level)
++ *   - Reg 0x10 / 0x11: PD_TX_FIFO / PD_RX_FIFO
++ *
++ * HARD SAFETY GUARANTEE: Strictly sink-only. Never enables VBUS sourcing,
++ * never drives VCONN, and never touches PMI8994 BOOST1_B or GPIO 5.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/spi/spi.h>
++#include <linux/usb/pd.h>
++#include <linux/usb/tcpm.h>
++#include <linux/usb/typec.h>
++
++#define UC120_REG_PD_TX_CTRL		0x00
++#define UC120_REG_PD_STATUS_LEN		0x01
++#define UC120_REG_IRQ_STATUS		0x02
++#define UC120_REG_IRQ_MASK		0x03
++#define UC120_REG_MAIN_CTRL		0x04
++#define UC120_REG_ROLE_PD_CTRL		0x05
++#define UC120_REG_CC_STATUS		0x07
++#define UC120_REG_CHIP_SIG		0x0a
++#define UC120_REG_PD_TX_FIFO		0x10
++#define UC120_REG_PD_RX_FIFO		0x11
++
++#define UC120_ROLE_PD_RX_EN		BIT(0)
++#define UC120_ROLE_DATA_DFP		BIT(2)
++#define UC120_ROLE_PWR_SRC		BIT(5)
++#define UC120_ROLE_VBUS_PRESENT		BIT(6)
++
++#define UC120_CC_ORIENT_BIT		BIT(6)
++#define UC120_CC_RP_MASK		0x30
++#define UC120_CC_RP_SHIFT		4
++
++#define UC120_IRQ_PD_TX_DONE		BIT(0)
++#define UC120_IRQ_PD_RX			BIT(1)
++#define UC120_IRQ_CC_EVENT_MASK		0x3c
++
++struct cityman_uc120 {
++	struct spi_device *spi;
++	struct clk *xtal_clk;
++	struct mutex lock;
++	struct tcpc_dev tcpc;
++	struct tcpm_port *tcpm;
++	bool pd_rx_enabled;
++};
++
++static inline struct cityman_uc120 *tcpc_to_uc120(struct tcpc_dev *tcpc)
++{
++	return container_of(tcpc, struct cityman_uc120, tcpc);
++}
++
++static int uc120_spi_read(struct cityman_uc120 *uc, u8 reg, u8 *buf, size_t len)
++{
++	u8 tx[40] = { 0 };
++	u8 rx[40] = { 0 };
++	struct spi_transfer xfer = {
++		.tx_buf = tx,
++		.rx_buf = rx,
++		.len = len + 2,
++	};
++	int ret;
++
++	if (len + 2 > sizeof(tx))
++		return -EINVAL;
++
++	tx[0] = (reg << 3) & 0xf8; /* bit 0 = 0 (read) */
++	ret = spi_sync_transfer(uc->spi, &xfer, 1);
++	if (ret)
++		return ret;
++
++	/* Discard rx[0] (cmd cycle) and rx[1] (1 turnaround byte) */
++	memcpy(buf, rx + 2, len);
++	return 0;
++}
++
++static int uc120_spi_write(struct cityman_uc120 *uc, u8 reg, const u8 *buf, size_t len)
++{
++	u8 tx[40];
++	struct spi_transfer xfer = {
++		.tx_buf = tx,
++		.len = len + 1,
++	};
++
++	if (len + 1 > sizeof(tx))
++		return -EINVAL;
++
++	tx[0] = ((reg << 3) & 0xf8) | 0x01; /* bit 0 = 1 (write) */
++	if (len)
++		memcpy(tx + 1, buf, len);
++	return spi_sync_transfer(uc->spi, &xfer, 1);
++}
++
++static int uc120_tcpc_init(struct tcpc_dev *tcpc)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	u8 sig = 0;
++	int ret;
++
++	mutex_lock(&uc->lock);
++	ret = uc120_spi_read(uc, UC120_REG_CHIP_SIG, &sig, 1);
++	mutex_unlock(&uc->lock);
++	if (ret)
++		return ret;
++
++	return (sig != 0x00 && sig != 0xff) ? 0 : -ENODEV;
++}
++
++static int uc120_tcpc_get_vbus(struct tcpc_dev *tcpc)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	u8 r5 = 0;
++
++	mutex_lock(&uc->lock);
++	uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	mutex_unlock(&uc->lock);
++	return !!(r5 & UC120_ROLE_VBUS_PRESENT);
++}
++
++static int uc120_tcpc_set_cc(struct tcpc_dev *tcpc, enum typec_cc_status cc)
++{
++	/* Sink-only: reject Rp source advertisement */
++	if (cc == TYPEC_CC_RP_DEF || cc == TYPEC_CC_RP_1_5 || cc == TYPEC_CC_RP_3_0)
++		return -EOPNOTSUPP;
++	return 0;
++}
++
++static int uc120_tcpc_get_cc(struct tcpc_dev *tcpc,
++			     enum typec_cc_status *cc1,
++			     enum typec_cc_status *cc2)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	enum typec_cc_status rp;
++	u8 reg7 = 0;
++	int ret;
++
++	mutex_lock(&uc->lock);
++	ret = uc120_spi_read(uc, UC120_REG_CC_STATUS, &reg7, 1);
++	mutex_unlock(&uc->lock);
++	if (ret)
++		return ret;
++
++	switch ((reg7 & UC120_CC_RP_MASK) >> UC120_CC_RP_SHIFT) {
++	case 1:
++		rp = TYPEC_CC_RP_DEF;
++		break;
++	case 2:
++		rp = TYPEC_CC_RP_1_5;
++		break;
++	case 3:
++		rp = TYPEC_CC_RP_3_0;
++		break;
++	default:
++		rp = TYPEC_CC_OPEN;
++		break;
++	}
++
++	if (reg7 & UC120_CC_ORIENT_BIT) {
++		*cc1 = TYPEC_CC_OPEN;
++		*cc2 = rp;
++	} else {
++		*cc1 = rp;
++		*cc2 = TYPEC_CC_OPEN;
++	}
++	return 0;
++}
++
++static int uc120_tcpc_set_polarity(struct tcpc_dev *tcpc,
++				   enum typec_cc_polarity polarity)
++{
++	return 0;
++}
++
++static int uc120_tcpc_set_vconn(struct tcpc_dev *tcpc, bool on)
++{
++	return on ? -EOPNOTSUPP : 0;
++}
++
++static int uc120_tcpc_set_vbus(struct tcpc_dev *tcpc, bool on, bool charge)
++{
++	/* Hard safety gate: NEVER source VBUS on Lumia 950 XL */
++	if (on)
++		return -EOPNOTSUPP;
++	return 0;
++}
++
++static int uc120_tcpc_set_pd_rx(struct tcpc_dev *tcpc, bool on)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	u8 r5 = 0;
++	int ret;
++
++	mutex_lock(&uc->lock);
++	uc->pd_rx_enabled = on;
++	ret = uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	if (!ret) {
++		if (on)
++			r5 |= UC120_ROLE_PD_RX_EN;
++		else
++			r5 &= ~UC120_ROLE_PD_RX_EN;
++		ret = uc120_spi_write(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	}
++	mutex_unlock(&uc->lock);
++	return ret;
++}
++
++static int uc120_tcpc_set_roles(struct tcpc_dev *tcpc, bool attached,
++				enum typec_role role,
++				enum typec_data_role data)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	u8 r5 = 0;
++	int ret;
++
++	mutex_lock(&uc->lock);
++	ret = uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	if (!ret) {
++		if (data == TYPEC_HOST)
++			r5 |= UC120_ROLE_DATA_DFP;
++		else
++			r5 &= ~UC120_ROLE_DATA_DFP;
++		/* Sink-only: never advertise source power role */
++		r5 &= ~UC120_ROLE_PWR_SRC;
++		ret = uc120_spi_write(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	}
++	mutex_unlock(&uc->lock);
++	return ret;
++}
++
++static int uc120_tcpc_pd_transmit(struct tcpc_dev *tcpc,
++				  enum tcpm_transmit_type type,
++				  const struct pd_message *msg,
++				  unsigned int negotiated_rev)
++{
++	struct cityman_uc120 *uc = tcpc_to_uc120(tcpc);
++	u8 frame[30];
++	u8 ctrl;
++	size_t nbytes;
++	int ret;
++
++	if (type == TCPC_TX_HARD_RESET) {
++		ctrl = 0x20;
++		mutex_lock(&uc->lock);
++		ret = uc120_spi_write(uc, UC120_REG_PD_TX_CTRL, &ctrl, 1);
++		mutex_unlock(&uc->lock);
++		if (!ret)
++			tcpm_pd_transmit_complete(uc->tcpm, TCPC_TX_SUCCESS);
++		return ret;
++	}
++
++	if (!msg)
++		return -EINVAL;
++
++	nbytes = 2 + pd_header_cnt_le(msg->header) * 4;
++	if (nbytes > sizeof(frame))
++		return -EINVAL;
++
++	memcpy(frame, &msg->header, 2);
++	if (nbytes > 2)
++		memcpy(frame + 2, msg->payload, nbytes - 2);
++
++	ctrl = (u8)nbytes;
++	mutex_lock(&uc->lock);
++	ret = uc120_spi_write(uc, UC120_REG_PD_TX_FIFO, frame, nbytes);
++	if (!ret)
++		ret = uc120_spi_write(uc, UC120_REG_PD_TX_CTRL, &ctrl, 1);
++	mutex_unlock(&uc->lock);
++	return ret;
++}
++
++static irqreturn_t uc120_irq_handler(int irq, void *data)
++{
++	struct cityman_uc120 *uc = data;
++	u8 st = 0, pd_st = 0;
++	u8 w1c = 0xff;
++
++	mutex_lock(&uc->lock);
++	uc120_spi_read(uc, UC120_REG_IRQ_STATUS, &st, 1);
++	if (st)
++		uc120_spi_write(uc, UC120_REG_IRQ_STATUS, &w1c, 1);
++
++	if ((st & UC120_IRQ_PD_RX) && uc->tcpm) {
++		uc120_spi_read(uc, UC120_REG_PD_STATUS_LEN, &pd_st, 1);
++		if (((pd_st >> 5) & 0x07) == 5) {
++			mutex_unlock(&uc->lock);
++			tcpm_pd_hard_reset(uc->tcpm);
++			mutex_lock(&uc->lock);
++		} else {
++			u8 cnt = pd_st & 0x1f;
++			u8 buf[30] = { 0 };
++
++			if (cnt >= 2 && cnt <= sizeof(buf) &&
++			    !uc120_spi_read(uc, UC120_REG_PD_RX_FIFO, buf, cnt)) {
++				struct pd_message msg;
++
++				memset(&msg, 0, sizeof(msg));
++				memcpy(&msg.header, buf, 2);
++				if (cnt > 2)
++					memcpy(msg.payload, buf + 2, cnt - 2);
++				mutex_unlock(&uc->lock);
++				tcpm_pd_receive(uc->tcpm, &msg, TCPC_TX_SOP);
++				mutex_lock(&uc->lock);
++			}
++		}
++	}
++	mutex_unlock(&uc->lock);
++
++	if (!uc->tcpm)
++		return IRQ_HANDLED;
++
++	if (st & UC120_IRQ_PD_TX_DONE) {
++		mutex_lock(&uc->lock);
++		uc120_spi_read(uc, UC120_REG_PD_STATUS_LEN, &pd_st, 1);
++		mutex_unlock(&uc->lock);
++		switch ((pd_st >> 5) & 0x07) {
++		case 0:
++			tcpm_pd_transmit_complete(uc->tcpm, TCPC_TX_SUCCESS);
++			break;
++		case 6:
++		case 7:
++			tcpm_pd_transmit_complete(uc->tcpm, TCPC_TX_DISCARDED);
++			break;
++		default:
++			tcpm_pd_transmit_complete(uc->tcpm, TCPC_TX_FAILED);
++			break;
++		}
++	}
++
++	if (st & UC120_IRQ_CC_EVENT_MASK)
++		tcpm_cc_change(uc->tcpm);
++
++	return IRQ_HANDLED;
++}
++
++static ssize_t status_show(struct device *dev, struct device_attribute *attr,
++			   char *buf)
++{
++	struct cityman_uc120 *uc = dev_get_drvdata(dev);
++	u8 r2 = 0, r5 = 0, r7 = 0, r10 = 0;
++	int ret;
++
++	mutex_lock(&uc->lock);
++	ret = uc120_spi_read(uc, UC120_REG_IRQ_STATUS, &r2, 1);
++	if (!ret)
++		ret = uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	if (!ret)
++		ret = uc120_spi_read(uc, UC120_REG_CC_STATUS, &r7, 1);
++	if (!ret)
++		ret = uc120_spi_read(uc, UC120_REG_CHIP_SIG, &r10, 1);
++	mutex_unlock(&uc->lock);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "reg02=0x%02x reg05=0x%02x(vbus=%d) reg07=0x%02x(orient=%s,rp=%u) sig=0x%02x\n",
++			  r2, r5, !!(r5 & UC120_ROLE_VBUS_PRESENT),
++			  r7, (r7 & UC120_CC_ORIENT_BIT) ? "CC2" : "CC1",
++			  (r7 & UC120_CC_RP_MASK) >> UC120_CC_RP_SHIFT, r10);
++}
++static DEVICE_ATTR_RO(status);
++
++static struct attribute *uc120_attrs[] = {
++	&dev_attr_status.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(uc120);
++
++static int uc120_probe(struct spi_device *spi)
++{
++	struct device *dev = &spi->dev;
++	struct cityman_uc120 *uc;
++	u8 r5 = 0, r7 = 0, sig = 0;
++	int ret;
++
++	spi->mode = SPI_MODE_0;
++	spi->bits_per_word = 8;
++	if (!spi->max_speed_hz || spi->max_speed_hz > 4500000)
++		spi->max_speed_hz = 4500000;
++	ret = spi_setup(spi);
++	if (ret)
++		return ret;
++
++	uc = devm_kzalloc(dev, sizeof(*uc), GFP_KERNEL);
++	if (!uc)
++		return -ENOMEM;
++
++	uc->spi = spi;
++	mutex_init(&uc->lock);
++	spi_set_drvdata(spi, uc);
++
++	uc->xtal_clk = devm_clk_get_optional_enabled(dev, "xtal");
++	if (IS_ERR(uc->xtal_clk))
++		return dev_err_probe(dev, PTR_ERR(uc->xtal_clk), "xtal clock\n");
++
++	ret = uc120_spi_read(uc, UC120_REG_ROLE_PD_CTRL, &r5, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "UC120 SPI read reg05 failed\n");
++	uc120_spi_read(uc, UC120_REG_CC_STATUS, &r7, 1);
++	uc120_spi_read(uc, UC120_REG_CHIP_SIG, &sig, 1);
++
++	dev_info(dev, "Lumia 950 XL UC120 probed: reg05=0x%02x (vbus=%d) reg07=0x%02x (%s, rp=%u) sig=0x%02x\n",
++		 r5, !!(r5 & UC120_ROLE_VBUS_PRESENT),
++		 r7, (r7 & UC120_CC_ORIENT_BIT) ? "CC2" : "CC1",
++		 (r7 & UC120_CC_RP_MASK) >> UC120_CC_RP_SHIFT, sig);
++
++	uc->tcpc.fwnode = device_get_named_child_node(dev, "connector");
++	if (uc->tcpc.fwnode) {
++		uc->tcpc.init = uc120_tcpc_init;
++		uc->tcpc.get_vbus = uc120_tcpc_get_vbus;
++		uc->tcpc.set_cc = uc120_tcpc_set_cc;
++		uc->tcpc.get_cc = uc120_tcpc_get_cc;
++		uc->tcpc.set_polarity = uc120_tcpc_set_polarity;
++		uc->tcpc.set_vconn = uc120_tcpc_set_vconn;
++		uc->tcpc.set_vbus = uc120_tcpc_set_vbus;
++		uc->tcpc.set_pd_rx = uc120_tcpc_set_pd_rx;
++		uc->tcpc.set_roles = uc120_tcpc_set_roles;
++		uc->tcpc.pd_transmit = uc120_tcpc_pd_transmit;
++
++		uc->tcpm = tcpm_register_port(dev, &uc->tcpc);
++		if (IS_ERR(uc->tcpm)) {
++			fwnode_handle_put(uc->tcpc.fwnode);
++			return dev_err_probe(dev, PTR_ERR(uc->tcpm),
++					     "failed to register TCPM port\n");
++		}
++	}
++
++	if (spi->irq > 0) {
++		ret = devm_request_threaded_irq(dev, spi->irq, NULL,
++						uc120_irq_handler,
++						IRQF_TRIGGER_LOW | IRQF_ONESHOT,
++						"uc120-irq", uc);
++		if (ret)
++			dev_warn(dev, "failed to request UC120 IRQ %d: %d\n",
++				 spi->irq, ret);
++	}
++
++	return 0;
++}
++
++static void uc120_remove(struct spi_device *spi)
++{
++	struct cityman_uc120 *uc = spi_get_drvdata(spi);
++
++	if (uc->tcpm) {
++		tcpm_unregister_port(uc->tcpm);
++		fwnode_handle_put(uc->tcpc.fwnode);
++	}
++}
++
++static const struct of_device_id uc120_of_match[] = {
++	{ .compatible = "microsoft,cityman-uc120" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, uc120_of_match);
++
++static struct spi_driver uc120_driver = {
++	.driver = {
++		.name = "cityman-uc120",
++		.of_match_table = uc120_of_match,
++		.dev_groups = uc120_groups,
++	},
++	.probe = uc120_probe,
++	.remove = uc120_remove,
++};
++module_spi_driver(uc120_driver);
++
++MODULE_DESCRIPTION("Microsoft Lumia 950 XL Lattice UC120 sink-only USB-C PD TCPM driver");
++MODULE_LICENSE("GPL");

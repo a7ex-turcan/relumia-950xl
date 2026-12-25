@@ -1886,8 +1886,12 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
         }
 
         if (mStillIso >= 800) {
-            // Multi-frame NEON night stacking (4x 20 MP RAW12P frames with per-pixel motion guard).
+            // Multi-frame NEON night stacking (4x 20 MP RAW12P frames with handheld Bayer-aligned
+            // (dx, dy) registration in [-16, +16] px + per-pixel motion guard).
             constexpr int kNightFrames = 4;
+            constexpr int kPatchW = 256;
+            constexpr int kPatchH = 192;
+            constexpr int kMaxQShift = 8;  // +/- 8 Bayer quads = +/- 16 full-res pixels
             const size_t totalPx = static_cast<size_t>(kFullW) * kFullH;
             const int bpl = (kFullW * 3) / 2;
             const int64_t tStack0 = bootTimeNs();
@@ -1896,6 +1900,91 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
             std::vector<uint16_t> accum;
             std::vector<uint8_t> counts;
             uint64_t acceptedTotal = 0;
+            std::vector<uint8_t> refPatch(kPatchW * kPatchH);
+            std::vector<uint8_t> curPatch(kPatchW * kPatchH);
+            int shiftDx[kNightFrames] = {0};
+            int shiftDy[kNightFrames] = {0};
+
+            auto extractGreenPatch = [&](const uint8_t* rawBuf, uint8_t* dstPatch) {
+                const int cx = ((kFullW / 2) - kPatchW) & ~1;
+                const int cy = ((kFullH / 2) - kPatchH) & ~1;
+                for (int iy = 0; iy < kPatchH; iy++) {
+                    const uint8_t* row = rawBuf + static_cast<size_t>(cy + iy * 2) * bpl;
+                    uint8_t* out = dstPatch + static_cast<size_t>(iy) * kPatchW;
+                    for (int ix = 0; ix < kPatchW; ix++) {
+                        // Odd x in even RGGB row is G1; in RAW12P (2 px per 3 bytes),
+                        // pixel 2*k+1's top 8 MSBs sit at byte 3*k + 1.
+                        const int gx = cx + ix * 2;
+                        out[ix] = row[(gx >> 1) * 3 + 1];
+                    }
+                }
+            };
+
+            auto patchSad = [&](const uint8_t* a, const uint8_t* b, int qx, int qy) -> uint64_t {
+                uint64_t sad = 0;
+                constexpr int kWinW = kPatchW - 2 * kMaxQShift;  // 240 (multiple of 16)
+                constexpr int kWinH = kPatchH - 2 * kMaxQShift;  // 176
+                for (int y = kMaxQShift; y < kMaxQShift + kWinH; y++) {
+                    const uint8_t* ra = a + static_cast<size_t>(y) * kPatchW + kMaxQShift;
+                    const uint8_t* rb =
+                            b + static_cast<size_t>(y + qy) * kPatchW + (kMaxQShift + qx);
+                    int x = 0;
+#if defined(__aarch64__)
+                    uint32x4_t vRow = vdupq_n_u32(0);
+                    for (; x + 16 <= kWinW; x += 16) {
+                        uint8x16_t d = vabdq_u8(vld1q_u8(ra + x), vld1q_u8(rb + x));
+                        vRow = vpadalq_u16(vRow, vpaddlq_u8(d));
+                    }
+                    sad += vaddvq_u32(vRow);
+#endif
+                    for (; x < kWinW; x++) {
+                        sad += static_cast<uint64_t>(std::abs(int(ra[x]) - int(rb[x])));
+                    }
+                }
+                return sad;
+            };
+
+            auto estimateShift = [&](const uint8_t* refP, const uint8_t* curP, int& outDx,
+                                     int& outDy) {
+                uint64_t bestSad = patchSad(refP, curP, 0, 0);
+                int bestQx = 0, bestQy = 0;
+                // Coarse search (step 2 quads = 4 px)
+                for (int qy = -kMaxQShift; qy <= kMaxQShift; qy += 2) {
+                    for (int qx = -kMaxQShift; qx <= kMaxQShift; qx += 2) {
+                        if (qx == 0 && qy == 0) continue;
+                        uint64_t s = patchSad(refP, curP, qx, qy);
+                        if (s < bestSad) {
+                            bestSad = s;
+                            bestQx = qx;
+                            bestQy = qy;
+                        }
+                    }
+                }
+                // Fine search (+/- 1 quad = +/- 2 px around coarse best)
+                const int cx0 = std::max(-kMaxQShift, bestQx - 1);
+                const int cx1 = std::min(kMaxQShift, bestQx + 1);
+                const int cy0 = std::max(-kMaxQShift, bestQy - 1);
+                const int cy1 = std::min(kMaxQShift, bestQy + 1);
+                for (int qy = cy0; qy <= cy1; qy++) {
+                    for (int qx = cx0; qx <= cx1; qx++) {
+                        uint64_t s = patchSad(refP, curP, qx, qy);
+                        if (s < bestSad) {
+                            bestSad = s;
+                            bestQx = qx;
+                            bestQy = qy;
+                        }
+                    }
+                }
+                // Require at least 2% SAD improvement over (0,0) before applying a shift
+                // so tripod/static shots stay strictly at (0,0) with zero false jitter.
+                const uint64_t zeroSad = patchSad(refP, curP, 0, 0);
+                if (bestSad * 100ULL >= zeroSad * 98ULL) {
+                    bestQx = 0;
+                    bestQy = 0;
+                }
+                outDx = bestQx * 2;
+                outDy = bestQy * 2;
+            };
 
             for (int f = 0; f < kNightFrames; f++) {
                 int idx = acquireFrame(&raw, &bytes, &ts, 3000);
@@ -1905,6 +1994,7 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
                 }
                 if (f == 0) {
                     outRaw.assign(raw, raw + expectedBytes);
+                    extractGreenPatch(outRaw.data(), refPatch.data());
                     std1 = measureRaw12NoiseSigma(outRaw.data(), kFullW, kFullH);
                     accum.resize(totalPx);
                     counts.assign(totalPx, 1);
@@ -1916,28 +2006,38 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
                     });
                     gotFrames = 1;
                 } else {
+                    extractGreenPatch(raw, curPatch.data());
+                    int dx = 0, dy = 0;
+                    estimateShift(refPatch.data(), curPatch.data(), dx, dy);
+                    shiftDx[f] = dx;
+                    shiftDy[f] = dy;
+
+                    const int xStart = std::max(0, -dx);
+                    const int xEnd = std::min(kFullW, kFullW - dx);
                     std::atomic<uint64_t> frameAccepted{0};
                     parallelForRows(kFullH, [&](int y0, int y1) {
                         std::vector<uint16_t> refRow(kFullW);
                         std::vector<uint16_t> curRow(kFullW);
                         uint64_t localAcc = 0;
                         for (int y = y0; y < y1; y++) {
+                            const int sy = y + dy;
+                            if (sy < 0 || sy >= kFullH) continue;
                             const size_t rowOff = static_cast<size_t>(y) * kFullW;
                             unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW,
                                            refRow.data());
-                            unpackRaw12Row(raw + static_cast<size_t>(y) * bpl, kFullW,
+                            unpackRaw12Row(raw + static_cast<size_t>(sy) * bpl, kFullW,
                                            curRow.data());
                             uint16_t* acc = accum.data() + rowOff;
                             uint8_t* cnt = counts.data() + rowOff;
-                            int x = 0;
+                            int x = xStart;
 #if defined(__aarch64__)
                             const uint16x8_t vBaseThr = vdupq_n_u16(96);
                             const uint16x8_t vZero16 = vdupq_n_u16(0);
                             const uint8x8_t vOne8 = vdup_n_u8(1);
                             const uint8x8_t vZero8 = vdup_n_u8(0);
-                            for (; x + 8 <= kFullW; x += 8) {
+                            for (; x + 8 <= xEnd; x += 8) {
                                 uint16x8_t vRef = vld1q_u16(refRow.data() + x);
-                                uint16x8_t vCur = vld1q_u16(curRow.data() + x);
+                                uint16x8_t vCur = vld1q_u16(curRow.data() + x + dx);
                                 uint16x8_t vDiff = vabdq_u16(vCur, vRef);
                                 uint16x8_t vThr = vaddq_u16(vBaseThr, vshrq_n_u16(vRef, 3));
                                 uint16x8_t vMask16 = vcleq_u16(vDiff, vThr);
@@ -1949,9 +2049,9 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
                                 localAcc += static_cast<uint64_t>(vaddlv_u8(vInc));
                             }
 #endif
-                            for (; x < kFullW; x++) {
+                            for (; x < xEnd; x++) {
                                 const int r = refRow[x];
-                                const int c = curRow[x];
+                                const int c = curRow[x + dx];
                                 const int thr = 96 + (r >> 3);
                                 if (std::abs(c - r) <= thr) {
                                     acc[x] = static_cast<uint16_t>(acc[x] + c);
@@ -1996,7 +2096,9 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw) {
                         std::max<double>(1.0, static_cast<double>(totalPx) * (gotFrames - 1));
                 LOG(INFO) << "captured native 20 MP RAW12P nightStack=" << gotFrames
                           << "f (stackMs=" << stackMs << ", accepted=" << static_cast<int>(accPct)
-                          << "%, rawNoiseStd: 1f=" << std1 << " -> " << gotFrames
+                          << "%, align=(" << shiftDx[1] << "," << shiftDy[1] << ")("
+                          << shiftDx[2] << "," << shiftDy[2] << ")(" << shiftDx[3] << ","
+                          << shiftDy[3] << "), rawNoiseStd: 1f=" << std1 << " -> " << gotFrames
                           << "f=" << stdN << ", exp=" << mExposure << ", iso=" << mStillIso
                           << ", af=" << mFocusDac << ", cct=" << static_cast<int>(mCct) << "K)";
                 ok = true;
@@ -2895,7 +2997,9 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
         return;
     }
 
-    // Aspect-fitted / zoomed fast bilinear resize path (1280x720 preview alongside 1080p video, digital zoom).
+    // Aspect-fitted / zoomed ARM64 NEON bilinear resize path (1280x960 / 1280x720 preview
+    // alongside 1080p30 video, digital zoom). Uses NEON 16-wide vertical blend + vqtbl1/vqtbl2
+    // 8-wide horizontal resample so dual-stream 1080p30 video runs at locked 30+ fps.
     int sx0 = std::clamp((activeCrop.x * mPixW) / kFullW, 0, mPixW - 4);
     int sy0 = std::clamp((activeCrop.y * mPixH) / kFullH, 0, mPixH - 4);
     int scW = std::clamp((activeCrop.w * mPixW) / kFullW, 4, mPixW - sx0);
@@ -2917,6 +3021,8 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
         xIdx[x] = static_cast<uint16_t>(std::clamp(x16 >> 4, 0, mPixW - 2));
         wxArr[x] = static_cast<uint8_t>(x16 & 0x0F);
     }
+    const int xMin = xIdx[0];
+    const int xEnd = std::min(mPixW, static_cast<int>(xIdx[dstW - 1]) + 2);
 
     const int dstUvW = dstW / 2;
     const int dstUvH = dstH / 2;
@@ -2927,14 +3033,55 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
         int cx = (offX / 2) + (x * std::max(1, fitW / 2 - 1)) / std::max(1, dstUvW - 1);
         uvXIdx[x] = static_cast<uint16_t>(std::clamp(cx, 0, srcUvW - 1));
     }
+    const int uvMinByte = uvXIdx[0] * 2;
+    const int uvEndByte = std::min(mPixW, static_cast<int>(uvXIdx[dstUvW - 1]) * 2 + 2);
+
+#if defined(__aarch64__)
+    const int nYBlk = dstW / 8;
+    std::vector<uint16_t> yBlkBase(nYBlk);
+    std::vector<uint8_t> yBlkIdx0(static_cast<size_t>(nYBlk) * 8);
+    std::vector<uint8_t> yBlkIdx1(static_cast<size_t>(nYBlk) * 8);
+    std::vector<uint8_t> yBlkWx(static_cast<size_t>(nYBlk) * 8);
+    std::vector<uint8_t> yBlkIwx(static_cast<size_t>(nYBlk) * 8);
+    int yMaxSpan = 0;
+    for (int b = 0; b < nYBlk; b++) {
+        const uint16_t base = xIdx[b * 8];
+        yBlkBase[b] = base;
+        const int span = static_cast<int>(xIdx[b * 8 + 7] + 1 - base) + 1;
+        if (span > yMaxSpan) yMaxSpan = span;
+        for (int k = 0; k < 8; k++) {
+            const uint8_t d = static_cast<uint8_t>(xIdx[b * 8 + k] - base);
+            yBlkIdx0[b * 8 + k] = d;
+            yBlkIdx1[b * 8 + k] = static_cast<uint8_t>(d + 1);
+            yBlkWx[b * 8 + k] = wxArr[b * 8 + k];
+            yBlkIwx[b * 8 + k] = static_cast<uint8_t>(16 - wxArr[b * 8 + k]);
+        }
+    }
+
+    const bool uvSwap = (cStep == 2 && cbBase == crBase + 1);
+    const bool uvFastInterleaved =
+            (cStep == 2 && (crBase == cbBase + 1 || cbBase == crBase + 1));
+    const int nUvBlk = uvFastInterleaved ? (dstUvW / 8) : 0;
+    std::vector<uint16_t> uvBlkBase(nUvBlk);
+    std::vector<uint8_t> uvBlkTbl(static_cast<size_t>(nUvBlk) * 16);
+    int uvMaxSpan = 0;
+    for (int b = 0; b < nUvBlk; b++) {
+        const uint16_t base = static_cast<uint16_t>(uvXIdx[b * 8] * 2);
+        uvBlkBase[b] = base;
+        const int span = static_cast<int>(uvXIdx[b * 8 + 7] * 2 + 1 - base) + 1;
+        if (span > uvMaxSpan) uvMaxSpan = span;
+        for (int k = 0; k < 8; k++) {
+            const uint8_t d = static_cast<uint8_t>(uvXIdx[b * 8 + k] * 2 - base);
+            uvBlkTbl[b * 16 + k * 2 + 0] = uvSwap ? static_cast<uint8_t>(d + 1) : d;
+            uvBlkTbl[b * 16 + k * 2 + 1] = uvSwap ? d : static_cast<uint8_t>(d + 1);
+        }
+    }
+#endif
 
     parallelForRows(dstH, [&](int yStart, int yEnd) {
-        // Stage source rows into L1-resident buffers via vectorized memcpy so reading from
-        // uncached / write-combining zero-copy VIDEO_ENCODER DMABUFs never stalls on scalar loads.
-        std::vector<uint8_t> rowBuf0(mPixW);
-        std::vector<uint8_t> rowBuf1(mPixW);
-        std::vector<uint8_t> uvRowBuf(mPixW);
-        int cachedSy = -100;
+        // L1-resident blended row buffers (+32B tail padding for safe NEON vld1q_u8_x2 gathers).
+        std::vector<uint8_t> vertBuf(static_cast<size_t>(mPixW) + 32);
+        std::vector<uint8_t> uvRowBuf(static_cast<size_t>(mPixW) + 32);
         int cachedCySrc = -100;
 
         for (int y = yStart; y < yEnd; y++) {
@@ -2942,27 +3089,61 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
             const int sy = std::clamp(y16 >> 4, 0, mPixH - 2);
             const int wy = y16 & 0x0F;
             const int iwy = 16 - wy;
-            if (sy != cachedSy) {
-                if (sy == cachedSy + 1) {
-                    rowBuf0.swap(rowBuf1);
-                    memcpy(rowBuf1.data(), srcY + static_cast<size_t>(sy + 1) * srcStride, mPixW);
-                } else {
-                    memcpy(rowBuf0.data(), srcY + static_cast<size_t>(sy) * srcStride, mPixW);
-                    memcpy(rowBuf1.data(), srcY + static_cast<size_t>(sy + 1) * srcStride, mPixW);
-                }
-                cachedSy = sy;
-            }
-            const uint8_t* r0 = rowBuf0.data();
-            const uint8_t* r1 = rowBuf1.data();
-            uint8_t* yOut = yBase + y * yStride;
+            const uint8_t* sRow0 = srcY + static_cast<size_t>(sy) * srcStride;
+            const uint8_t* sRow1 = srcY + static_cast<size_t>(sy + 1) * srcStride;
+            uint8_t* vBuf = vertBuf.data();
 
-            for (int x = 0; x < dstW; x++) {
+            if (wy == 0) {
+                memcpy(vBuf + xMin, sRow0 + xMin, static_cast<size_t>(xEnd - xMin));
+            } else {
+                int sx = xMin;
+#if defined(__aarch64__)
+                const uint8x8_t vWy = vdup_n_u8(static_cast<uint8_t>(wy));
+                const uint8x8_t vIwy = vdup_n_u8(static_cast<uint8_t>(iwy));
+                for (; sx + 16 <= xEnd; sx += 16) {
+                    uint8x16_t a = vld1q_u8(sRow0 + sx);
+                    uint8x16_t b = vld1q_u8(sRow1 + sx);
+                    uint16x8_t lo =
+                            vmlal_u8(vmull_u8(vget_low_u8(a), vIwy), vget_low_u8(b), vWy);
+                    uint16x8_t hi =
+                            vmlal_u8(vmull_u8(vget_high_u8(a), vIwy), vget_high_u8(b), vWy);
+                    vst1q_u8(vBuf + sx, vcombine_u8(vrshrn_n_u16(lo, 4), vrshrn_n_u16(hi, 4)));
+                }
+#endif
+                for (; sx < xEnd; sx++) {
+                    vBuf[sx] = static_cast<uint8_t>((iwy * sRow0[sx] + wy * sRow1[sx] + 8) >> 4);
+                }
+            }
+            const uint8_t padY = vBuf[xEnd - 1];
+            memset(vBuf + xEnd, padY, 32);
+
+            uint8_t* yOut = yBase + static_cast<size_t>(y) * yStride;
+            int x = 0;
+#if defined(__aarch64__)
+            if (yMaxSpan <= 16) {
+                for (int b = 0; b < nYBlk; b++, x += 8) {
+                    uint8x16_t src16 = vld1q_u8(vBuf + yBlkBase[b]);
+                    uint8x8_t p0 = vqtbl1_u8(src16, vld1_u8(yBlkIdx0.data() + b * 8));
+                    uint8x8_t p1 = vqtbl1_u8(src16, vld1_u8(yBlkIdx1.data() + b * 8));
+                    uint16x8_t acc = vmull_u8(p0, vld1_u8(yBlkIwx.data() + b * 8));
+                    acc = vmlal_u8(acc, p1, vld1_u8(yBlkWx.data() + b * 8));
+                    vst1_u8(yOut + x, vrshrn_n_u16(acc, 4));
+                }
+            } else if (yMaxSpan <= 32) {
+                for (int b = 0; b < nYBlk; b++, x += 8) {
+                    uint8x16x2_t src32 = vld1q_u8_x2(vBuf + yBlkBase[b]);
+                    uint8x8_t p0 = vqtbl2_u8(src32, vld1_u8(yBlkIdx0.data() + b * 8));
+                    uint8x8_t p1 = vqtbl2_u8(src32, vld1_u8(yBlkIdx1.data() + b * 8));
+                    uint16x8_t acc = vmull_u8(p0, vld1_u8(yBlkIwx.data() + b * 8));
+                    acc = vmlal_u8(acc, p1, vld1_u8(yBlkWx.data() + b * 8));
+                    vst1_u8(yOut + x, vrshrn_n_u16(acc, 4));
+                }
+            }
+#endif
+            for (; x < dstW; x++) {
                 const int sx = xIdx[x];
                 const int wx = wxArr[x];
-                const int iwx = 16 - wx;
-                int v0 = iwx * r0[sx] + wx * r0[sx + 1];
-                int v1 = iwx * r1[sx] + wx * r1[sx + 1];
-                yOut[x] = static_cast<uint8_t>((iwy * v0 + wy * v1 + 128) >> 8);
+                yOut[x] = static_cast<uint8_t>(((16 - wx) * vBuf[sx] + wx * vBuf[sx + 1] + 8) >> 4);
             }
 
             if ((y & 1) == 0) {
@@ -2971,29 +3152,56 @@ void Imx230Camera::renderNv12ToYCbCr(const uint8_t* nv12, const android_ycbcr& d
                         (offY / 2) + (cyDst * std::max(1, fitH / 2 - 1)) / std::max(1, dstUvH - 1),
                         0, srcUvH - 1);
                 if (cySrc != cachedCySrc) {
-                    memcpy(uvRowBuf.data(), srcUv + static_cast<size_t>(cySrc) * srcStride, mPixW);
+                    memcpy(uvRowBuf.data() + uvMinByte,
+                           srcUv + static_cast<size_t>(cySrc) * srcStride + uvMinByte,
+                           static_cast<size_t>(uvEndByte - uvMinByte));
+                    uvRowBuf[uvEndByte] = uvRowBuf[uvEndByte - 2];
+                    uvRowBuf[uvEndByte + 1] = uvRowBuf[uvEndByte - 1];
+                    for (int p = 2; p < 32; p += 2) {
+                        uvRowBuf[uvEndByte + p] = uvRowBuf[uvEndByte - 2];
+                        uvRowBuf[uvEndByte + p + 1] = uvRowBuf[uvEndByte - 1];
+                    }
                     cachedCySrc = cySrc;
                 }
                 const uint8_t* uvSrcRow = uvRowBuf.data();
-                uint8_t* cbOut = cbBase + cyDst * cStride;
-                uint8_t* crOut = crBase + cyDst * cStride;
-                if (cStep == 2 && crOut == cbOut + 1) {
-                    for (int x = 0; x < dstUvW; x++) {
-                        const int sx = uvXIdx[x] * 2;
-                        cbOut[x * 2] = uvSrcRow[sx];
-                        cbOut[x * 2 + 1] = uvSrcRow[sx + 1];
+                uint8_t* cbOut = cbBase + static_cast<size_t>(cyDst) * cStride;
+                uint8_t* crOut = crBase + static_cast<size_t>(cyDst) * cStride;
+                if (cStep == 2 && (crOut == cbOut + 1 || cbOut == crOut + 1)) {
+                    uint8_t* uvDst = (crOut == cbOut + 1) ? cbOut : crOut;
+                    int ux = 0;
+#if defined(__aarch64__)
+                    if (uvMaxSpan <= 16) {
+                        for (int b = 0; b < nUvBlk; b++, ux += 8) {
+                            uint8x16_t src16 = vld1q_u8(uvSrcRow + uvBlkBase[b]);
+                            uint8x16_t idx16 = vld1q_u8(uvBlkTbl.data() + b * 16);
+                            vst1q_u8(uvDst + ux * 2, vqtbl1q_u8(src16, idx16));
+                        }
+                    } else if (uvMaxSpan <= 32) {
+                        for (int b = 0; b < nUvBlk; b++, ux += 8) {
+                            uint8x16x2_t src32 = vld1q_u8_x2(uvSrcRow + uvBlkBase[b]);
+                            uint8x16_t idx16 = vld1q_u8(uvBlkTbl.data() + b * 16);
+                            vst1q_u8(uvDst + ux * 2, vqtbl2q_u8(src32, idx16));
+                        }
                     }
-                } else if (cStep == 2 && cbOut == crOut + 1) {
-                    for (int x = 0; x < dstUvW; x++) {
-                        const int sx = uvXIdx[x] * 2;
-                        crOut[x * 2] = uvSrcRow[sx + 1];
-                        crOut[x * 2 + 1] = uvSrcRow[sx];
+#endif
+                    if (crOut == cbOut + 1) {
+                        for (; ux < dstUvW; ux++) {
+                            const int sx = uvXIdx[ux] * 2;
+                            uvDst[ux * 2] = uvSrcRow[sx];
+                            uvDst[ux * 2 + 1] = uvSrcRow[sx + 1];
+                        }
+                    } else {
+                        for (; ux < dstUvW; ux++) {
+                            const int sx = uvXIdx[ux] * 2;
+                            uvDst[ux * 2] = uvSrcRow[sx + 1];
+                            uvDst[ux * 2 + 1] = uvSrcRow[sx];
+                        }
                     }
                 } else {
-                    for (int x = 0; x < dstUvW; x++) {
-                        const int sx = uvXIdx[x] * 2;
-                        cbOut[x * cStep] = uvSrcRow[sx];
-                        crOut[x * cStep] = uvSrcRow[sx + 1];
+                    for (int ux = 0; ux < dstUvW; ux++) {
+                        const int sx = uvXIdx[ux] * 2;
+                        cbOut[ux * cStep] = uvSrcRow[sx];
+                        crOut[ux * cStep] = uvSrcRow[sx + 1];
                     }
                 }
             }
@@ -3462,7 +3670,7 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                     };
 
                     if (directX) {
-                        // Fast unzoomed 20 MP path: sx == x in [2..srcW-3], branchless pairs.
+                        // Fast unzoomed 20 MP path: sx == x in [2..srcW-3], ARM64 NEON 16 px/iter.
                         for (int x = 0; x < 2; x++) {
                             const int sx = srcXMap[x];
                             if (isEvenRow) {
@@ -3473,25 +3681,261 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                                 else demosaicRB(sx, false, x, out + x * 3);
                             }
                         }
+                        int x = 2;
+#if defined(__aarch64__)
+                        const int16x8_t v28 = vdupq_n_s16(28);
+                        const int16x8_t v48 = vdupq_n_s16(48);
+                        const int16x8_t vM48 = vdupq_n_s16(-48);
+                        const int16x8_t vZero16 = vdupq_n_s16(0);
+                        const int16x8_t v1023 = vdupq_n_s16(1023);
+                        const int16x8_t v959 = vdupq_n_s16(959);
+                        const int16x8_t vBlk = vdupq_n_s16(kBlackLevel);
+                        const int16x8_t v831 = vdupq_n_s16(831);
+                        const int16x8_t v128 = vdupq_n_s16(128);
+                        const int32x4_t vRG = vdupq_n_s32(rGainQ8);
+                        const int32x4_t vBG = vdupq_n_s32(bGainQ8);
+
+                        auto clean8 = [&](int16x8_t c, int16x8_t a, int16x8_t b, int16x8_t u,
+                                          int16x8_t d) -> int16x8_t {
+                            int16x8_t lo =
+                                    vsubq_s16(vminq_s16(vminq_s16(a, b), vminq_s16(u, d)), v28);
+                            int16x8_t hi =
+                                    vaddq_s16(vmaxq_s16(vmaxq_s16(a, b), vmaxq_s16(u, d)), v28);
+                            return vminq_s16(vmaxq_s16(c, lo), hi);
+                        };
+                        auto clamp10v = [&](int16x8_t v) -> int16x8_t {
+                            return vminq_s16(vmaxq_s16(v, vZero16), v1023);
+                        };
+                        auto clamp48v = [&](int16x8_t v) -> int16x8_t {
+                            return vminq_s16(vmaxq_s16(v, vM48), v48);
+                        };
+                        auto proc8 = [&](int16x8_t rV, int16x8_t gV, int16x8_t bV,
+                                         const int16_t lscArr[8], uint8_t outR[8], uint8_t outG[8],
+                                         uint8_t outB[8]) {
+                            int16x8_t lscV = vld1q_s16(lscArr);
+                            int16x8_t r0v = vmaxq_s16(vsubq_s16(rV, vBlk), vZero16);
+                            int16x8_t g0v = vmaxq_s16(vsubq_s16(gV, vBlk), vZero16);
+                            int16x8_t b0v = vmaxq_s16(vsubq_s16(bV, vBlk), vZero16);
+
+                            int32x4_t rlLo = vshrq_n_s32(
+                                    vmull_s16(vget_low_s16(r0v), vget_low_s16(lscV)), 8);
+                            int32x4_t rlHi = vshrq_n_s32(
+                                    vmull_high_s16(r0v, lscV), 8);
+                            int32x4_t glLo = vshrq_n_s32(
+                                    vmull_s16(vget_low_s16(g0v), vget_low_s16(lscV)), 8);
+                            int32x4_t glHi = vshrq_n_s32(
+                                    vmull_high_s16(g0v, lscV), 8);
+                            int32x4_t blLo = vshrq_n_s32(
+                                    vmull_s16(vget_low_s16(b0v), vget_low_s16(lscV)), 8);
+                            int32x4_t blHi = vshrq_n_s32(
+                                    vmull_high_s16(b0v, lscV), 8);
+
+                            int16x8_t rl = vcombine_s16(vmovn_s32(rlLo), vmovn_s32(rlHi));
+                            int16x8_t gl = vcombine_s16(vmovn_s32(glLo), vmovn_s32(glHi));
+                            int16x8_t bl = vcombine_s16(vmovn_s32(blLo), vmovn_s32(blHi));
+                            int16x8_t maxRaw = vmaxq_s16(rl, vmaxq_s16(gl, bl));
+
+                            int16x8_t rw = vminq_s16(
+                                    vmaxq_s16(vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(rlLo, vRG), 8)),
+                                                           vmovn_s32(vshrq_n_s32(vmulq_s32(rlHi, vRG), 8))),
+                                              vZero16),
+                                    v959);
+                            int16x8_t gw = vminq_s16(vmaxq_s16(gl, vZero16), v959);
+                            int16x8_t bw = vminq_s16(
+                                    vmaxq_s16(vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(blLo, vBG), 8)),
+                                                           vmovn_s32(vshrq_n_s32(vmulq_s32(blHi, vBG), 8))),
+                                              vZero16),
+                                    v959);
+
+                            // Highlight roll-off across 831..959
+                            int16x8_t alpha = vminq_s16(vmaxq_s16(vsubq_s16(maxRaw, v831), vZero16), v128);
+                            if (vmaxvq_s16(alpha) > 0) {
+                                int16x8_t maxWb = vmaxq_s16(rw, vmaxq_s16(gw, bw));
+                                auto blend = [&](int16x8_t ch) -> int16x8_t {
+                                    int16x8_t d = vsubq_s16(maxWb, ch);
+                                    int32x4_t lo = vshrq_n_s32(
+                                            vmull_s16(vget_low_s16(d), vget_low_s16(alpha)), 7);
+                                    int32x4_t hi = vshrq_n_s32(vmull_high_s16(d, alpha), 7);
+                                    return vaddq_s16(ch, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
+                                };
+                                rw = blend(rw);
+                                gw = blend(gw);
+                                bw = blend(bw);
+                            }
+
+                            auto ccmRow = [&](int c0, int c1, int c2) -> int16x8_t {
+                                int32x4_t lo = vmulq_n_s32(vmovl_s16(vget_low_s16(rw)), c0);
+                                lo = vmlaq_n_s32(lo, vmovl_s16(vget_low_s16(gw)), c1);
+                                lo = vmlaq_n_s32(lo, vmovl_s16(vget_low_s16(bw)), c2);
+                                int32x4_t hi = vmulq_n_s32(vmovl_high_s16(rw), c0);
+                                hi = vmlaq_n_s32(hi, vmovl_high_s16(gw), c1);
+                                hi = vmlaq_n_s32(hi, vmovl_high_s16(bw), c2);
+                                return clamp10v(vcombine_s16(vmovn_s32(vshrq_n_s32(lo, 8)),
+                                                             vmovn_s32(vshrq_n_s32(hi, 8))));
+                            };
+                            int16_t crA[8], cgA[8], cbA[8];
+                            vst1q_s16(crA, ccmRow(ccm[0], ccm[1], ccm[2]));
+                            vst1q_s16(cgA, ccmRow(ccm[3], ccm[4], ccm[5]));
+                            vst1q_s16(cbA, ccmRow(ccm[6], ccm[7], ccm[8]));
+                            for (int k = 0; k < 8; k++) {
+                                outR[k] = gammaLut[crA[k]];
+                                outG[k] = gammaLut[cgA[k]];
+                                outB[k] = gammaLut[cbA[k]];
+                            }
+                        };
+
+                        for (; x + 16 <= srcW - 2; x += 16) {
+                            uint16x8x2_t r0C = vld2q_u16(p0 + x);
+                            uint16x8x2_t r0L = vld2q_u16(p0 + x - 2);
+                            uint16x8x2_t r0R = vld2q_u16(p0 + x + 2);
+                            uint16x8x2_t rM1 = vld2q_u16(pM1 + x);
+                            uint16x8x2_t rP1 = vld2q_u16(pP1 + x);
+                            uint16x8x2_t rM1L = vld2q_u16(pM1 + x - 2);
+                            uint16x8x2_t rM1R = vld2q_u16(pM1 + x + 2);
+                            uint16x8x2_t rP1L = vld2q_u16(pP1 + x - 2);
+                            uint16x8x2_t rP1R = vld2q_u16(pP1 + x + 2);
+                            uint16x8x2_t rM2 = vld2q_u16(pM2 + x);
+                            uint16x8x2_t rP2 = vld2q_u16(pP2 + x);
+
+                            int16x8_t eC = vreinterpretq_s16_u16(r0C.val[0]);
+                            int16x8_t oC = vreinterpretq_s16_u16(r0C.val[1]);
+                            int16x8_t eL2 = vreinterpretq_s16_u16(r0L.val[0]);
+                            int16x8_t oL2 = vreinterpretq_s16_u16(r0L.val[1]);
+                            int16x8_t eR2 = vreinterpretq_s16_u16(r0R.val[0]);
+                            int16x8_t oR2 = vreinterpretq_s16_u16(r0R.val[1]);
+                            int16x8_t eM2 = vreinterpretq_s16_u16(rM2.val[0]);
+                            int16x8_t oM2 = vreinterpretq_s16_u16(rM2.val[1]);
+                            int16x8_t eP2 = vreinterpretq_s16_u16(rP2.val[0]);
+                            int16x8_t oP2 = vreinterpretq_s16_u16(rP2.val[1]);
+                            int16x8_t eM1 = vreinterpretq_s16_u16(rM1.val[0]);
+                            int16x8_t oM1 = vreinterpretq_s16_u16(rM1.val[1]);
+                            int16x8_t eP1 = vreinterpretq_s16_u16(rP1.val[0]);
+                            int16x8_t oP1 = vreinterpretq_s16_u16(rP1.val[1]);
+
+                            // Clean center pixels (even = x+2k, odd = x+2k+1)
+                            int16x8_t eClean = clean8(eC, eL2, eR2, eM2, eP2);
+                            int16x8_t oClean = clean8(oC, oL2, oR2, oM2, oP2);
+
+                            // Shifted immediate left/right neighbors:
+                            // For even pos (x+2k): left = p0[x+2k-1] = oL2, right = p0[x+2k+1] = oC
+                            // For odd  pos (x+2k+1): left = p0[x+2k] = eC, right = p0[x+2k+2] = eR2
+                            int16x8_t eR, eG, eB, oR, oG, oB;
+                            auto solveRB = [&](int16x8_t c, int16x8_t cL2, int16x8_t cR2,
+                                               int16x8_t cU2, int16x8_t cD2, int16x8_t gL,
+                                               int16x8_t gR, int16x8_t gU, int16x8_t gD,
+                                               int16x8_t dUL, int16x8_t dUR, int16x8_t dDL,
+                                               int16x8_t dDR, int16x8_t& outG,
+                                               int16x8_t& outDiag) {
+                                int16x8_t lapH = vsubq_s16(vsubq_s16(vshlq_n_s16(c, 1), cL2), cR2);
+                                int16x8_t lapV = vsubq_s16(vsubq_s16(vshlq_n_s16(c, 1), cU2), cD2);
+                                int16x8_t dh = vaddq_s16(vshlq_n_s16(vabdq_s16(gL, gR), 1),
+                                                         vabsq_s16(lapH));
+                                int16x8_t dv = vaddq_s16(vshlq_n_s16(vabdq_s16(gU, gD), 1),
+                                                         vabsq_s16(lapV));
+                                int16x8_t gH = vaddq_s16(
+                                        vrhaddq_s16(gL, gR),
+                                        clamp48v(vshrq_n_s16(vaddq_s16(lapH, vdupq_n_s16(2)), 2)));
+                                int16x8_t gV = vaddq_s16(
+                                        vrhaddq_s16(gU, gD),
+                                        clamp48v(vshrq_n_s16(vaddq_s16(lapV, vdupq_n_s16(2)), 2)));
+                                int16x8_t gSum4 = vaddq_s16(vaddq_s16(gL, gR), vaddq_s16(gU, gD));
+                                int16x8_t gB = vaddq_s16(
+                                        vshrq_n_s16(vaddq_s16(gSum4, vdupq_n_s16(2)), 2),
+                                        clamp48v(vshrq_n_s16(
+                                                vaddq_s16(vaddq_s16(lapH, lapV), vdupq_n_s16(4)),
+                                                3)));
+                                uint16x8_t mH = vcltq_s16(vshlq_n_s16(dh, 2),
+                                                          vaddq_s16(vshlq_n_s16(dv, 1), dv));
+                                uint16x8_t mV = vcltq_s16(vshlq_n_s16(dv, 2),
+                                                          vaddq_s16(vshlq_n_s16(dh, 1), dh));
+                                int16x8_t g = clamp10v(vbslq_s16(mH, gH, vbslq_s16(mV, gV, gB)));
+                                int16x8_t dSum =
+                                        vaddq_s16(vaddq_s16(dUL, dUR), vaddq_s16(dDL, dDR));
+                                int16x8_t lapG = vsubq_s16(vshlq_n_s16(g, 2), gSum4);
+                                int16x8_t lapG3 = vaddq_s16(vshlq_n_s16(lapG, 1), lapG);
+                                outG = g;
+                                outDiag = clamp10v(vaddq_s16(
+                                        vshrq_n_s16(vaddq_s16(dSum, vdupq_n_s16(2)), 2),
+                                        clamp48v(vshrq_n_s16(lapG3, 3))));
+                            };
+                            auto solveG = [&](int16x8_t c, int16x8_t cL2, int16x8_t cR2,
+                                              int16x8_t cU2, int16x8_t cD2, int16x8_t hL,
+                                              int16x8_t hR, int16x8_t vU, int16x8_t vD,
+                                              int16x8_t& outH, int16x8_t& outV) {
+                                int16x8_t lapH = vsubq_s16(vsubq_s16(vshlq_n_s16(c, 1), cL2), cR2);
+                                int16x8_t lapV = vsubq_s16(vsubq_s16(vshlq_n_s16(c, 1), cU2), cD2);
+                                outH = clamp10v(vaddq_s16(
+                                        vrhaddq_s16(hL, hR),
+                                        clamp48v(vshrq_n_s16(vaddq_s16(lapH, vdupq_n_s16(2)), 2))));
+                                outV = clamp10v(vaddq_s16(
+                                        vrhaddq_s16(vU, vD),
+                                        clamp48v(vshrq_n_s16(vaddq_s16(lapV, vdupq_n_s16(2)), 2))));
+                            };
+
+                            if (isEvenRow) {
+                                // Even pos = R, Odd pos = Gr
+                                int16x8_t dUL = vreinterpretq_s16_u16(rM1L.val[1]);
+                                int16x8_t dUR = oM1;
+                                int16x8_t dDL = vreinterpretq_s16_u16(rP1L.val[1]);
+                                int16x8_t dDR = oP1;
+                                eR = eClean;
+                                solveRB(eClean, eL2, eR2, eM2, eP2, oL2, oC, eM1, eP1, dUL, dUR,
+                                        dDL, dDR, eG, eB);
+                                oG = oClean;
+                                solveG(oClean, oL2, oR2, oM2, oP2, eC, eR2, oM1, oP1, oR, oB);
+                            } else {
+                                // Even pos = Gb, Odd pos = B
+                                int16x8_t dUL = eM1;
+                                int16x8_t dUR = vreinterpretq_s16_u16(rM1R.val[0]);
+                                int16x8_t dDL = eP1;
+                                int16x8_t dDR = vreinterpretq_s16_u16(rP1R.val[0]);
+                                eG = eClean;
+                                solveG(eClean, eL2, eR2, eM2, eP2, oL2, oC, eM1, eP1, eB, eR);
+                                oB = oClean;
+                                solveRB(oClean, oL2, oR2, oM2, oP2, eC, eR2, oM1, oP1, dUL, dUR,
+                                        dDL, dDR, oG, oR);
+                            }
+
+                            int16_t lscE[8], lscO[8];
+                            for (int k = 0; k < 8; k++) {
+                                lscE[k] = static_cast<int16_t>(lscLut[rowR2 + colR2[x + k * 2]]);
+                                lscO[k] = static_cast<int16_t>(
+                                        lscLut[rowR2 + colR2[x + k * 2 + 1]]);
+                            }
+                            uint8_t er8[8], eg8[8], eb8[8], or8[8], og8[8], ob8[8];
+                            proc8(eR, eG, eB, lscE, er8, eg8, eb8);
+                            proc8(oR, oG, oB, lscO, or8, og8, ob8);
+
+                            // Interleave even + odd into 16 RGB triplets via vst3q_u8.
+                            uint8x16x3_t rgb16;
+                            rgb16.val[0] = vzip1q_u8(vcombine_u8(vld1_u8(er8), vdup_n_u8(0)),
+                                                     vcombine_u8(vld1_u8(or8), vdup_n_u8(0)));
+                            rgb16.val[1] = vzip1q_u8(vcombine_u8(vld1_u8(eg8), vdup_n_u8(0)),
+                                                     vcombine_u8(vld1_u8(og8), vdup_n_u8(0)));
+                            rgb16.val[2] = vzip1q_u8(vcombine_u8(vld1_u8(eb8), vdup_n_u8(0)),
+                                                     vcombine_u8(vld1_u8(ob8), vdup_n_u8(0)));
+                            vst3q_u8(out + x * 3, rgb16);
+                        }
+#endif
                         if (isEvenRow) {
-                            for (int x = 2; x + 1 < srcW - 2; x += 2) {
+                            for (; x + 1 < srcW - 2; x += 2) {
                                 demosaicRB(x, true, x, out + x * 3);
                                 demosaicG(x + 1, true, x + 1, out + (x + 1) * 3);
                             }
                         } else {
-                            for (int x = 2; x + 1 < srcW - 2; x += 2) {
+                            for (; x + 1 < srcW - 2; x += 2) {
                                 demosaicG(x, false, x, out + x * 3);
                                 demosaicRB(x + 1, false, x + 1, out + (x + 1) * 3);
                             }
                         }
-                        for (int x = srcW - 2; x < dstW; x++) {
-                            const int sx = srcXMap[x];
+                        for (int tx = srcW - 2; tx < dstW; tx++) {
+                            const int sx = srcXMap[tx];
                             if (isEvenRow) {
-                                if ((sx & 1) == 0) demosaicRB(sx, true, x, out + x * 3);
-                                else demosaicG(sx, true, x, out + x * 3);
+                                if ((sx & 1) == 0) demosaicRB(sx, true, tx, out + tx * 3);
+                                else demosaicG(sx, true, tx, out + tx * 3);
                             } else {
-                                if ((sx & 1) == 0) demosaicG(sx, false, x, out + x * 3);
-                                else demosaicRB(sx, false, x, out + x * 3);
+                                if ((sx & 1) == 0) demosaicG(sx, false, tx, out + tx * 3);
+                                else demosaicRB(sx, false, tx, out + tx * 3);
                             }
                         }
                     } else {

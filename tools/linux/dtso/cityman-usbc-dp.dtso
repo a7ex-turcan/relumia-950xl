@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman USB-C DisplayPort Alt-Mode — Phase 3 full Dell USB-C monitor overlay.
+ *
+ * Extends Phase 1/2 (MSM8994 20 nm HDMI PHY/PLL + HDMI TX + MDP5 INTF3 + UC120
+ * SPI TCPM sink-only driver) by binding Analogix ANX7816 (0x38 on blsp2_i2c5,
+ * PM8994 DIV_CLK3 19.2 MHz, PMI8994 GPIO 6 PD / GPIO 7 RESET_N) as the
+ * next_bridge on mdss_hdmi port@1.
+ *
+ * SAFETY: Strictly sink-only. Leaves HD3SS460 in Pin Assignment D (2-lane USB3
+ * + 2-lane DP, cityman-usb-ss.dtsi) and never touches BOOST1_B or PMI GPIO 5.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&tlmm {
+	cityman_spi10_default: cityman-spi10-default-state {
+		pins = "gpio53", "gpio54", "gpio55", "gpio56";
+		function = "blsp_spi10";
+		drive-strength = <10>;
+		bias-disable;
+	};
+};
+
+&blsp2_spi4 {
+	pinctrl-0 = <&cityman_spi10_default>;
+	pinctrl-1 = <&cityman_spi10_default>;
+	status = "okay";
+
+	ice5lp2k@0 {
+		compatible = "microsoft,cityman-uc120";
+		reg = <0>;
+		spi-max-frequency = <4500000>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <95 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+		clock-names = "xtal";
+
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "sink";
+			data-role = "device";
+			sink-pdos = <0x00019096>; /* 5V 1.5A fixed sink */
+			op-sink-microwatt = <7500000>;
+
+			altmodes {
+				displayport {
+					svid = /bits/ 16 <0xff01>;
+					vdo = <0x00001c46>; /* DP DFP_D, Pin D/C */
+				};
+			};
+		};
+	};
+};
+
+&blsp2_i2c5 {
+	status = "okay";
+
+	anx7816: hdmi-bridge@38 {
+		compatible = "analogix,anx7816";
+		reg = <0x38>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+		clock-names = "xtal";
+		clock-frequency = <19200000>;
+		pd-gpios = <&pmi8994_gpios 6 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pmi8994_gpios 7 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				anx7816_in: endpoint {
+					remote-endpoint = <&mdss_hdmi_out>;
+				};
+			};
+		};
+	};
+};
+
+&mmcc {
+	clocks = <&xo_board>,
+		 <&gcc GPLL0_OUT_MMSSCC>,
+		 <&rpmcc RPM_SMD_MMSSNOC_AHB_CLK>,
+		 <&rpmcc RPM_SMD_GFX3D_CLK_SRC>,
+		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_hdmi_phy>;
+};
+
+&mdss {
+	mdss_hdmi_phy: phy@fd9a8600 {
+		compatible = "qcom,hdmi-phy-8994";
+		reg = <0xfd9a8600 0x400>,
+		      <0xfd9a8a00 0x200>,
+		      <0xfd9a8c00 0x200>,
+		      <0xfd9a8e00 0x200>,
+		      <0xfd9a9000 0x200>,
+		      <0xfd9a9200 0x200>;
+		reg-names = "hdmi_pll",
+			    "hdmi_tx_l0",
+			    "hdmi_tx_l1",
+			    "hdmi_tx_l2",
+			    "hdmi_tx_l3",
+			    "hdmi_phy";
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&xo_board>;
+		clock-names = "iface", "alt_iface", "xo";
+
+		vddio-supply = <&vreg_l12a_1p8>;
+		vcca-supply = <&vreg_l28a_1p0>;
+
+		power-domains = <&mmcc MDSS_GDSC>;
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+	};
+
+	mdss_hdmi: hdmi-tx@fd9a8000 {
+		compatible = "qcom,hdmi-tx-8994";
+		reg = <0xfd9a8000 0x50c>;
+		reg-names = "core_physical";
+
+		interrupt-parent = <&mdss>;
+		interrupts = <8>;
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_CLK>,
+			 <&mmcc MDSS_EXTPCLK_CLK>,
+			 <&mmcc MDSS_MDP_CLK>;
+		clock-names = "iface",
+			      "alt_iface",
+			      "core",
+			      "extp",
+			      "mdp_core";
+
+		core-vdda-supply = <&vreg_l12a_1p8>;
+		core-vcc-supply = <&vreg_l28a_1p0>;
+
+		phys = <&mdss_hdmi_phy>;
+		phy-names = "hdmi";
+
+		power-domains = <&mmcc MDSS_GDSC>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				mdss_hdmi_in: endpoint {
+					remote-endpoint = <&mdp5_intf3_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				mdss_hdmi_out: endpoint {
+					remote-endpoint = <&anx7816_in>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_mdp {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@3 {
+			reg = <3>;
+			mdp5_intf3_out: endpoint {
+				remote-endpoint = <&mdss_hdmi_in>;
+			};
+		};
+	};
+};

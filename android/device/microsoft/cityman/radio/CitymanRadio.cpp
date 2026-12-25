@@ -10,12 +10,19 @@
 #include <aidl/android/hardware/radio/RadioError.h>
 #include <aidl/android/hardware/radio/RadioIndicationType.h>
 #include <aidl/android/hardware/radio/config/MultipleEnabledProfilesMode.h>
+#include <aidl/android/hardware/radio/data/DataCallFailCause.h>
+#include <aidl/android/hardware/radio/data/PdpProtocolType.h>
+#include <aidl/android/hardware/radio/network/CellIdentityGsm.h>
+#include <aidl/android/hardware/radio/network/CellIdentityLte.h>
+#include <aidl/android/hardware/radio/network/CellIdentityWcdma.h>
 #include <android-base/logging.h>
 #include <android-base/properties.h>
 #include <libminradio/network/structs.h>
 #include <libminradio/response.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 
@@ -41,6 +48,41 @@ namespace {
 
 constexpr const char* kModemReadyProp = "vendor.cityman.modem.ready";
 
+std::string bytesToHex(const std::vector<uint8_t>& bytes) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(bytes.size() * 2);
+    for (uint8_t b : bytes) {
+        out.push_back(kHex[b >> 4]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+std::vector<uint8_t> hexToBytes(const std::string& hex) {
+    std::vector<uint8_t> out;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+        int hi = nib(hex[i]);
+        int lo = nib(hex[i + 1]);
+        if (hi < 0 || lo < 0) break;
+        out.push_back(static_cast<uint8_t>((hi << 4) | lo));
+    }
+    return out;
+}
+
+std::string findRmnetInterface() {
+    struct stat st {};
+    if (stat("/sys/class/net/rmnet_ipa0", &st) == 0) return "rmnet_ipa0";
+    if (stat("/sys/class/net/rmnet0", &st) == 0) return "rmnet0";
+    return "";
+}
+
 aidlSim::CardStatus buildCardStatus(const UimSlotInfo& slot) {
     aidlSim::CardStatus cs{};
     if (slot.cardState == 1) {
@@ -48,8 +90,6 @@ aidlSim::CardStatus buildCardStatus(const UimSlotInfo& slot) {
     } else if (slot.cardState == 2 && !slot.apps.empty()) {
         cs.cardState = aidlSim::CardStatus::STATE_ERROR;
     } else {
-        // Qualcomm UIM reports cardState=2 (NO_ATR_RECEIVED / power-down) on an empty SIM tray;
-        // expose STATE_ABSENT consistently with getSimSlotsStatus().
         cs.cardState = aidlSim::CardStatus::STATE_ABSENT;
     }
     cs.universalPinState = aidlSim::PinState::UNKNOWN;
@@ -87,11 +127,12 @@ aidlSim::CardStatus buildCardStatus(const UimSlotInfo& slot) {
             case 5: app.pin1 = aidlSim::PinState::ENABLED_PERM_BLOCKED; break;
             default: app.pin1 = aidlSim::PinState::UNKNOWN; break;
         }
+        if (!a.aid.empty()) app.aidPtr = bytesToHex(a.aid);
         app.persoSubstate = aidlSim::PersoSubstate::UNKNOWN;
         if (cs.gsmUmtsSubscriptionAppIndex < 0 && (a.appType == 1 || a.appType == 2)) {
             cs.gsmUmtsSubscriptionAppIndex = static_cast<int32_t>(i);
         }
-        cs.applications.push_back(app);
+        cs.applications.push_back(std::move(app));
     }
     return cs;
 }
@@ -116,6 +157,58 @@ aidlNet::RegState mapQmiRegState(uint8_t st) {
     }
 }
 
+aidlNet::CellIdentity buildCellIdentity(const NasServingInfo& nas) {
+    aidlNet::CellIdentity id{};
+    if (!nas.hasCellLocation && nas.mcc == 0) return id;
+
+    char mccStr[8] = "";
+    char mncStr[8] = "";
+    if (nas.mcc > 0) {
+        snprintf(mccStr, sizeof(mccStr), "%03u", nas.mcc);
+        if (nas.mncDigits == 3) {
+            snprintf(mncStr, sizeof(mncStr), "%03u", nas.mnc);
+        } else {
+            snprintf(mncStr, sizeof(mncStr), "%02u", nas.mnc);
+        }
+    }
+    aidlNet::OperatorInfo op{};
+    op.alphaLong = nas.opDesc;
+    op.alphaShort = nas.opDesc;
+    op.operatorNumeric = std::string(mccStr) + mncStr;
+
+    if (nas.rat == 8) {
+        aidlNet::CellIdentityLte lte{};
+        lte.mcc = mccStr;
+        lte.mnc = mncStr;
+        lte.ci = static_cast<int32_t>(nas.cellId);
+        lte.pci = static_cast<int32_t>(nas.pciOrPsc);
+        lte.tac = static_cast<int32_t>(nas.lacOrTac);
+        lte.earfcn = static_cast<int32_t>(nas.arfcn);
+        lte.operatorNames = std::move(op);
+        id.set<aidlNet::CellIdentity::lte>(std::move(lte));
+    } else if (nas.rat == 5) {
+        aidlNet::CellIdentityWcdma wcdma{};
+        wcdma.mcc = mccStr;
+        wcdma.mnc = mncStr;
+        wcdma.lac = static_cast<int32_t>(nas.lacOrTac);
+        wcdma.cid = static_cast<int32_t>(nas.cellId);
+        wcdma.psc = static_cast<int32_t>(nas.pciOrPsc);
+        wcdma.uarfcn = static_cast<int32_t>(nas.arfcn);
+        wcdma.operatorNames = std::move(op);
+        id.set<aidlNet::CellIdentity::wcdma>(std::move(wcdma));
+    } else if (nas.rat == 4) {
+        aidlNet::CellIdentityGsm gsm{};
+        gsm.mcc = mccStr;
+        gsm.mnc = mncStr;
+        gsm.lac = static_cast<int32_t>(nas.lacOrTac);
+        gsm.cid = static_cast<int32_t>(nas.cellId);
+        gsm.arfcn = static_cast<int32_t>(nas.arfcn);
+        gsm.operatorNames = std::move(op);
+        id.set<aidlNet::CellIdentity::gsm>(std::move(gsm));
+    }
+    return id;
+}
+
 }  // namespace
 
 // --- ModemController ---
@@ -137,7 +230,6 @@ void ModemController::attachHals(std::weak_ptr<CitymanRadioConfig> config,
 
 void ModemController::startWatcher() {
     mStop.store(false);
-    // Sync initial state before starting the zero-wakeup futex watcher.
     const bool readyNow = (android::base::GetProperty(kModemReadyProp, "0") == "1");
     syncModemState(readyNow);
     mWatcher = std::thread(&ModemController::watcherLoop, this);
@@ -150,7 +242,6 @@ void ModemController::stopWatcher() {
 }
 
 void ModemController::watcherLoop() {
-    // Zero-wakeup wait on property changes via Bionic's __system_property_wait futex.
     uint32_t lastGlobalSerial = __system_property_area_serial();
     while (!mStop.load()) {
         const prop_info* pi = __system_property_find(kModemReadyProp);
@@ -190,7 +281,6 @@ void ModemController::syncModemState(bool readyProp) {
                 stateChanged = true;
             }
         } else if (!mActive) {
-            // Wait briefly if /dev/wwan0qmi0 is still settling its ueventd permissions.
             bool opened = false;
             for (int tries = 0; tries < 6 && !opened; tries++) {
                 opened = mQmi.connect("/dev/wwan0qmi0");
@@ -205,6 +295,16 @@ void ModemController::syncModemState(bool readyProp) {
                 mQmi.getOperatingMode(opMode);
                 UimSlotInfo slot;
                 mQmi.getUimCardStatus(slot);
+
+                // If a valid SIM/USIM app is present, automatically attach GW primary provisioning.
+                if (slot.cardState == 1) {
+                    for (const auto& app : slot.apps) {
+                        if ((app.appType == 1 || app.appType == 2) && !app.aid.empty()) {
+                            mQmi.changeProvisioningSession(/*GW primary*/ 0, true, 0, app.aid);
+                            break;
+                        }
+                    }
+                }
 
                 mActive = true;
                 mBaseband = rev;
@@ -316,10 +416,65 @@ bool ModemController::getUimSlotStatus(UimSlotInfo& outSlot) {
     return true;
 }
 
+bool ModemController::getImsiPrivate(std::string& outImsi) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive || mLastSlot.cardState != 1) return false;
+    return mQmi.readImsiPrivate(outImsi);
+}
+
+bool ModemController::getIccidPrivate(std::string& outIccid) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive || mLastSlot.cardState != 1) return false;
+    return mQmi.readIccidPrivate(outIccid);
+}
+
+bool ModemController::setUiccSubscription(int32_t appIndex, bool activate) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive) return false;
+    std::vector<uint8_t> aid;
+    if (appIndex >= 0 && static_cast<size_t>(appIndex) < mLastSlot.apps.size()) {
+        aid = mLastSlot.apps[appIndex].aid;
+    }
+    return mQmi.changeProvisioningSession(/*GW primary*/ 0, activate, 0, aid);
+}
+
+bool ModemController::readTransparentEf(uint16_t fileId, const std::vector<uint8_t>& path,
+                                        uint16_t offset, uint16_t length,
+                                        std::vector<uint8_t>& outData,
+                                        uint8_t& outSw1, uint8_t& outSw2) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive || mLastSlot.cardState != 1) return false;
+    const uint8_t sess = (fileId == 0x2FE2) ? 6 : 0;  // Card-on-slot1 for MF EF_ICCID, else GW primary
+    return mQmi.readTransparentEf(sess, fileId, path, offset, length, outData, outSw1, outSw2);
+}
+
 bool ModemController::getServingSystem(NasServingInfo& outInfo) {
     std::lock_guard<std::mutex> l(mLock);
     if (!mActive) return false;
     return mQmi.getServingSystem(outInfo);
+}
+
+bool ModemController::setNetworkSelectionAutomatic() {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive) return false;
+    return mQmi.setNetworkSelectionAutomatic();
+}
+
+bool ModemController::startDataCall(const std::string& apn, uint8_t ipFamily, uint32_t& outHandle,
+                                    WdsRuntimeSettings& outSettings) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive || mLastSlot.cardState != 1) return false;
+    // Best-effort WDA raw-IP setup before starting WDS packet interface.
+    mQmi.setWdaRawIp();
+    if (!mQmi.startWdsDataCall(apn, ipFamily, outHandle)) return false;
+    mQmi.getWdsRuntimeSettings(outSettings);
+    return true;
+}
+
+bool ModemController::stopDataCall(uint32_t handle) {
+    std::lock_guard<std::mutex> l(mLock);
+    if (!mActive) return false;
+    return mQmi.stopWdsDataCall(handle);
 }
 
 // --- CitymanRadioConfig ---
@@ -336,6 +491,10 @@ void CitymanRadioConfig::notifySimSlotsStatusChanged() {
     aidlConfig::SimPortInfo port{};
     port.logicalSlotId = 0;
     port.portActive = true;
+    if (st.cardState == aidlSim::CardStatus::STATE_PRESENT) {
+        std::string iccid;
+        if (mController->getIccidPrivate(iccid)) port.iccId = std::move(iccid);
+    }
     st.portInfo = {port};
     indicate()->simSlotsStatusChanged(RadioIndicationType::UNSOLICITED, {st});
 }
@@ -349,6 +508,10 @@ ScopedAStatus CitymanRadioConfig::getSimSlotsStatus(int32_t serial) {
     aidlConfig::SimPortInfo port{};
     port.logicalSlotId = 0;
     port.portActive = true;
+    if (st.cardState == aidlSim::CardStatus::STATE_PRESENT) {
+        std::string iccid;
+        if (mController->getIccidPrivate(iccid)) port.iccId = std::move(iccid);
+    }
     st.portInfo = {port};
     respond()->getSimSlotsStatusResponse(noError(serial), {st});
     return ScopedAStatus::ok();
@@ -439,9 +602,59 @@ ScopedAStatus CitymanRadioSim::getIccCardStatus(int32_t serial) {
 }
 
 ScopedAStatus CitymanRadioSim::getImsiForApp(int32_t serial, const std::string& /*aid*/) {
-    const auto err = mController->isModemActive() ? RadioError::SIM_ABSENT
-                                                  : RadioError::RADIO_NOT_AVAILABLE;
-    respond()->getImsiForAppResponse(errorResponse(serial, err), "");
+    if (!mController->isModemActive()) {
+        respond()->getImsiForAppResponse(errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE), "");
+        return ScopedAStatus::ok();
+    }
+    std::string imsi;
+    if (!mController->getImsiPrivate(imsi)) {
+        respond()->getImsiForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), "");
+        return ScopedAStatus::ok();
+    }
+    // Privacy: NEVER log IMSI!
+    respond()->getImsiForAppResponse(noError(serial), imsi);
+    return ScopedAStatus::ok();
+}
+
+ScopedAStatus CitymanRadioSim::iccIoForApp(int32_t serial, const aidlSim::IccIo& iccIo) {
+    if (!mController->isModemActive()) {
+        respond()->iccIoForAppResponse(errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE), {});
+        return ScopedAStatus::ok();
+    }
+    // Support READ BINARY (0xB0) transparent EF reads over QMI_UIM 0x0020.
+    if (iccIo.command != 0xB0) {
+        respond()->iccIoForAppResponse(errorResponse(serial, RadioError::REQUEST_NOT_SUPPORTED), {});
+        return ScopedAStatus::ok();
+    }
+    std::vector<uint8_t> path = hexToBytes(iccIo.path);
+    const uint16_t offset = static_cast<uint16_t>(((iccIo.p1 & 0xFF) << 8) | (iccIo.p2 & 0xFF));
+    const uint16_t len = static_cast<uint16_t>(std::clamp(iccIo.p3, 0, 255));
+    std::vector<uint8_t> data;
+    uint8_t sw1 = 0x6F, sw2 = 0x00;
+    if (!mController->readTransparentEf(static_cast<uint16_t>(iccIo.fileId), path, offset, len,
+                                        data, sw1, sw2)) {
+        respond()->iccIoForAppResponse(errorResponse(serial, RadioError::SIM_ABSENT), {});
+        return ScopedAStatus::ok();
+    }
+    aidlSim::IccIoResult res{};
+    res.sw1 = sw1;
+    res.sw2 = sw2;
+    res.simResponse = bytesToHex(data);
+    respond()->iccIoForAppResponse(noError(serial), res);
+    return ScopedAStatus::ok();
+}
+
+ScopedAStatus CitymanRadioSim::setUiccSubscription(int32_t serial,
+                                                   const aidlSim::SelectUiccSub& uiccSub) {
+    if (!mController->isModemActive()) {
+        respond()->setUiccSubscriptionResponse(
+                errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE));
+        return ScopedAStatus::ok();
+    }
+    const bool activate = (uiccSub.actStatus == aidlSim::SelectUiccSub::ACT_STATUS_ACTIVATE);
+    const bool ok = mController->setUiccSubscription(uiccSub.appIndex, activate);
+    respond()->setUiccSubscriptionResponse(ok ? noError(serial)
+                                              : errorResponse(serial, RadioError::GENERIC_FAILURE));
     return ScopedAStatus::ok();
 }
 
@@ -462,6 +675,7 @@ ScopedAStatus CitymanRadioNetwork::getDataRegistrationState(int32_t serial) {
     res.regState = mapQmiRegState(nas.regState);
     res.rat = mapQmiRat(nas.rat);
     res.reasonForDenial = aidlNet::RegistrationFailCause::NONE;
+    res.cellIdentity = buildCellIdentity(nas);
     respond()->getDataRegistrationStateResponse(noError(serial), res);
     return ScopedAStatus::ok();
 }
@@ -477,6 +691,7 @@ ScopedAStatus CitymanRadioNetwork::getVoiceRegistrationState(int32_t serial) {
     res.regState = mapQmiRegState(nas.regState);
     res.rat = mapQmiRat(nas.rat);
     res.reasonForDenial = aidlNet::RegistrationFailCause::NONE;
+    res.cellIdentity = buildCellIdentity(nas);
     respond()->getVoiceRegistrationStateResponse(noError(serial), res);
     return ScopedAStatus::ok();
 }
@@ -489,7 +704,23 @@ ScopedAStatus CitymanRadioNetwork::getSignalStrength(int32_t serial) {
         return ScopedAStatus::ok();
     }
     auto sig = minimal::structs::makeSignalStrength();
-    if (nas.hasSignal && nas.signalDbm > -125 && nas.signalDbm < 0) {
+    if (nas.hasLteSignal) {
+        sig.lte.signalStrength =
+                std::clamp<int32_t>((static_cast<int32_t>(nas.lteRssiDbm) + 113) / 2, 0, 31);
+        sig.lte.rsrp = std::clamp<int32_t>(-static_cast<int32_t>(nas.lteRsrpDbm), 44, 140);
+        sig.lte.rsrq = std::clamp<int32_t>(-static_cast<int32_t>(nas.lteRsrqDb), 3, 20);
+        sig.lte.rssnr = std::clamp<int32_t>(nas.lteSnrTenthDb, -200, 300);
+    }
+    if (nas.hasWcdmaSignal) {
+        sig.wcdma.signalStrength =
+                std::clamp<int32_t>((static_cast<int32_t>(nas.wcdmaRssiDbm) + 113) / 2, 0, 31);
+        sig.wcdma.rscp = std::clamp<int32_t>(static_cast<int32_t>(nas.wcdmaRssiDbm) + 120, 0, 96);
+    }
+    if (nas.hasGsmSignal) {
+        sig.gsm.signalStrength =
+                std::clamp<int32_t>((static_cast<int32_t>(nas.gsmRssiDbm) + 113) / 2, 0, 31);
+    } else if (!nas.hasLteSignal && !nas.hasWcdmaSignal && nas.hasSignal &&
+               nas.signalDbm > -125 && nas.signalDbm < 0) {
         if (nas.rat == 8) {
             sig.lte.rsrp = static_cast<int32_t>(-nas.signalDbm);
         } else {
@@ -509,7 +740,13 @@ ScopedAStatus CitymanRadioNetwork::getOperator(int32_t serial) {
         return ScopedAStatus::ok();
     }
     char numeric[16] = "";
-    if (nas.mcc > 0) snprintf(numeric, sizeof(numeric), "%03u%02u", nas.mcc, nas.mnc);
+    if (nas.mcc > 0) {
+        if (nas.mncDigits == 3) {
+            snprintf(numeric, sizeof(numeric), "%03u%03u", nas.mcc, nas.mnc);
+        } else {
+            snprintf(numeric, sizeof(numeric), "%03u%02u", nas.mcc, nas.mnc);
+        }
+    }
     respond()->getOperatorResponse(noError(serial), nas.opDesc, nas.opDesc, numeric);
     return ScopedAStatus::ok();
 }
@@ -531,6 +768,7 @@ ScopedAStatus CitymanRadioNetwork::setNetworkSelectionModeAutomatic(int32_t seri
         return ScopedAStatus::ok();
     }
     mManualSelection = false;
+    mController->setNetworkSelectionAutomatic();
     respond()->setNetworkSelectionModeAutomaticResponse(noError(serial));
     return ScopedAStatus::ok();
 }
@@ -556,14 +794,89 @@ CitymanRadioData::CitymanRadioData(std::shared_ptr<minimal::SlotContext> context
 
 ScopedAStatus CitymanRadioData::setupDataCall(
         int32_t serial, AccessNetwork /*accessNetwork*/,
-        const aidlData::DataProfileInfo& /*dataProfileInfo*/, bool /*roamingAllowed*/,
+        const aidlData::DataProfileInfo& dataProfileInfo, bool /*roamingAllowed*/,
         aidlData::DataRequestReason /*reason*/,
         const std::vector<aidlData::LinkAddress>& /*addresses*/,
         const std::vector<std::string>& /*dnses*/, int32_t /*pduSessionId*/,
         const std::optional<aidlData::SliceInfo>& /*sliceInfo*/, bool /*matchAllRuleAllowed*/) {
-    const auto err = mController->isModemActive() ? RadioError::REQUEST_NOT_SUPPORTED
-                                                  : RadioError::RADIO_NOT_AVAILABLE;
-    respond()->setupDataCallResponse(errorResponse(serial, err), {});
+    if (!mController->isModemActive()) {
+        respond()->setupDataCallResponse(errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE), {});
+        return ScopedAStatus::ok();
+    }
+    const std::string ifname = findRmnetInterface();
+    if (ifname.empty()) {
+        // No kernel rmnet data-plane netdev yet (MSM8994 needs BAM-DMUX / IPA v2.5).
+        aidlData::SetupDataCallResult fail{};
+        fail.cause = aidlData::DataCallFailCause::SERVICE_OPTION_NOT_SUBSCRIBED;
+        fail.suggestedRetryTime = -1;
+        fail.cid = -1;
+        fail.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
+        respond()->setupDataCallResponse(noError(serial), fail);
+        return ScopedAStatus::ok();
+    }
+
+    uint32_t wdsHandle = 0;
+    WdsRuntimeSettings cfg{};
+    const uint8_t ipFam = (dataProfileInfo.protocol == aidlData::PdpProtocolType::IPV6) ? 6 : 4;
+    if (!mController->startDataCall(dataProfileInfo.apn, ipFam, wdsHandle, cfg)) {
+        aidlData::SetupDataCallResult fail{};
+        fail.cause = aidlData::DataCallFailCause::ERROR_UNSPECIFIED;
+        fail.suggestedRetryTime = -1;
+        fail.cid = -1;
+        fail.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
+        respond()->setupDataCallResponse(noError(serial), fail);
+        return ScopedAStatus::ok();
+    }
+
+    const int32_t cid = setupDataCallCid();
+    {
+        std::lock_guard<std::mutex> l(mCallsLock);
+        mCidToWdsHandle[cid] = wdsHandle;
+    }
+
+    aidlData::SetupDataCallResult res{};
+    res.cause = aidlData::DataCallFailCause::NONE;
+    res.suggestedRetryTime = -1;
+    res.cid = cid;
+    res.active = aidlData::SetupDataCallResult::DATA_CONNECTION_STATUS_ACTIVE;
+    res.type = aidlData::PdpProtocolType::IP;
+    res.ifname = ifname;
+    if (!cfg.ipv4Addr.empty()) {
+        aidlData::LinkAddress la{};
+        la.address = cfg.ipv4Addr + "/32";
+        res.addresses.push_back(std::move(la));
+    }
+    if (!cfg.dns1.empty()) res.dnses.push_back(cfg.dns1);
+    if (!cfg.dns2.empty()) res.dnses.push_back(cfg.dns2);
+    if (!cfg.ipv4Gateway.empty()) res.gateways.push_back(cfg.ipv4Gateway);
+    res.mtuV4 = static_cast<int32_t>(cfg.mtu);
+
+    setupDataCallBase(res);
+    respond()->setupDataCallResponse(noError(serial), res);
+    indicate()->dataCallListChanged(RadioIndicationType::UNSOLICITED, getDataCallListBase());
+    return ScopedAStatus::ok();
+}
+
+ScopedAStatus CitymanRadioData::deactivateDataCall(int32_t serial, int32_t cid,
+                                                   aidlData::DataRequestReason /*reason*/) {
+    if (!mController->isModemActive()) {
+        respond()->deactivateDataCallResponse(
+                errorResponse(serial, RadioError::RADIO_NOT_AVAILABLE));
+        return ScopedAStatus::ok();
+    }
+    uint32_t handle = 0;
+    {
+        std::lock_guard<std::mutex> l(mCallsLock);
+        auto it = mCidToWdsHandle.find(cid);
+        if (it != mCidToWdsHandle.end()) {
+            handle = it->second;
+            mCidToWdsHandle.erase(it);
+        }
+    }
+    if (handle != 0) mController->stopDataCall(handle);
+    deactivateDataCallBase(cid);
+    respond()->deactivateDataCallResponse(noError(serial));
+    indicate()->dataCallListChanged(RadioIndicationType::UNSOLICITED, getDataCallListBase());
     return ScopedAStatus::ok();
 }
 

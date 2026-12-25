@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * cityman USB-C DisplayPort Alt-Mode — Phase 1 & Phase 2 safe live test overlay.
+ *
+ * SAFETY:
+ *   - NEVER touches HD3SS460 (cityman-usb-ss.dtsi stays untouched: EN=1, AMSEL=0,
+ *     POL=1 -> Pin Assignment D, 2-lane USB3 + 2-lane DP). PC USB3 link stays up!
+ *   - NEVER touches PMI8994 BOOST1_B or PMI8994 GPIO 5 (VBUS source FET).
+ *   - Fixes blsp2_spi10_default CS0 from wrong gpio67 -> gpio56 (blsp_spi10) and
+ *     replaces ice5lp2k@0 with spidev@0 (or uc120@0) for read-only SPI probing.
+ *   - Wires MSM8994 20 nm QSERDES HDMI PHY/PLL (0xFD9A8600..0xFD9A9200),
+ *     HDMI TX core (0xFD9A8000), MDP5 INTF3 (port@3), and mmcc slot 8 (hdmipll).
+ *   - Keeps ANX7816 unbound on blsp2_i2c5 so Phase 1/2 probe script can inspect
+ *     0x39 (chip ID 0x7816) and 0x3F (RX_P0 0x14 TMDS clock+DE detect) directly.
+ */
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+#include <dt-bindings/clock/qcom,rpmcc.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+&tlmm {
+	cityman_spi10_default: cityman-spi10-default-state {
+		pins = "gpio53", "gpio54", "gpio55", "gpio56";
+		function = "blsp_spi10";
+		drive-strength = <10>;
+		bias-disable;
+	};
+};
+
+&blsp2_spi4 {
+	pinctrl-0 = <&cityman_spi10_default>;
+	pinctrl-1 = <&cityman_spi10_default>;
+	status = "okay";
+
+	ice5lp2k@0 {
+		compatible = "microsoft,cityman-uc120";
+		reg = <0>;
+		spi-max-frequency = <4500000>;
+		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+		clock-names = "xtal";
+	};
+};
+
+&mmcc {
+	clocks = <&xo_board>,
+		 <&gcc GPLL0_OUT_MMSSCC>,
+		 <&rpmcc RPM_SMD_MMSSNOC_AHB_CLK>,
+		 <&rpmcc RPM_SMD_GFX3D_CLK_SRC>,
+		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_hdmi_phy>;
+};
+
+&mdss {
+	mdss_hdmi_phy: phy@fd9a8600 {
+		compatible = "qcom,hdmi-phy-8994";
+		reg = <0xfd9a8600 0x400>,
+		      <0xfd9a8a00 0x200>,
+		      <0xfd9a8c00 0x200>,
+		      <0xfd9a8e00 0x200>,
+		      <0xfd9a9000 0x200>,
+		      <0xfd9a9200 0x200>;
+		reg-names = "hdmi_pll",
+			    "hdmi_tx_l0",
+			    "hdmi_tx_l1",
+			    "hdmi_tx_l2",
+			    "hdmi_tx_l3",
+			    "hdmi_phy";
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&xo_board>;
+		clock-names = "iface", "alt_iface", "xo";
+
+		vddio-supply = <&vreg_l12a_1p8>;
+		vcca-supply = <&vreg_l28a_1p0>;
+
+		power-domains = <&mmcc MDSS_GDSC>;
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+	};
+
+	mdss_hdmi: hdmi-tx@fd9a8000 {
+		compatible = "qcom,hdmi-tx-8994";
+		reg = <0xfd9a8000 0x50c>;
+		reg-names = "core_physical";
+
+		interrupt-parent = <&mdss>;
+		interrupts = <8>;
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_CLK>,
+			 <&mmcc MDSS_EXTPCLK_CLK>,
+			 <&mmcc MDSS_MDP_CLK>;
+		clock-names = "iface",
+			      "alt_iface",
+			      "core",
+			      "extp",
+			      "mdp_core";
+
+		core-vdda-supply = <&vreg_l12a_1p8>;
+		core-vcc-supply = <&vreg_l28a_1p0>;
+
+		phys = <&mdss_hdmi_phy>;
+		phy-names = "hdmi";
+
+		power-domains = <&mmcc MDSS_GDSC>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				mdss_hdmi_in: endpoint {
+					remote-endpoint = <&mdp5_intf3_out>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_mdp {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@3 {
+			reg = <3>;
+			mdp5_intf3_out: endpoint {
+				remote-endpoint = <&mdss_hdmi_in>;
+			};
+		};
+	};
+};

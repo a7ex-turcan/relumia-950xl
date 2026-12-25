@@ -152,6 +152,10 @@ void IrisSession::runEnrollLoop(std::shared_ptr<std::atomic<bool>> cancelFlag,
 
     sendFrame(AcquiredInfo::START, EnrollmentStage::UNKNOWN);
 
+    int exposure = 550;
+    int gain = 224;
+    mCamera.setExposureGain(exposure, gain);
+
     if (!mCamera.start()) {
         ALOGE("Failed to start Siiri Iris camera for enrollment");
         if (mCb) mCb->onError(Error::HW_UNAVAILABLE, 0);
@@ -161,9 +165,6 @@ void IrisSession::runEnrollLoop(std::shared_ptr<std::atomic<bool>> cancelFlag,
     mCamera.setIndicatorLed(true);
 
     std::vector<std::array<float, cityman::iris::kDescriptorDims>> captured;
-    int exposure = 550;
-    int gain = 224;
-    mCamera.setExposureGain(exposure, gain);
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     bool firstFrameSent = false;
@@ -196,17 +197,19 @@ void IrisSession::runEnrollLoop(std::shared_ptr<std::atomic<bool>> cancelFlag,
         if (previewWin) renderPreviewFrame(previewWin, offFrame);
         if (cancelFlag->load()) break;
 
-        // 3. Fire a short eye-safe 850 nm IR burst (<= 450 ms, well below 1800 ms kernel cap).
+        // 3. Synchronize to a fresh frame boundary and fire a short eye-safe 850 nm IR burst
+        // (1 transition + up to 2 lit frames = ~100 ms, strictly below the 220 ms HW safety timer).
+        mCamera.drainFrames(4);
         if (!mCamera.setIrIlluminator(true, 8)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
 
         cityman::iris::IrFrame onFrame;
-        // Skip 1 transition frame while IR LED stabilizes, then evaluate up to 4 frames.
+        // Skip 1 transition frame while IR LED stabilizes, then evaluate up to 2 illuminated frames.
         mCamera.grabFrame(onFrame, 250);
         bool gotGood = false;
-        for (int f = 0; f < 4 && !cancelFlag->load(); f++) {
+        for (int f = 0; f < 2 && !cancelFlag->load(); f++) {
             if (!mCamera.grabFrame(onFrame, 250)) break;
             if (previewWin) renderPreviewFrame(previewWin, onFrame);
 
@@ -296,6 +299,10 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
         }
     }
 
+    int exposure = 550;
+    int gain = 224;
+    mCamera.setExposureGain(exposure, gain);
+
     if (!mCamera.start()) {
         ALOGE("Failed to start Siiri Iris camera for authentication");
         if (mCb) mCb->onError(Error::HW_UNAVAILABLE, 0);
@@ -303,9 +310,6 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
     }
 
     mCamera.setIndicatorLed(true);
-    int exposure = 550;
-    int gain = 224;
-    mCamera.setExposureGain(exposure, gain);
 
     const float threshold = getMatchThreshold();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
@@ -335,7 +339,9 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
         }
         if (cancelFlag->load()) break;
 
-        // Short eye-safe 850 nm IR burst (<= 450 ms)
+        // Synchronize to a fresh frame boundary and fire a short eye-safe 850 nm IR burst
+        // (~100 ms total, strictly below the 220 ms PMI8994 HW safety timer).
+        mCamera.drainFrames(4);
         if (!mCamera.setIrIlluminator(true, 8)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
@@ -343,7 +349,7 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
 
         cityman::iris::IrFrame onFrame;
         mCamera.grabFrame(onFrame, 250);
-        for (int f = 0; f < 5 && !cancelFlag->load(); f++) {
+        for (int f = 0; f < 2 && !cancelFlag->load(); f++) {
             if (!mCamera.grabFrame(onFrame, 250)) break;
 
             cityman::iris::IrisDescriptor desc;
@@ -742,18 +748,37 @@ binder_status_t IrisFaceHal::dump(int fd, const char** args, uint32_t numArgs) {
     bool runSelfTest = (numArgs > 0 && args && args[0] && std::strcmp(args[0], "selftest") == 0);
     if (runSelfTest) {
         dprintf(fd, "  selftest: starting live Siiri NIR + eye-safe 850nm IR differential check...\n");
+        // Respect any residual eye-safety cooldown from a previous pulse before starting.
+        mProbeCamera.waitIrCooldown(2500);
+        // Program exposure/gain BEFORE STREAMON so Siiri applies them cleanly pre-stream.
+        mProbeCamera.setExposureGain(750, 300);
         if (!mProbeCamera.start()) {
             dprintf(fd, "  selftest: FAILED to start Siiri camera pipeline\n");
         } else {
             mProbeCamera.setIndicatorLed(true);
-            mProbeCamera.setExposureGain(750, 300);
             cityman::iris::IrFrame offF, onF;
-            mProbeCamera.grabFrame(offF, 400);
-            bool okOff = mProbeCamera.grabFrame(offF, 400);
+            mProbeCamera.grabFrame(offF, 600);
+            bool okOff = mProbeCamera.grabFrame(offF, 600);
+            // Synchronize to frame boundary before turning on the 850 nm IR LED so both
+            // transition + illuminated frames complete in ~66-100 ms (< 220 ms HW safety timer).
+            mProbeCamera.drainFrames(4);
             bool okIr = mProbeCamera.setIrIlluminator(true, 8);
-            mProbeCamera.grabFrame(onF, 400);
-            bool okOn = mProbeCamera.grabFrame(onF, 400);
-            mProbeCamera.setIrIlluminator(false, 0);
+            bool okOn = false;
+            if (okIr) {
+                cityman::iris::IrFrame transF;
+                mProbeCamera.grabFrame(transF, 400);
+                okOn = mProbeCamera.grabFrame(onF, 400);
+                // If exposure started right before IR settled, grab one more illuminated frame
+                // (~100 ms total IR ON, still < 220 ms HW safety cutoff).
+                if (okOn && (onF.meanLuma - offF.meanLuma) < 15.0f) {
+                    cityman::iris::IrFrame secondF;
+                    if (mProbeCamera.grabFrame(secondF, 400) &&
+                        secondF.meanLuma > onF.meanLuma) {
+                        onF = std::move(secondF);
+                    }
+                }
+                mProbeCamera.setIrIlluminator(false, 0);
+            }
             mProbeCamera.stop();
             cityman::iris::IrisDescriptor desc;
             auto qr = (okOff && okOn)

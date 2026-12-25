@@ -1,0 +1,580 @@
+From: relumia-950xl
+Subject: [PATCH 0900] drm/msm/hdmi: add MSM8994 20 nm QSERDES HDMI PHY/PLL and fix extpclk ops
+
+Adds the missing MSM8994 20 nm QSERDES HDMI PHY and fractional-N PLL driver
+(qcom,hdmi-phy-8994, 0xFD9A8600..0xFD9A9200) for pixel clocks 25..297 MHz,
+and fixes mmcc-msm8994 extpclk_clk_src to use clk_byte_ops (matching 8974/8996)
+so clk_round_rate/clk_set_rate propagates HDMI pixel clocks cleanly to hdmipll.
+---
+
+diff --git a/drivers/clk/qcom/mmcc-msm8994.c b/drivers/clk/qcom/mmcc-msm8994.c
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -57,7 +57,7 @@
+ 
+ static const struct clk_parent_data mmss_xo_hdmi[] = {
+ 	{ .fw_name = "xo" },
+-	{ .fw_name = "hdmipll" },
++	{ .fw_name = "hdmipll", .name = "hdmipll" },
+ };
+ 
+ static const struct parent_map mmcc_xo_dsi0pll_dsi1pll_map[] = {
+@@ -1019,7 +1019,7 @@
+ 		.name = "extpclk_clk_src",
+ 		.parent_data = mmss_xo_hdmi,
+ 		.num_parents = ARRAY_SIZE(mmss_xo_hdmi),
+-		.ops = &clk_rcg2_ops,
++		.ops = &clk_byte_ops,
+ 		.flags = CLK_SET_RATE_PARENT,
+ 	},
+ };
+diff --git a/drivers/gpu/drm/msm/Makefile b/drivers/gpu/drm/msm/Makefile
+--- a/drivers/gpu/drm/msm/Makefile
++++ b/drivers/gpu/drm/msm/Makefile
+@@ -36,6 +36,7 @@
+ 	hdmi/hdmi_i2c.o \
+ 	hdmi/hdmi_phy.o \
+ 	hdmi/hdmi_phy_8960.o \
++	hdmi/hdmi_phy_8994.o \
+ 	hdmi/hdmi_phy_8996.o \
+ 	hdmi/hdmi_phy_8998.o \
+ 	hdmi/hdmi_phy_8x60.o \
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -136,6 +136,7 @@
+ 	MSM_HDMI_PHY_8x60,
+ 	MSM_HDMI_PHY_8960,
+ 	MSM_HDMI_PHY_8x74,
++	MSM_HDMI_PHY_8994,
+ 	MSM_HDMI_PHY_8996,
+ 	MSM_HDMI_PHY_8998,
+ 	MSM_HDMI_PHY_MAX,
+@@ -154,6 +155,7 @@
+ extern const struct hdmi_phy_cfg msm_hdmi_phy_8x60_cfg;
+ extern const struct hdmi_phy_cfg msm_hdmi_phy_8960_cfg;
+ extern const struct hdmi_phy_cfg msm_hdmi_phy_8x74_cfg;
++extern const struct hdmi_phy_cfg msm_hdmi_phy_8994_cfg;
+ extern const struct hdmi_phy_cfg msm_hdmi_phy_8996_cfg;
+ extern const struct hdmi_phy_cfg msm_hdmi_phy_8998_cfg;
+ 
+@@ -185,10 +187,16 @@
+ 
+ #ifdef CONFIG_COMMON_CLK
+ int msm_hdmi_pll_8960_init(struct platform_device *pdev);
++int msm_hdmi_pll_8994_init(struct platform_device *pdev);
+ int msm_hdmi_pll_8996_init(struct platform_device *pdev);
+ int msm_hdmi_pll_8998_init(struct platform_device *pdev);
+ #else
+ static inline int msm_hdmi_pll_8960_init(struct platform_device *pdev)
++{
++	return -ENODEV;
++}
++
++static inline int msm_hdmi_pll_8994_init(struct platform_device *pdev)
+ {
+ 	return -ENODEV;
+ }
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_phy.c b/drivers/gpu/drm/msm/hdmi/hdmi_phy.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_phy.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_phy.c
+@@ -127,6 +127,9 @@
+ 	case MSM_HDMI_PHY_8960:
+ 		ret = msm_hdmi_pll_8960_init(pdev);
+ 		break;
++	case MSM_HDMI_PHY_8994:
++		ret = msm_hdmi_pll_8994_init(pdev);
++		break;
+ 	case MSM_HDMI_PHY_8996:
+ 		ret = msm_hdmi_pll_8996_init(pdev);
+ 		break;
+@@ -210,6 +213,8 @@
+ 	  .data = &msm_hdmi_phy_8x74_cfg },
+ 	{ .compatible = "qcom,hdmi-phy-8084",
+ 	  .data = &msm_hdmi_phy_8x74_cfg },
++	{ .compatible = "qcom,hdmi-phy-8994",
++	  .data = &msm_hdmi_phy_8994_cfg },
+ 	{ .compatible = "qcom,hdmi-phy-8996",
+ 	  .data = &msm_hdmi_phy_8996_cfg },
+ 	{ .compatible = "qcom,hdmi-phy-8998",
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_phy_8994.c b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8994.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_phy_8994.c
+@@ -0,0 +1,476 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm MSM8994 20 nm QSERDES HDMI PHY and PLL driver.
++ *
++ * Register map, fractional-N PLL equations, loop-filter tuning, and power-up /
++ * lock-poll sequences derived from MSM8994 HDMI_VERSION 3.3.x hardware
++ * (20 nm QSERDES COM + 4x TX lanes + HDMI PHY top, matching dsi_phy_20nm.c).
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/iopoll.h>
++#include <linux/math64.h>
++#include <linux/platform_device.h>
++
++#include "hdmi.h"
++
++#define HDMI_8994_PCLK_MIN_FREQ			25000000UL
++#define HDMI_8994_PCLK_MAX_FREQ			297000000UL
++#define HDMI_8994_VCO_MIN_FREQ			800000000ULL
++#define HDMI_8994_DEFAULT_REF_CLOCK		19200000UL
++#define HDMI_8994_NUM_TX_CHANNEL		4
++
++/* 20 nm HDMI PHY top registers (0xFD9A9200) */
++#define REG_HDMI_20NM_PHY_CFG			0x000
++#define REG_HDMI_20NM_PHY_PD_CTL		0x004
++#define REG_HDMI_20NM_PHY_MODE			0x008
++#define REG_HDMI_20NM_PHY_TXCAL_CFG		0x064
++#define REG_HDMI_20NM_PHY_STATUS		0x0a4
++
++/* 20 nm QSERDES COM registers (0xFD9A8600) */
++#define QSERDES_COM_SYS_CLK_CTRL		0x000
++#define QSERDES_COM_PLL_VCOTAIL_EN		0x004
++#define QSERDES_COM_CMN_MODE			0x008
++#define QSERDES_COM_IE_TRIM			0x00c
++#define QSERDES_COM_IP_TRIM			0x010
++#define QSERDES_COM_PLL_CNTRL			0x014
++#define QSERDES_COM_PLL_PHSEL_CONTROL		0x018
++#define QSERDES_COM_IPTAT_TRIM_VCCA_TX_SEL	0x01c
++#define QSERDES_COM_PLL_PHSEL_DC		0x020
++#define QSERDES_COM_PLL_IP_SETI			0x024
++#define QSERDES_COM_PLL_VCO_DIV_REF		0x028
++#define QSERDES_COM_BKG_KVCO_CAL_EN		0x02c
++#define QSERDES_COM_BIAS_EN_CLKBUFLR_EN		0x030
++#define QSERDES_COM_PLL_CP_SETI			0x034
++#define QSERDES_COM_PLL_IP_SETP			0x038
++#define QSERDES_COM_PLL_CP_SETP			0x03c
++#define QSERDES_COM_ATB_SEL1			0x040
++#define QSERDES_COM_ATB_SEL2			0x044
++#define QSERDES_COM_SYSCLK_EN_SEL_TXBAND	0x048
++#define QSERDES_COM_RESETSM_CNTRL		0x04c
++#define QSERDES_COM_RESETSM_CNTRL2		0x050
++#define QSERDES_COM_DIV_REF1			0x060
++#define QSERDES_COM_DIV_REF2			0x064
++#define QSERDES_COM_KVCO_COUNT1			0x068
++#define QSERDES_COM_KVCO_CAL_CNTRL		0x070
++#define QSERDES_COM_KVCO_CODE			0x074
++#define QSERDES_COM_VREF_CFG1			0x078
++#define QSERDES_COM_VREF_CFG2			0x07c
++#define QSERDES_COM_VREF_CFG3			0x080
++#define QSERDES_COM_VREF_CFG4			0x084
++#define QSERDES_COM_VREF_CFG5			0x088
++#define QSERDES_COM_PLLLOCK_CMP1		0x090
++#define QSERDES_COM_PLLLOCK_CMP2		0x094
++#define QSERDES_COM_PLLLOCK_CMP3		0x098
++#define QSERDES_COM_PLLLOCK_CMP_EN		0x09c
++#define QSERDES_COM_VCO_TUNE_CTRL1		0x0a0
++#define QSERDES_COM_VCO_TUNE_CTRL2		0x0a4
++#define QSERDES_COM_VCO_TUNE			0x0a8
++#define QSERDES_COM_DEC_START1			0x0ac
++#define QSERDES_COM_PLL_MISC			0x0b0
++#define QSERDES_COM_SSC_EN_CENTER		0x0b4
++#define QSERDES_COM_RES_CODE_CAL_CTRL1		0x0d0
++#define QSERDES_COM_RES_CODE_CAL_CTRL2		0x0d4
++#define QSERDES_COM_RES_CODE_START_SEG1		0x0e0
++#define QSERDES_COM_RES_CODE_START_SEG2		0x0e4
++#define QSERDES_COM_RES_CODE_CAL_CSR		0x0e8
++#define QSERDES_COM_RES_TRIM_CONTROL		0x0f0
++#define QSERDES_COM_RES_TRIM_OFFSET		0x0f8
++#define QSERDES_COM_DIV_FRAC_START1		0x100
++#define QSERDES_COM_DIV_FRAC_START2		0x104
++#define QSERDES_COM_DIV_FRAC_START3		0x108
++#define QSERDES_COM_DEC_START2			0x10c
++#define QSERDES_COM_RXTXEPCLK_EN		0x110
++#define QSERDES_COM_PLL_CRCTRL			0x114
++#define QSERDES_COM_RESET_SM			0x150
++
++/* 20 nm QSERDES TX lane registers (0xFD9A8A00..0xFD9A9000) */
++#define QSERDES_TX_CLKBUF_ENABLE		0x004
++#define QSERDES_TX_EMP_POST1_LVL		0x008
++#define QSERDES_TX_HIGHZ_TRANSCEIVEREN		0x02c
++#define QSERDES_TX_PARRATE_REC_DETECT_IDLE_EN	0x030
++#define QSERDES_TX_RESET_TSYNC_EN		0x080
++#define QSERDES_TX_TRAN_DRVR_EMP_EN		0x084
++#define QSERDES_TX_LANE_MODE			0x094
++#define QSERDES_TX_VMODE_CTRL1			0x0a4
++#define QSERDES_TX_VMODE_CTRL2			0x0a8
++
++struct hdmi_pll_8994 {
++	struct platform_device *pdev;
++	struct clk_hw clk_hw;
++
++	void __iomem *mmio_com;
++	void __iomem *mmio_tx[HDMI_8994_NUM_TX_CHANNEL];
++
++	unsigned long rate;
++	unsigned long parent_rate;
++	bool enabled;
++};
++
++#define hw_clk_to_pll(x) container_of(x, struct hdmi_pll_8994, clk_hw)
++
++static inline struct hdmi_phy *pll_get_phy(struct hdmi_pll_8994 *pll)
++{
++	return platform_get_drvdata(pll->pdev);
++}
++
++static inline void hdmi_com_write(struct hdmi_pll_8994 *pll, u32 off, u32 val)
++{
++	writel(val, pll->mmio_com + off);
++}
++
++static inline void hdmi_tx_write(struct hdmi_pll_8994 *pll, int lane, u32 off, u32 val)
++{
++	writel(val, pll->mmio_tx[lane] + off);
++}
++
++static int hdmi_8994_phy_pll_enable(struct hdmi_pll_8994 *pll,
++				    unsigned long pclk, unsigned long ref)
++{
++	struct hdmi_phy *phy = pll_get_phy(pll);
++	struct device *dev = &pll->pdev->dev;
++	u64 vco;
++	u32 tx_band = 0;
++	u32 rem, dec, frac, cmp;
++	u32 cp_seti, cp_setp, crctrl;
++	u32 com_01c, com_0d4;
++	u32 status;
++	int i, ret;
++
++	if (!phy)
++		return -ENODEV;
++
++	if (!pclk)
++		pclk = 148500000UL;
++	if (!ref)
++		ref = HDMI_8994_DEFAULT_REF_CLOCK;
++
++	vco = (u64)pclk * 5ULL;
++	while (vco < HDMI_8994_VCO_MIN_FREQ && tx_band < 3) {
++		vco <<= 1;
++		tx_band++;
++	}
++
++	dec = div_u64_rem(vco, ref, &rem);
++	frac = DIV_ROUND_CLOSEST_ULL((u64)rem << 20, ref);
++	cmp = DIV_ROUND_CLOSEST_ULL(vco * 1024ULL, 5ULL * ref) - 1;
++
++	if (vco <= 800000000ULL) {
++		cp_seti = 0x3f;
++		cp_setp = 0x1f;
++		crctrl = 0x77;
++	} else if (vco < 1400000000ULL) {
++		cp_seti = 0x3f;
++		cp_setp = 0x1f;
++		crctrl = 0xbb;
++	} else if (vco < 1480000000ULL) {
++		cp_seti = 0x2f;
++		cp_setp = 0x1f;
++		crctrl = 0xbb;
++	} else {
++		cp_seti = 0x3f;
++		cp_setp = 0x17;
++		crctrl = 0xbb;
++	}
++
++	if (pclk > 250000000UL)
++		com_01c = 0x80;
++	else if (pclk > 74000000UL)
++		com_01c = 0xa0;
++	else
++		com_01c = 0xc0;
++
++	com_0d4 = (pclk > 74000000UL) ? 0x3f : 0x00;
++
++	/* Step 1: PHY power-up and soft reset */
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_PD_CTL, 0x00);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x01);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_PD_CTL, 0x1f);
++	usleep_range(5000, 6000);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x07);
++	usleep_range(5000, 6000);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x05);
++	usleep_range(5000, 6000);
++
++	/* Step 2: 20 nm QSERDES COM configuration (exact MSM8994 order) */
++	hdmi_com_write(pll, QSERDES_COM_SYS_CLK_CTRL, 0x42);
++	hdmi_com_write(pll, QSERDES_COM_PLL_VCOTAIL_EN, 0x03);
++	hdmi_com_write(pll, QSERDES_COM_CMN_MODE, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_IE_TRIM, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_IP_TRIM, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_PLL_CNTRL, 0x07);
++	hdmi_com_write(pll, QSERDES_COM_PLL_PHSEL_CONTROL, 0x04);
++	hdmi_com_write(pll, QSERDES_COM_IPTAT_TRIM_VCCA_TX_SEL, com_01c);
++	hdmi_com_write(pll, QSERDES_COM_PLL_PHSEL_DC, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_PLL_VCO_DIV_REF, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_BKG_KVCO_CAL_EN, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_BIAS_EN_CLKBUFLR_EN, 0x0f);
++	hdmi_com_write(pll, QSERDES_COM_ATB_SEL1, 0x01);
++	hdmi_com_write(pll, QSERDES_COM_ATB_SEL2, 0x01);
++	hdmi_com_write(pll, QSERDES_COM_SYSCLK_EN_SEL_TXBAND, 0x4a | (tx_band << 4));
++	hdmi_com_write(pll, QSERDES_COM_VREF_CFG1, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_VREF_CFG2, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_VCO_TUNE_CTRL1, 0xff);
++	hdmi_com_write(pll, QSERDES_COM_VCO_TUNE_CTRL2, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_VCO_TUNE, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_PLL_MISC, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_SSC_EN_CENTER, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_RES_CODE_CAL_CTRL1, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_RES_CODE_CAL_CTRL2, com_0d4);
++	hdmi_com_write(pll, QSERDES_COM_KVCO_CODE, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_KVCO_COUNT1, 0x8a);
++	hdmi_com_write(pll, QSERDES_COM_DIV_REF1, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_DIV_REF2, 0x01);
++	hdmi_com_write(pll, QSERDES_COM_KVCO_CAL_CNTRL, 0x1f);
++	hdmi_com_write(pll, QSERDES_COM_VREF_CFG3, 0x40);
++	hdmi_com_write(pll, QSERDES_COM_VREF_CFG4, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_VREF_CFG5, 0x10);
++	hdmi_com_write(pll, QSERDES_COM_RESETSM_CNTRL, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_RES_CODE_CAL_CSR, 0x77);
++	hdmi_com_write(pll, QSERDES_COM_RES_TRIM_OFFSET, 0x00);
++	hdmi_com_write(pll, QSERDES_COM_RXTXEPCLK_EN, 0x0c);
++	hdmi_com_write(pll, QSERDES_COM_PLL_IP_SETI, 0x03);
++	hdmi_com_write(pll, QSERDES_COM_PLL_CP_SETI, cp_seti);
++	hdmi_com_write(pll, QSERDES_COM_PLL_IP_SETP, 0x03);
++	hdmi_com_write(pll, QSERDES_COM_PLL_CP_SETP, cp_setp);
++	hdmi_com_write(pll, QSERDES_COM_PLL_CRCTRL, crctrl);
++	hdmi_com_write(pll, QSERDES_COM_DIV_FRAC_START1, (frac & 0x7f) | BIT(7));
++	hdmi_com_write(pll, QSERDES_COM_DIV_FRAC_START2, ((frac >> 7) & 0x7f) | BIT(7));
++	hdmi_com_write(pll, QSERDES_COM_DIV_FRAC_START3, ((frac >> 14) & 0x3f) | BIT(6));
++	hdmi_com_write(pll, QSERDES_COM_DEC_START1, (dec & 0x7f) | BIT(7));
++	hdmi_com_write(pll, QSERDES_COM_DEC_START2, ((dec >> 7) & 0x01) | BIT(1));
++	hdmi_com_write(pll, QSERDES_COM_PLLLOCK_CMP1, cmp & 0xff);
++	hdmi_com_write(pll, QSERDES_COM_PLLLOCK_CMP2, (cmp >> 8) & 0xff);
++	hdmi_com_write(pll, QSERDES_COM_PLLLOCK_CMP3, (cmp >> 16) & 0xff);
++	hdmi_com_write(pll, QSERDES_COM_PLLLOCK_CMP_EN, 0x11);
++	hdmi_com_write(pll, QSERDES_COM_PLL_CNTRL, 0x07);
++	hdmi_com_write(pll, QSERDES_COM_RES_CODE_START_SEG1, 0x60);
++	hdmi_com_write(pll, QSERDES_COM_RES_CODE_START_SEG2, 0x60);
++	hdmi_com_write(pll, QSERDES_COM_RES_TRIM_CONTROL, 0x01);
++	hdmi_com_write(pll, QSERDES_COM_RESETSM_CNTRL2, 0x07);
++
++	/* Step 3: PHY mode + TX lanes 0..3 + start sequence */
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_MODE, tx_band);
++	for (i = 0; i < HDMI_8994_NUM_TX_CHANNEL; i++) {
++		hdmi_tx_write(pll, i, QSERDES_TX_CLKBUF_ENABLE, 0x03);
++		hdmi_tx_write(pll, i, QSERDES_TX_RESET_TSYNC_EN, 0x03);
++		hdmi_tx_write(pll, i, QSERDES_TX_HIGHZ_TRANSCEIVEREN, 0x6f);
++	}
++
++	if (pclk <= 74000000UL) {
++		hdmi_tx_write(pll, 0, QSERDES_TX_EMP_POST1_LVL, 0x20);
++		hdmi_phy_write(phy, REG_HDMI_20NM_PHY_TXCAL_CFG, 0xa1);
++		hdmi_tx_write(pll, 0, QSERDES_TX_LANE_MODE, 0x02);
++		hdmi_tx_write(pll, 2, QSERDES_TX_LANE_MODE, 0x03);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL1, 0xa0);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL2, 0x01);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL1, 0x80);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL2, 0x00);
++	} else if (pclk <= 250000000UL) {
++		hdmi_tx_write(pll, 0, QSERDES_TX_EMP_POST1_LVL, 0x2f);
++		hdmi_phy_write(phy, REG_HDMI_20NM_PHY_TXCAL_CFG, 0xaf);
++		hdmi_tx_write(pll, 0, QSERDES_TX_LANE_MODE, 0x08);
++		hdmi_tx_write(pll, 2, QSERDES_TX_LANE_MODE, 0x09);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL1, 0xa0);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL2, 0x01);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL1, 0xa0);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL2, 0x01);
++	} else {
++		hdmi_tx_write(pll, 0, QSERDES_TX_EMP_POST1_LVL, 0x2f);
++		hdmi_phy_write(phy, REG_HDMI_20NM_PHY_TXCAL_CFG, 0xaf);
++		hdmi_tx_write(pll, 0, QSERDES_TX_LANE_MODE, 0x08);
++		hdmi_tx_write(pll, 2, QSERDES_TX_LANE_MODE, 0x09);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL1, 0x00);
++		hdmi_tx_write(pll, 0, QSERDES_TX_VMODE_CTRL2, 0x00);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL1, 0x00);
++		hdmi_tx_write(pll, 2, QSERDES_TX_VMODE_CTRL2, 0x00);
++	}
++
++	for (i = 0; i < HDMI_8994_NUM_TX_CHANNEL; i++) {
++		hdmi_tx_write(pll, i, QSERDES_TX_PARRATE_REC_DETECT_IDLE_EN, 0x40);
++		hdmi_tx_write(pll, i, QSERDES_TX_TRAN_DRVR_EMP_EN, 0x00);
++	}
++
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x00);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x01);
++	hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x09);
++
++	/* Step 4: Poll PLL_LOCKED -> PLL_READY -> PHY_READY */
++	ret = readl_poll_timeout(pll->mmio_com + QSERDES_COM_RESET_SM,
++				 status, status & BIT(5), 1000, 500000);
++	if (ret) {
++		DRM_DEV_ERROR(dev, "HDMI 20nm PLL lock timeout (pclk=%lu, sm=0x%x)\n",
++			      pclk, status);
++		return -ETIMEDOUT;
++	}
++
++	ret = readl_poll_timeout(pll->mmio_com + QSERDES_COM_RESET_SM,
++				 status, status & BIT(6), 1000, 500000);
++	if (ret) {
++		DRM_DEV_ERROR(dev, "HDMI 20nm PLL ready timeout (pclk=%lu, sm=0x%x)\n",
++			      pclk, status);
++		return -ETIMEDOUT;
++	}
++
++	ret = readl_poll_timeout(phy->mmio + REG_HDMI_20NM_PHY_STATUS,
++				 status, status & BIT(0), 1000, 500000);
++	if (ret) {
++		DRM_DEV_ERROR(dev, "HDMI 20nm PHY ready timeout (pclk=%lu, st=0x%x)\n",
++			      pclk, status);
++		return -ETIMEDOUT;
++	}
++
++	DRM_DEV_INFO(dev, "HDMI 20nm PHY/PLL locked: pclk=%lu Hz vco=%llu Hz band=%u\n",
++		     pclk, vco, tx_band);
++	return 0;
++}
++
++static long hdmi_8994_pll_round_rate(struct clk_hw *hw, unsigned long rate,
++				     unsigned long *parent_rate)
++{
++	if (rate < HDMI_8994_PCLK_MIN_FREQ)
++		return HDMI_8994_PCLK_MIN_FREQ;
++	if (rate > HDMI_8994_PCLK_MAX_FREQ)
++		return HDMI_8994_PCLK_MAX_FREQ;
++	return rate;
++}
++
++static unsigned long hdmi_8994_pll_recalc_rate(struct clk_hw *hw,
++					       unsigned long parent_rate)
++{
++	struct hdmi_pll_8994 *pll = hw_clk_to_pll(hw);
++
++	return pll->rate;
++}
++
++static int hdmi_8994_pll_is_enabled(struct clk_hw *hw)
++{
++	struct hdmi_pll_8994 *pll = hw_clk_to_pll(hw);
++
++	return pll->enabled;
++}
++
++static int hdmi_8994_pll_set_rate(struct clk_hw *hw, unsigned long rate,
++				  unsigned long parent_rate)
++{
++	struct hdmi_pll_8994 *pll = hw_clk_to_pll(hw);
++
++	pll->rate = rate;
++	pll->parent_rate = parent_rate;
++
++	if (pll->enabled)
++		return hdmi_8994_phy_pll_enable(pll, rate, parent_rate);
++
++	return 0;
++}
++
++static int hdmi_8994_pll_prepare(struct clk_hw *hw)
++{
++	struct hdmi_pll_8994 *pll = hw_clk_to_pll(hw);
++	int ret;
++
++	ret = hdmi_8994_phy_pll_enable(pll, pll->rate, pll->parent_rate);
++	if (!ret)
++		pll->enabled = true;
++	return ret;
++}
++
++static void hdmi_8994_pll_unprepare(struct clk_hw *hw)
++{
++	struct hdmi_pll_8994 *pll = hw_clk_to_pll(hw);
++	struct hdmi_phy *phy = pll_get_phy(pll);
++
++	if (phy) {
++		hdmi_phy_write(phy, REG_HDMI_20NM_PHY_CFG, 0x00);
++		hdmi_phy_write(phy, REG_HDMI_20NM_PHY_PD_CTL, 0x00);
++		usleep_range(100, 150);
++	}
++	pll->enabled = false;
++}
++
++static const struct clk_ops hdmi_8994_pll_ops = {
++	.set_rate = hdmi_8994_pll_set_rate,
++	.round_rate = hdmi_8994_pll_round_rate,
++	.recalc_rate = hdmi_8994_pll_recalc_rate,
++	.prepare = hdmi_8994_pll_prepare,
++	.unprepare = hdmi_8994_pll_unprepare,
++	.is_enabled = hdmi_8994_pll_is_enabled,
++};
++
++static const struct clk_parent_data hdmi_8994_pll_parents[] = {
++	{ .fw_name = "xo", .name = "xo_board" },
++};
++
++static const struct clk_init_data hdmi_8994_pll_init = {
++	.name = "hdmipll",
++	.ops = &hdmi_8994_pll_ops,
++	.parent_data = hdmi_8994_pll_parents,
++	.num_parents = ARRAY_SIZE(hdmi_8994_pll_parents),
++	.flags = CLK_IGNORE_UNUSED,
++};
++
++int msm_hdmi_pll_8994_init(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct hdmi_pll_8994 *pll;
++	int i, ret;
++
++	pll = devm_kzalloc(dev, sizeof(*pll), GFP_KERNEL);
++	if (!pll)
++		return -ENOMEM;
++
++	pll->pdev = pdev;
++	pll->rate = 148500000UL;
++	pll->parent_rate = HDMI_8994_DEFAULT_REF_CLOCK;
++
++	pll->mmio_com = msm_ioremap(pdev, "hdmi_pll");
++	if (IS_ERR(pll->mmio_com)) {
++		DRM_DEV_ERROR(dev, "failed to map hdmi_pll\n");
++		return PTR_ERR(pll->mmio_com);
++	}
++
++	for (i = 0; i < HDMI_8994_NUM_TX_CHANNEL; i++) {
++		char name[16];
++
++		snprintf(name, sizeof(name), "hdmi_tx_l%d", i);
++		pll->mmio_tx[i] = msm_ioremap(pdev, name);
++		if (IS_ERR(pll->mmio_tx[i])) {
++			DRM_DEV_ERROR(dev, "failed to map %s\n", name);
++			return PTR_ERR(pll->mmio_tx[i]);
++		}
++	}
++
++	pll->clk_hw.init = &hdmi_8994_pll_init;
++	ret = devm_clk_hw_register(dev, &pll->clk_hw);
++	if (ret) {
++		DRM_DEV_ERROR(dev, "failed to register hdmipll clock: %d\n", ret);
++		return ret;
++	}
++
++	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &pll->clk_hw);
++	if (ret) {
++		DRM_DEV_ERROR(dev, "failed to add hdmipll clock provider: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static const char * const hdmi_phy_8994_reg_names[] = {
++	"vddio",
++	"vcca",
++};
++
++static const char * const hdmi_phy_8994_clk_names[] = {
++	"iface",
++	"alt_iface",
++};
++
++const struct hdmi_phy_cfg msm_hdmi_phy_8994_cfg = {
++	.type = MSM_HDMI_PHY_8994,
++	.reg_names = hdmi_phy_8994_reg_names,
++	.num_regs = ARRAY_SIZE(hdmi_phy_8994_reg_names),
++	.clk_names = hdmi_phy_8994_clk_names,
++	.num_clks = ARRAY_SIZE(hdmi_phy_8994_clk_names),
++};

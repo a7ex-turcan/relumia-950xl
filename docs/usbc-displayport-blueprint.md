@@ -467,3 +467,29 @@ Because PMI8994 GPIOs swing 0–1.8 V, `EN=1` drives HD3SS460's tri-level `EN` p
    - Plug into the USB-C Dell monitor, confirm `tcpm` completes `Discover Identity` → `SVID 0xFF01` → `Enter Mode` → `DP Configure (Pin D)` → `HPD high`, and confirm `anx78xx` reads Dell EDID over DP AUX, trains 1-lane HBR2 (5.4 Gbps), and outputs **1920×1080@60**.
 4. **Phase 4 — Dynamic `HD3SS460` Orientation/Mux Integration:**
    - Wire `uc120` orientation (`Reg 0x07 bit 6`) to `HD3SS460` `POL` (PMI GPIO 8), keeping `EN=1, AMSEL=0` whenever attached so both PC ADB (USB3) and Dell USB-C monitor (USB3 hub + 1-lane DP) work cleanly in either plug orientation.
+
+---
+
+## Live Hardware Verification Log (25 Dec 2026, RAM-Only Day-1 Linux Shell)
+
+All Phases 1 & 2 hardware probes ran **live on the Lumia 950 XL** with the PC USB 3.0 RNDIS link intact and `HD3SS460` untouched (`cityman-usb-ss.dtsi` static Pin D):
+
+- **Phase 1A (`UC120` on `blsp2_spi4`, TLMM `53..56` CS0, `RPM_SMD_DIV_CLK3` 19.2 MHz):**
+  - Confirmed 2-byte full-duplex SPI read turnaround (`rx[0]` cmd cycle + `rx[1]` dummy -> payload at `rx[2]`, auto-incrementing per byte).
+  - Live registers read via `tcpci_cityman_uc120.ko` (`patch 0902`):
+    - `Reg 0x03 = 0xFC` (`IRQ_MASK`), `Reg 0x04 = 0x03` (`MAIN_CTRL`), `Reg 0x05 = 0x40` (**`VBUS_PRESENT = 1`**)
+    - `Reg 0x07 = 0x72` (**`orient = CC2` matching live cable `POL = 1`**, `Rp = 3.0 A`), `Reg 0x0A = 0x84/0x85` (active FPGA signature)
+    - `PMI8994 GPIO 4 (CRESET_B) = 1`, `TLMM 95 (CDONE/INT#) = 1`.
+- **Phase 1B (`ANX7816` on `blsp2_i2c5` `i2c-5`, `DIV_CLK3` 19.2 MHz + PMI8994 GPIO 6/7):**
+  - Sequenced `RESET_N = 0` -> `PD = 0` -> `25 ms` -> `RESET_N = 1`.
+  - Read **`chip_id = 0x7816` (`ver = 0xab`)** live on `TX_P2 (0x39)` regs `0x02..0x04` and woke `RX_P0 (0x3F)`.
+- **Phase 2 (MSM8994 20 nm QSERDES HDMI PHY/PLL + `mmcc` `extpclk_clk_src` fix + MDP5 `INTF3`):**
+  - Ported `drivers/gpu/drm/msm/hdmi/hdmi_phy_8994.c` from W10M `qcdxkm8994.sys` (`0 / 1,170` byte mismatches across all 45 W10M modes) and fixed `mmcc-msm8994.c` `extpclk_clk_src` from `clk_rcg2_ops` to `clk_byte_ops` (`patch 0900`).
+  - `msm_hdmi_phy fd9a8600.phy` locked **`pclk = 148,500,000 Hz` (`VCO = 1,485,000,000 Hz`, `tx_band = 1`)** cleanly; `clk_summary` showed `hdmipll -> extpclk_clk_src -> mdss_extpclk_clk` at `148.5 MHz`.
+  - Live `1920×1080@60` color-bar scanout (`tools/phone/dp-bench.c`) verified on `ANX7816` `RX_P0 (0x3F) 0x14`:
+    - Before modeset: `0x88` (`CLK_DET=0, DE_DET=0`)
+    - During active 1080p60 scanout: **`0x8b` (`CLK_DET=1, DE_DET=1`)** across 6/6 consecutive polls
+    - After CRTC disable: `0x88` (`CLK_DET=0, DE_DET=0`).
+- **Phase 3 (Staged Ready for External Dell USB-C Monitor):**
+  - `patch 0901` (`analogix-anx78xx`: 19.2 MHz XTAL, `20 ms` settle, optional `dvdd10`/`hpd`/`irq`, `DRM_BRIDGE_ATTACH_NO_CONNECTOR`, `.hpd_notify`) and `patch 0902` (sink-only `tcpci_cityman_uc120`) both built into Day-1 and Android kernels and loaded cleanly on live silicon (`analogix_dp.ko`, `analogix-anx78xx.ko`, `tcpm.ko`, `tcpci_cityman_uc120.ko`).
+  - Full monitor overlay staged in `tools/linux/dtso/cityman-usbc-dp.dtso` (leaving `HD3SS460` untouched in static Pin D while attached to PC USB3).

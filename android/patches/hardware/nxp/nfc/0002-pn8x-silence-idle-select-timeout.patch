@@ -1,0 +1,41 @@
+From: relumia-950xl bring-up
+Subject: [PATCH] pn8x: treat 2s idle select() timeout distinctly from I2C read errors
+
+phTmlNfc_i2c_read() polls /dev/pn54x with a 2-second select() timeout so the
+reader thread can notice shutdown or firmware-download switches. Previously
+it returned -1 on a normal idle timeout (the same return code as a real I2C
+read error), causing phTmlNfc_TmlThread() to log "PN54X - Error in I2C Read"
+and sleep 150 ms every 2.15 s continuously whenever NFC is enabled and idle.
+
+Return -2 on normal select() timeout and re-post rxSemaphore without error
+logging or backoff delay; real I2C errors (-1) keep their existing error
+log and backoff unchanged.
+
+diff --git a/pn8x/halimpl/tml/phTmlNfc.cc b/pn8x/halimpl/tml/phTmlNfc.cc
+--- a/pn8x/halimpl/tml/phTmlNfc.cc
++++ b/pn8x/halimpl/tml/phTmlNfc.cc
+@@ -334,7 +334,11 @@ static void* phTmlNfc_TmlThread(void* pParam) {
+         dwNoBytesWrRd =
+             phTmlNfc_i2c_read(gpphTmlNfc_Context->pDevHandle, temp, 260);
+ 
+-        if (-1 == dwNoBytesWrRd) {
++        if (-2 == dwNoBytesWrRd) {
++          /* Normal 2 s idle select() timeout while waiting for controller IRQ */
++          readRetryDelay = 0;
++          sem_post(&gpphTmlNfc_Context->rxSemaphore);
++        } else if (-1 == dwNoBytesWrRd) {
+           NXPLOG_TML_E("PN54X - Error in I2C Read.....\n");
+           if (readRetryDelay < MAX_READ_RETRY_DELAY_IN_MILLISEC) {
+             /*sleep for 30/60/90/120/150 msec between each read trial incase of
+diff --git a/pn8x/halimpl/tml/phTmlNfc_i2c.cc b/pn8x/halimpl/tml/phTmlNfc_i2c.cc
+--- a/pn8x/halimpl/tml/phTmlNfc_i2c.cc
++++ b/pn8x/halimpl/tml/phTmlNfc_i2c.cc
+@@ -148,7 +148,7 @@ int phTmlNfc_i2c_read(void* pDevHandle, uint8_t* pBuffer, int nNbBytesToRead) {
+     return -1;
+   } else if (ret_Select == 0) {
+     NXPLOG_TML_D("i2c select() Timeout");
+-    return -1;
++    return -2;
+   } else {
+     ret_Read = read((intptr_t)pDevHandle, pBuffer, totalBtyesToRead - numRead);
+     if (ret_Read > 0) {

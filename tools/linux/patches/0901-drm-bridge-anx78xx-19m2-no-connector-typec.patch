@@ -1,0 +1,433 @@
+From: relumia-950xl
+Subject: [PATCH 0901] drm/bridge: anx78xx: support 19.2 MHz XTAL, NO_CONNECTOR, and Type-C OOB HPD
+
+Enables Analogix ANX7816 on the Microsoft Lumia 950 XL (cityman):
+- Optional 19.2 MHz XTAL clock (PM8994 DIV_CLK3) with SP_XTAL_FRQ_19M2 and
+  20 ms PD->RESET settle per W10M hdmidpi.sys.
+- Optional dvdd10 regulator, optional hpd-gpios / client->irq, and reuse of
+  the primary I2C client address to avoid -EBUSY on reg=<0x38>.
+- Full DRM_BRIDGE_ATTACH_NO_CONNECTOR support (required by drm/msm HDMI)
+  plus oob_hotplug_event() hook for USB-C DisplayPort Alt-Mode.
+---
+
+diff --git a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c b/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
+--- a/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
++++ b/drivers/gpu/drm/bridge/analogix/analogix-anx78xx.c
+@@ -5,6 +5,7 @@
+  * Based on anx7808 driver obtained from chromeos with copyright:
+  * Copyright(c) 2013, Google Inc.
+  */
++#include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/gpio/consumer.h>
+@@ -55,12 +56,15 @@
+ 
+ struct anx78xx_platform_data {
+ 	struct regulator *dvdd10;
++	struct clk *xtal_clk;
+ 	struct gpio_desc *gpiod_hpd;
+ 	struct gpio_desc *gpiod_pd;
+ 	struct gpio_desc *gpiod_reset;
+ 
+ 	int hpd_irq;
+ 	int intp_irq;
++	u32 xtal_100k;
++	u8 xtal_sel;
+ };
+ 
+ struct anx78xx {
+@@ -83,6 +87,8 @@
+ 	u8 dpcd[DP_RECEIVER_CAP_SIZE];
+ 
+ 	bool powered;
++	bool no_connector;
++	bool oob_hpd;
+ };
+ 
+ static inline struct anx78xx *connector_to_anx78xx(struct drm_connector *c)
+@@ -266,39 +272,41 @@
+ 
+ static int anx78xx_xtal_clk_sel(struct anx78xx *anx78xx)
+ {
++	u32 xtal = anx78xx->pdata.xtal_100k ? anx78xx->pdata.xtal_100k : XTAL_CLK;
++	u8 frq = anx78xx->pdata.xtal_100k ? anx78xx->pdata.xtal_sel : SP_XTAL_FRQ_27M;
+ 	unsigned int value;
+ 	int err;
+ 
+ 	err = regmap_update_bits(anx78xx->map[I2C_IDX_TX_P2],
+ 				 SP_ANALOG_DEBUG2_REG,
+ 				 SP_XTAL_FRQ | SP_FORCE_SW_OFF_BYPASS,
+-				 SP_XTAL_FRQ_27M);
++				 frq);
+ 	if (err)
+ 		return err;
+ 
+ 	err = regmap_write(anx78xx->map[I2C_IDX_TX_P0], SP_DP_AUX_CH_CTRL3_REG,
+-			   XTAL_CLK & SP_WAIT_COUNTER_7_0_MASK);
++			   xtal & SP_WAIT_COUNTER_7_0_MASK);
+ 	if (err)
+ 		return err;
+ 
+ 	err = regmap_write(anx78xx->map[I2C_IDX_TX_P0], SP_DP_AUX_CH_CTRL4_REG,
+-			   ((XTAL_CLK & 0xff00) >> 2) | (XTAL_CLK / 10));
++			   ((xtal & 0xff00) >> 2) | (xtal / 10));
+ 	if (err)
+ 		return err;
+ 
+ 	err = regmap_write(anx78xx->map[I2C_IDX_TX_P0],
+-			   SP_I2C_GEN_10US_TIMER0_REG, XTAL_CLK & 0xff);
++			   SP_I2C_GEN_10US_TIMER0_REG, xtal & 0xff);
+ 	if (err)
+ 		return err;
+ 
+ 	err = regmap_write(anx78xx->map[I2C_IDX_TX_P0],
+ 			   SP_I2C_GEN_10US_TIMER1_REG,
+-			   (XTAL_CLK & 0xff00) >> 8);
++			   (xtal & 0xff00) >> 8);
+ 	if (err)
+ 		return err;
+ 
+ 	err = regmap_write(anx78xx->map[I2C_IDX_TX_P0], SP_AUX_MISC_CTRL_REG,
+-			   XTAL_CLK / 10 - 1);
++			   xtal / 10 - 1);
+ 	if (err)
+ 		return err;
+ 
+@@ -311,7 +319,7 @@
+ 	err = regmap_write(anx78xx->map[I2C_IDX_RX_P0],
+ 			   SP_HDMI_US_TIMER_CTRL_REG,
+ 			   (value & SP_MS_TIMER_MARGIN_10_8_MASK) |
+-			   ((((XTAL_CLK / 10) >> 1) - 2) << 3));
++			   ((((xtal / 10) >> 1) - 2) << 3));
+ 	if (err)
+ 		return err;
+ 
+@@ -472,11 +480,21 @@
+ 	if (WARN_ON(anx78xx->powered))
+ 		return;
+ 
++	if (pdata->xtal_clk) {
++		err = clk_prepare_enable(pdata->xtal_clk);
++		if (err) {
++			DRM_ERROR("Failed to enable xtal clock: %d\n", err);
++			return;
++		}
++		usleep_range(1000, 2000);
++	}
++
+ 	if (pdata->dvdd10) {
+ 		err = regulator_enable(pdata->dvdd10);
+ 		if (err) {
+ 			DRM_ERROR("Failed to enable DVDD10 regulator: %d\n",
+ 				  err);
++			clk_disable_unprepare(pdata->xtal_clk);
+ 			return;
+ 		}
+ 
+@@ -487,9 +505,10 @@
+ 	usleep_range(1000, 2000);
+ 
+ 	gpiod_set_value_cansleep(pdata->gpiod_pd, 0);
+-	usleep_range(1000, 2000);
++	msleep(20);
+ 
+ 	gpiod_set_value_cansleep(pdata->gpiod_reset, 0);
++	usleep_range(2000, 3000);
+ 
+ 	/* Power on registers module */
+ 	anx78xx_set_bits(anx78xx->map[I2C_IDX_TX_P2], SP_POWERDOWN_CTRL_REG,
+@@ -525,6 +544,8 @@
+ 		usleep_range(1000, 2000);
+ 	}
+ 
++	clk_disable_unprepare(pdata->xtal_clk);
++
+ 	anx78xx->powered = false;
+ }
+ 
+@@ -575,18 +596,39 @@
+ {
+ 	struct anx78xx_platform_data *pdata = &anx78xx->pdata;
+ 	struct device *dev = &anx78xx->client->dev;
++	u32 xtal_hz = 27000000;
+ 
+-	/* 1.0V digital core power regulator  */
+-	pdata->dvdd10 = devm_regulator_get(dev, "dvdd10");
+-	if (IS_ERR(pdata->dvdd10)) {
+-		if (PTR_ERR(pdata->dvdd10) != -EPROBE_DEFER)
+-			DRM_ERROR("DVDD10 regulator not found\n");
++	/* Optional reference clock (e.g. 19.2 MHz PM8994 DIV_CLK3 on Lumia 950 XL) */
++	pdata->xtal_clk = devm_clk_get_optional(dev, "xtal");
++	if (IS_ERR(pdata->xtal_clk))
++		return PTR_ERR(pdata->xtal_clk);
+ 
+-		return PTR_ERR(pdata->dvdd10);
++	if (of_property_read_u32(dev->of_node, "clock-frequency", &xtal_hz) &&
++	    pdata->xtal_clk) {
++		unsigned long rate = clk_get_rate(pdata->xtal_clk);
++
++		if (rate)
++			xtal_hz = rate;
+ 	}
++	if (xtal_hz <= 21000000) {
++		pdata->xtal_100k = 192;
++		pdata->xtal_sel = SP_XTAL_FRQ_19M2;
++	} else {
++		pdata->xtal_100k = 270;
++		pdata->xtal_sel = SP_XTAL_FRQ_27M;
++	}
+ 
+-	/* GPIO for HPD */
+-	pdata->gpiod_hpd = devm_gpiod_get(dev, "hpd", GPIOD_IN);
++	/* Optional 1.0V digital core power regulator */
++	pdata->dvdd10 = devm_regulator_get_optional(dev, "dvdd10");
++	if (IS_ERR(pdata->dvdd10)) {
++		if (PTR_ERR(pdata->dvdd10) == -ENODEV)
++			pdata->dvdd10 = NULL;
++		else
++			return PTR_ERR(pdata->dvdd10);
++	}
++
++	/* Optional GPIO for HPD (absent when HPD is delivered over USB-C PD VDM) */
++	pdata->gpiod_hpd = devm_gpiod_get_optional(dev, "hpd", GPIOD_IN);
+ 	if (IS_ERR(pdata->gpiod_hpd))
+ 		return PTR_ERR(pdata->gpiod_hpd);
+ 
+@@ -867,15 +909,59 @@
+ 	.get_modes = anx78xx_get_modes,
+ };
+ 
++static enum drm_connector_status anx78xx_bridge_detect(struct drm_bridge *bridge)
++{
++	struct anx78xx *anx78xx = bridge_to_anx78xx(bridge);
++
++	if (anx78xx->pdata.gpiod_hpd)
++		return gpiod_get_value(anx78xx->pdata.gpiod_hpd) ?
++		       connector_status_connected : connector_status_disconnected;
++
++	return anx78xx->oob_hpd ?
++	       connector_status_connected : connector_status_disconnected;
++}
++
++static const struct drm_edid *anx78xx_bridge_edid_read(struct drm_bridge *bridge,
++						       struct drm_connector *connector)
++{
++	struct anx78xx *anx78xx = bridge_to_anx78xx(bridge);
++	const struct drm_edid *edid = NULL;
++
++	if (!anx78xx->powered)
++		return NULL;
++
++	mutex_lock(&anx78xx->lock);
++	if (!anx78xx_get_downstream_info(anx78xx))
++		edid = drm_edid_read_ddc(connector, &anx78xx->aux.ddc);
++	mutex_unlock(&anx78xx->lock);
++
++	return edid;
++}
++
++static void anx78xx_hpd_notify(struct drm_bridge *bridge,
++			       enum drm_connector_status status)
++{
++	struct anx78xx *anx78xx = bridge_to_anx78xx(bridge);
++
++	mutex_lock(&anx78xx->lock);
++	anx78xx->oob_hpd = (status == connector_status_connected);
++	if (anx78xx->oob_hpd && !anx78xx->powered) {
++		anx78xx_poweron(anx78xx);
++		anx78xx_enable_interrupts(anx78xx);
++	} else if (!anx78xx->oob_hpd && anx78xx->powered) {
++		anx78xx_poweroff(anx78xx);
++		drm_edid_free(anx78xx->drm_edid);
++		anx78xx->drm_edid = NULL;
++	}
++	mutex_unlock(&anx78xx->lock);
++}
++
+ static enum drm_connector_status anx78xx_detect(struct drm_connector *connector,
+ 						bool force)
+ {
+ 	struct anx78xx *anx78xx = connector_to_anx78xx(connector);
+ 
+-	if (!gpiod_get_value(anx78xx->pdata.gpiod_hpd))
+-		return connector_status_disconnected;
+-
+-	return connector_status_connected;
++	return anx78xx_bridge_detect(&anx78xx->bridge);
+ }
+ 
+ static const struct drm_connector_funcs anx78xx_connector_funcs = {
+@@ -893,11 +979,6 @@
+ 	struct anx78xx *anx78xx = bridge_to_anx78xx(bridge);
+ 	int err;
+ 
+-	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR) {
+-		DRM_ERROR("Fix bridge driver to make connector optional!");
+-		return -EINVAL;
+-	}
+-
+ 	/* Register aux channel */
+ 	anx78xx->aux.name = "DP-AUX";
+ 	anx78xx->aux.dev = &anx78xx->client->dev;
+@@ -910,6 +991,11 @@
+ 		return err;
+ 	}
+ 
++	if (flags & DRM_BRIDGE_ATTACH_NO_CONNECTOR) {
++		anx78xx->no_connector = true;
++		return 0;
++	}
++
+ 	err = drm_connector_init(bridge->dev, &anx78xx->connector,
+ 				 &anx78xx_connector_funcs,
+ 				 DRM_MODE_CONNECTOR_DisplayPort);
+@@ -987,7 +1073,7 @@
+ 	mutex_lock(&anx78xx->lock);
+ 
+ 	err = drm_hdmi_avi_infoframe_from_display_mode(&frame,
+-						       &anx78xx->connector,
++						       anx78xx->no_connector ? NULL : &anx78xx->connector,
+ 						       adjusted_mode);
+ 	if (err) {
+ 		DRM_ERROR("Failed to setup AVI infoframe: %d\n", err);
+@@ -1025,6 +1111,9 @@
+ 	.disable = anx78xx_bridge_disable,
+ 	.mode_set = anx78xx_bridge_mode_set,
+ 	.enable = anx78xx_bridge_enable,
++	.detect = anx78xx_bridge_detect,
++	.edid_read = anx78xx_bridge_edid_read,
++	.hpd_notify = anx78xx_hpd_notify,
+ };
+ 
+ static irqreturn_t anx78xx_hpd_threaded_handler(int irq, void *data)
+@@ -1184,8 +1273,13 @@
+ unlock:
+ 	mutex_unlock(&anx78xx->lock);
+ 
+-	if (event)
+-		drm_helper_hpd_irq_event(anx78xx->connector.dev);
++	if (event) {
++		if (anx78xx->no_connector)
++			drm_bridge_hpd_notify(&anx78xx->bridge,
++					      anx78xx_bridge_detect(&anx78xx->bridge));
++		else
++			drm_helper_hpd_irq_event(anx78xx->connector.dev);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -1241,34 +1335,39 @@
+ 		return err;
+ 	}
+ 
+-	pdata->hpd_irq = gpiod_to_irq(pdata->gpiod_hpd);
+-	if (pdata->hpd_irq < 0) {
+-		DRM_ERROR("Failed to get HPD IRQ: %d\n", pdata->hpd_irq);
+-		return -ENODEV;
++	if (pdata->gpiod_hpd) {
++		pdata->hpd_irq = gpiod_to_irq(pdata->gpiod_hpd);
++		if (pdata->hpd_irq < 0) {
++			DRM_ERROR("Failed to get HPD IRQ: %d\n", pdata->hpd_irq);
++			return -ENODEV;
++		}
++	} else {
++		pdata->hpd_irq = 0;
+ 	}
+ 
+ 	pdata->intp_irq = client->irq;
+-	if (!pdata->intp_irq) {
+-		DRM_ERROR("Failed to get CABLE_DET and INTP IRQ\n");
+-		return -ENODEV;
+-	}
+ 
+-	/* Map slave addresses of ANX7814 */
++	/* Map slave addresses of ANX781x (reuse primary client if address matches) */
+ 	i2c_addresses = device_get_match_data(&client->dev);
+ 	for (i = 0; i < I2C_NUM_ADDRESSES; i++) {
+-		struct i2c_client *i2c_dummy;
++		u16 addr7 = i2c_addresses[i] >> 1;
++		struct i2c_client *target = client;
+ 
+-		i2c_dummy = i2c_new_dummy_device(client->adapter,
+-						 i2c_addresses[i] >> 1);
+-		if (IS_ERR(i2c_dummy)) {
+-			err = PTR_ERR(i2c_dummy);
+-			DRM_ERROR("Failed to reserve I2C bus %02x: %d\n",
+-				  i2c_addresses[i], err);
+-			goto err_unregister_i2c;
++		if (addr7 != client->addr) {
++			struct i2c_client *i2c_dummy;
++
++			i2c_dummy = i2c_new_dummy_device(client->adapter, addr7);
++			if (IS_ERR(i2c_dummy)) {
++				err = PTR_ERR(i2c_dummy);
++				DRM_ERROR("Failed to reserve I2C bus %02x: %d\n",
++					  i2c_addresses[i], err);
++				goto err_unregister_i2c;
++			}
++			anx78xx->i2c_dummy[i] = i2c_dummy;
++			target = i2c_dummy;
+ 		}
+ 
+-		anx78xx->i2c_dummy[i] = i2c_dummy;
+-		anx78xx->map[i] = devm_regmap_init_i2c(anx78xx->i2c_dummy[i],
++		anx78xx->map[i] = devm_regmap_init_i2c(target,
+ 						       &anx78xx_regmap_config);
+ 		if (IS_ERR(anx78xx->map[i])) {
+ 			err = PTR_ERR(anx78xx->map[i]);
+@@ -1314,31 +1413,38 @@
+ 		goto err_poweroff;
+ 	}
+ 
+-	err = devm_request_threaded_irq(&client->dev, pdata->hpd_irq, NULL,
+-					anx78xx_hpd_threaded_handler,
+-					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+-					"anx78xx-hpd", anx78xx);
+-	if (err) {
+-		DRM_ERROR("Failed to request CABLE_DET threaded IRQ: %d\n",
+-			  err);
+-		goto err_poweroff;
++	if (pdata->hpd_irq > 0) {
++		err = devm_request_threaded_irq(&client->dev, pdata->hpd_irq, NULL,
++						anx78xx_hpd_threaded_handler,
++						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++						"anx78xx-hpd", anx78xx);
++		if (err) {
++			DRM_ERROR("Failed to request CABLE_DET threaded IRQ: %d\n",
++				  err);
++			goto err_poweroff;
++		}
+ 	}
+ 
+-	err = devm_request_threaded_irq(&client->dev, pdata->intp_irq, NULL,
+-					anx78xx_intp_threaded_handler,
+-					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+-					"anx78xx-intp", anx78xx);
+-	if (err) {
+-		DRM_ERROR("Failed to request INTP threaded IRQ: %d\n", err);
+-		goto err_poweroff;
++	if (pdata->intp_irq > 0) {
++		err = devm_request_threaded_irq(&client->dev, pdata->intp_irq, NULL,
++						anx78xx_intp_threaded_handler,
++						IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++						"anx78xx-intp", anx78xx);
++		if (err) {
++			DRM_ERROR("Failed to request INTP threaded IRQ: %d\n", err);
++			goto err_poweroff;
++		}
+ 	}
+ 
+ 	anx78xx->bridge.funcs = &anx78xx_bridge_funcs;
++	anx78xx->bridge.type = DRM_MODE_CONNECTOR_DisplayPort;
++	anx78xx->bridge.ops = DRM_BRIDGE_OP_DETECT | DRM_BRIDGE_OP_EDID |
++			      DRM_BRIDGE_OP_HPD;
+ 
+ 	drm_bridge_add(&anx78xx->bridge);
+ 
+ 	/* If cable is pulled out, just poweroff and wait for HPD event */
+-	if (!gpiod_get_value(anx78xx->pdata.gpiod_hpd))
++	if (!pdata->gpiod_hpd || !gpiod_get_value(anx78xx->pdata.gpiod_hpd))
+ 		anx78xx_poweroff(anx78xx);
+ 
+ 	return 0;

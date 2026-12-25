@@ -36,10 +36,15 @@ class IrisCamera {
     // Captures one unpacked 8-bit frame (downsampled by 2x to 960x544 for fast CV + preview).
     bool grabFrame(IrFrame& out, int timeoutMs = 600);
 
+    // Non-blocking drain of any already-queued stale frames so the next grabFrame()
+    // is synchronized to a fresh frame boundary (critical before firing the 220 ms IR pulse).
+    int drainFrames(int maxDrain = 4);
+
     // Eye-safe 850 nm IR illuminator (/sys/class/leds/ir:iris):
     // Kernel enforces <= 287.5 mA, 220 ms HW safety cutoff, <= 1800 ms ON, >= 2000 ms cooldown.
     bool setIrIlluminator(bool on, int level = 8);
     int getIrCooldownMs() const;
+    bool waitIrCooldown(int maxWaitMs = 2500) const;
     std::string getIrFaultHex() const;
 
     // Front scanning indicator LED (/sys/class/leds/*:indicator).

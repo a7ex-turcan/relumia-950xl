@@ -19,11 +19,16 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace cityman::iris {
 
@@ -33,7 +38,7 @@ constexpr int kSensorH = 1088;
 constexpr int kOutW = kSensorW / 2;   // 960
 constexpr int kOutH = kSensorH / 2;   // 544
 constexpr uint32_t kMbusY10 = 0x200a; // MEDIA_BUS_FMT_Y10_1X10
-constexpr int kNumBufs = 4;
+constexpr int kNumBufs = 6;
 
 constexpr const char* kIrLedBright = "/sys/class/leds/ir:iris/brightness";
 constexpr const char* kIrLedCooldown = "/sys/class/leds/ir:iris/cooldown_ms";
@@ -310,8 +315,11 @@ void IrisCamera::stop() {
 }
 
 void IrisCamera::setExposureGain(int exposureLines, int analogueGain) {
-    mExposure = std::clamp(exposureLines, 20, 1100);
-    mGain = std::clamp(analogueGain, 56, 448);
+    int newExp = std::clamp(exposureLines, 20, 1100);
+    int newGain = std::clamp(analogueGain, 56, 448);
+    if (mStreaming && newExp == mExposure && newGain == mGain) return;
+    mExposure = newExp;
+    mGain = newGain;
     if (mSiiriFd < 0) return;
 
     struct v4l2_control ctrl {};
@@ -322,6 +330,28 @@ void IrisCamera::setExposureGain(int exposureLines, int analogueGain) {
     ctrl.id = V4L2_CID_ANALOGUE_GAIN;
     ctrl.value = mGain;
     xioctl(mSiiriFd, VIDIOC_S_CTRL, &ctrl);
+}
+
+int IrisCamera::drainFrames(int maxDrain) {
+    if (!mStreaming || mVideoFd < 0) return 0;
+    int drained = 0;
+    while (drained < maxDrain) {
+        struct pollfd pfd {};
+        pfd.fd = mVideoFd;
+        pfd.events = POLLIN;
+        if (poll(&pfd, 1, 0) <= 0) break;
+
+        struct v4l2_plane plane {};
+        struct v4l2_buffer buf {};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        buf.length = 1;
+        buf.m.planes = &plane;
+        if (xioctl(mVideoFd, VIDIOC_DQBUF, &buf) < 0) break;
+        xioctl(mVideoFd, VIDIOC_QBUF, &buf);
+        drained++;
+    }
+    return drained;
 }
 
 bool IrisCamera::grabFrame(IrFrame& out, int timeoutMs) {
@@ -348,30 +378,36 @@ bool IrisCamera::grabFrame(IrFrame& out, int timeoutMs) {
     out.height = kOutH;
     out.y8.resize(static_cast<size_t>(kOutW) * kOutH);
 
-    // Unpack Y10P (4 pixels per 5 bytes; first 4 bytes are top 8 MSBs) with 2x2 downsample.
-    double sum = 0.0;
-    double sumSq = 0.0;
+    // Fast integer Y10P 2x2 downsample (4 pixels per 5 bytes; first 4 bytes are top 8 MSBs)
+    // so VFE1 RDI0 gets its buffer back via VIDIOC_QBUF in ~2 ms with zero underruns.
+    uint64_t sum = 0;
+    uint64_t sumSq = 0;
     for (int y = 0; y < kOutH; y++) {
         const uint8_t* r0 = src + static_cast<size_t>(y * 2) * stride;
         const uint8_t* r1 = r0 + stride;
         uint8_t* dst = out.y8.data() + static_cast<size_t>(y) * kOutW;
+        uint32_t rowSum = 0;
+        uint32_t rowSumSq = 0;
         for (int gx = 0; gx < kSensorW / 4; gx++) {
             const uint8_t* p0 = r0 + gx * 5;
             const uint8_t* p1 = r1 + gx * 5;
-            uint8_t v0 = static_cast<uint8_t>((p0[0] + p0[1] + p1[0] + p1[1] + 2) >> 2);
-            uint8_t v1 = static_cast<uint8_t>((p0[2] + p0[3] + p1[2] + p1[3] + 2) >> 2);
-            dst[gx * 2] = v0;
-            dst[gx * 2 + 1] = v1;
-            sum += v0 + v1;
-            sumSq += static_cast<double>(v0) * v0 + static_cast<double>(v1) * v1;
+            uint32_t v0 = (static_cast<uint32_t>(p0[0]) + p0[1] + p1[0] + p1[1] + 2u) >> 2;
+            uint32_t v1 = (static_cast<uint32_t>(p0[2]) + p0[3] + p1[2] + p1[3] + 2u) >> 2;
+            dst[gx * 2] = static_cast<uint8_t>(v0);
+            dst[gx * 2 + 1] = static_cast<uint8_t>(v1);
+            rowSum += v0 + v1;
+            rowSumSq += v0 * v0 + v1 * v1;
         }
+        sum += rowSum;
+        sumSq += rowSumSq;
     }
 
     xioctl(mVideoFd, VIDIOC_QBUF, &buf);
 
     double n = static_cast<double>(kOutW) * kOutH;
-    out.meanLuma = static_cast<float>(sum / n);
-    double var = std::max(0.0, (sumSq / n) - (out.meanLuma * out.meanLuma));
+    out.meanLuma = static_cast<float>(static_cast<double>(sum) / n);
+    double var = std::max(0.0, (static_cast<double>(sumSq) / n) -
+                               (static_cast<double>(out.meanLuma) * out.meanLuma));
     out.stdDev = static_cast<float>(std::sqrt(var));
     return true;
 }
@@ -391,6 +427,18 @@ bool IrisCamera::setIrIlluminator(bool on, int level) {
 int IrisCamera::getIrCooldownMs() const {
     std::string s = readSysfs(kIrLedCooldown);
     return s.empty() ? 0 : std::atoi(s.c_str());
+}
+
+bool IrisCamera::waitIrCooldown(int maxWaitMs) const {
+    int waited = 0;
+    while (waited < maxWaitMs) {
+        int cd = getIrCooldownMs();
+        if (cd <= 0) return true;
+        int step = std::min(cd + 15, std::min(100, maxWaitMs - waited));
+        std::this_thread::sleep_for(std::chrono::milliseconds(step));
+        waited += step;
+    }
+    return getIrCooldownMs() <= 0;
 }
 
 std::string IrisCamera::getIrFaultHex() const {
