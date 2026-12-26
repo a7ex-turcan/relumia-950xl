@@ -8,7 +8,13 @@
 -->
 <resources>
     <dimen name="qs_corner_radius">4dp</dimen>
+    <dimen name="common_tile_default_active_icon_corner_radius">4dp</dimen>
+    <dimen name="common_tile_default_active_tile_corner_radius">4dp</dimen>
+    <dimen name="common_tile_default_inactive_icon_corner_radius">4dp</dimen>
+    <dimen name="common_tile_default_inactive_tile_corner_radius">4dp</dimen>
+    <dimen name="common_tile_default_tile_height">84dp</dimen>
     <dimen name="notification_corner_radius">2dp</dimen>
+    <dimen name="notification_corner_radius_small">2dp</dimen>
     <dimen name="notification_scrim_corner_radius">0dp</dimen>
     <dimen name="volume_dialog_slider_corner_radius">2dp</dimen>
     <dimen name="bottom_sheet_corner_radius">0dp</dimen>

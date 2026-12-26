@@ -10,4 +10,9 @@
          panel keeps showing its last picture from its own memory. -->
     <bool name="doze_display_state_supported">true</bool>
     <bool name="doze_suspend_display_state_supported">true</bool>
+
+    <!-- Lineage METRO Control Centre (Shade.dc.html):
+         pull a little shows 1 crisp row of 4 square tiles; pull all the way expands the 4-column grid. -->
+    <integer name="quick_qs_paginated_grid_num_rows">1</integer>
+    <integer name="quick_settings_infinite_grid_num_columns">4</integer>
 </resources>

@@ -7,4 +7,7 @@
 -->
 <resources>
     <color name="shade_scrim_background_dark">#FF0B0B0C</color>
+    <color name="shade_panel_fallback">#FF0B0B0C</color>
+    <color name="notification_scrim_fallback">#FF0B0B0C</color>
+    <color name="notification_scrim_base">#FF0B0B0C</color>
 </resources>
