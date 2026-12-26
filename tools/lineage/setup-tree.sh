@@ -175,6 +175,8 @@ EOF
 	stage_apk "MetroPhone"    "$METRO/phone/build/outputs/apk/debug/phone-debug.apk"     "false"
 	stage_apk "MetroIris"     "$METRO/iris/build/outputs/apk/debug/iris-debug.apk"       "false"
 	stage_apk "MetroSettings" "$METRO/settings/build/outputs/apk/debug/settings-debug.apk" "true"
+	stage_apk "MetroMusic"    "$METRO/music/build/outputs/apk/debug/music-debug.apk"     "false"
+	stage_apk "MetroMessages" "$METRO/messages/build/outputs/apk/debug/messages-debug.apk" "false"
 	cat > "$M/privapp-permissions-metro.xml" << 'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>

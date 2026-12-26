@@ -1,3 +1,255 @@
+diff --git a/packages/SystemUI/compose/features/src/com/android/systemui/bouncer/ui/composable/PinBouncer.kt b/packages/SystemUI/compose/features/src/com/android/systemui/bouncer/ui/composable/PinBouncer.kt
+index d5d735cb2..6c7a8bd6c 100644
+--- a/packages/SystemUI/compose/features/src/com/android/systemui/bouncer/ui/composable/PinBouncer.kt
++++ b/packages/SystemUI/compose/features/src/com/android/systemui/bouncer/ui/composable/PinBouncer.kt
+@@ -38,6 +38,8 @@ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.aspectRatio
+ import androidx.compose.foundation.layout.sizeIn
+ import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.foundation.shape.RoundedCornerShape
++import com.android.systemui.shade.ui.ShadeColors
+ import androidx.compose.foundation.text.BasicText
+ import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+ import androidx.compose.material3.MaterialTheme
+@@ -355,9 +357,10 @@ private fun PinPadButton(
+     // Fraction of the total height of the button that the corner radius should be. Note that a
+     // value of 0.5 will make the button a perfect circle while any value below that will make it
+     // into a square with rounded corners.
++    val pinContext = androidx.compose.ui.platform.LocalContext.current
+     val cornerRadiusFraction: Float by
+         animateFloatAsState(
+-            if (isAnimationEnabled && isPressed) 0.25f else 0.5f,
++            if (isAnimationEnabled && isPressed) 0.03f else 0.06f,
+             label = "PinButton round corners",
+             animationSpec = tween(animDurationMillis, easing = animEasing),
+         )
+@@ -366,10 +369,10 @@ private fun PinPadButton(
+         animateColorAsState(
+             when {
+                 isAnimationEnabled && isPressed ->
+-                    colorResource(PinBouncerConstants.Color.bgPressed)
++                    Color(ShadeColors.metroAccentInt(pinContext))
+                 lockscreenTimeoutDeactivatePinPad() && !isEnabled ->
+-                    backgroundColor.copy(alpha = 0.18f)
+-                else -> backgroundColor
++                    Color(0xFF1A1A1D).copy(alpha = 0.30f)
++                else -> Color(0xD91A1A1D)
+             },
+             label = "Pin button container color",
+             animationSpec = colorAnimationSpec,
+@@ -377,11 +380,9 @@ private fun PinPadButton(
+     val contentColor =
+         animateColorAsState(
+             when {
+-                isAnimationEnabled && isPressed ->
+-                    colorResource(PinBouncerConstants.Color.digitPressed)
+                 lockscreenTimeoutDeactivatePinPad() && !isEnabled ->
+-                    foregroundColor.copy(alpha = 0.38f)
+-                else -> foregroundColor
++                    Color.White.copy(alpha = 0.38f)
++                else -> Color.White
+             },
+             label = "Pin button container color",
+             animationSpec = colorAnimationSpec,
+@@ -402,7 +403,7 @@ private fun PinPadButton(
+                         cornerRadius = CornerRadius(cornerRadiusFraction * size.height),
+                     )
+                 }
+-                .clip(CircleShape)
++                .clip(RoundedCornerShape(4.dp))
+                 .pinPadButtonInput(
+                     isEnabled = isEnabled,
+                     onPointerDown = onPointerDown,
+diff --git a/packages/SystemUI/compose/features/src/com/android/systemui/qs/footer/ui/compose/FooterActions.kt b/packages/SystemUI/compose/features/src/com/android/systemui/qs/footer/ui/compose/FooterActions.kt
+index f6bf90e80..3187eceb3 100644
+--- a/packages/SystemUI/compose/features/src/com/android/systemui/qs/footer/ui/compose/FooterActions.kt
++++ b/packages/SystemUI/compose/features/src/com/android/systemui/qs/footer/ui/compose/FooterActions.kt
+@@ -66,7 +66,12 @@ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.graphics.graphicsLayer
+ import androidx.compose.ui.layout.layout
++import android.database.ContentObserver
++import android.os.UserHandle
++import android.provider.Settings
++import androidx.compose.runtime.DisposableEffect
+ import androidx.compose.ui.platform.LocalContext
++import com.android.systemui.shade.ui.ShadeColors
+ import androidx.compose.ui.res.dimensionResource
+ import androidx.compose.ui.res.painterResource
+ import androidx.compose.ui.res.stringResource
+@@ -644,22 +649,39 @@ private fun numberButtonColors(): TextButtonColors {
+ }
+ 
+ @Composable
+-@ReadOnlyComposable
+-private fun buttonColorsForModel(footerAction: FooterActionsButtonViewModel): ButtonColors {
+-    return if (notificationShadeBlur()) {
+-        when (footerAction) {
+-            is FooterActionsButtonViewModel.PowerActionViewModel ->
+-                FooterActionsDefaults.activeButtonColors()
+-            is FooterActionsButtonViewModel.SettingsActionViewModel ->
+-                FooterActionsDefaults.inactiveButtonColors()
+-            is FooterActionsButtonViewModel.UserSwitcherViewModel ->
+-                FooterActionsDefaults.userSwitcherButtonColors()
++private fun rememberMetroFooterAccent(): Color {
++    val context = LocalContext.current
++    val cr = context.contentResolver
++    var accentInt by remember { mutableStateOf(ShadeColors.metroAccentInt(context)) }
++    DisposableEffect(cr) {
++        val observer = object : ContentObserver(null) {
++            override fun onChange(selfChange: Boolean) {
++                context.mainExecutor.execute {
++                    accentInt = ShadeColors.metroAccentInt(context)
++                }
++            }
+         }
+-    } else {
+-        ButtonColors(
+-            icon = footerAction.iconTintFallback?.let { Color(it) } ?: Color.Unspecified,
+-            background = colorAttr(footerAction.backgroundColorFallback),
++        cr.registerContentObserver(
++            Settings.Secure.getUriFor(ShadeColors.METRO_ACCENT_KEY),
++            false,
++            observer,
++            UserHandle.USER_ALL,
+         )
++        onDispose { cr.unregisterContentObserver(observer) }
++    }
++    return Color(accentInt)
++}
++
++@Composable
++private fun buttonColorsForModel(footerAction: FooterActionsButtonViewModel): ButtonColors {
++    val metroAccent = rememberMetroFooterAccent()
++    return when (footerAction) {
++        is FooterActionsButtonViewModel.PowerActionViewModel ->
++            ButtonColors(icon = Color.White, background = metroAccent)
++        is FooterActionsButtonViewModel.SettingsActionViewModel ->
++            ButtonColors(icon = Color.White, background = Color(0xFF26262A))
++        is FooterActionsButtonViewModel.UserSwitcherViewModel ->
++            ButtonColors(icon = Color.Unspecified, background = Color(0xFF26262A))
+     }
+ }
+ 
+@@ -704,18 +726,18 @@ private object FooterActionsDefaults {
+     @ReadOnlyComposable
+     fun blurTextButtonColors(): TextButtonColors =
+         TextButtonColors(
+-            content = MaterialTheme.colorScheme.onSurface,
+-            background = LocalAndroidColorScheme.current.surfaceEffect1,
+-            border = null,
++            content = Color.White,
++            background = Color(0xFF1A1A1D),
++            border = BorderStroke(1.5.dp, Color(0xFF3A3A40)),
+         )
+ 
+     @Composable
+     @ReadOnlyComposable
+     fun textButtonColors(): TextButtonColors =
+         TextButtonColors(
+-            content = colorAttr(R.attr.onShadeInactiveVariant),
+-            background = colorAttr(R.attr.underSurface),
+-            border = BorderStroke(1.dp, colorAttr(R.attr.shadeInactive)),
++            content = Color.White,
++            background = Color(0xFF1A1A1D),
++            border = BorderStroke(1.5.dp, Color(0xFF3A3A40)),
+         )
+ 
+     @Composable
+diff --git a/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt b/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
+index 5ee4b9536..8fe813217 100644
+--- a/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
++++ b/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
+@@ -223,13 +223,22 @@ abstract class DigitalClockTextView(private val clockCtx: ClockContext) :
+             }
+         }
+ 
++    private fun resolveMetroAodColor(): Int {
++        val night = try {
++            android.provider.Settings.Secure.getInt(context.contentResolver, "metro_glance_night_mode", 0) == 1
++        } catch (_: Throwable) {
++            false
++        }
++        return if (night) 0xFFCC1818.toInt() else 0xFF8A8A90.toInt()
++    }
++
+     fun updateColor(lockscreenColor: Int, aodColor: Int = Color.WHITE) {
+         this.lockscreenColor = lockscreenColor
+-        this.aodColor = aodColor
++        this.aodColor = resolveMetroAodColor()
+         lockscreenPaint.color = lockscreenColor
+ 
+         textAnimator.setTextStyle(
+-            TextAnimator.Style(color = if (dozeFraction < 0.5f) lockscreenColor else aodColor)
++            TextAnimator.Style(color = if (dozeFraction < 0.5f) lockscreenColor else this.aodColor)
+         )
+         invalidate()
+     }
+@@ -398,7 +407,7 @@ abstract class DigitalClockTextView(private val clockCtx: ClockContext) :
+             isDozing,
+             TextAnimator.Style(
+                 fVar = fontVariations.getStandard(isDozing),
+-                color = if (isDozing) aodColor else lockscreenColor,
++                color = if (isDozing) resolveMetroAodColor() else lockscreenColor,
+                 textSize = if (isDozing) aodFontSizePx else lockscreenPaint.textSize,
+             ),
+             TextAnimator.Animation(
+@@ -668,7 +677,7 @@ abstract class DigitalClockTextView(private val clockCtx: ClockContext) :
+             isDozing,
+             TextAnimator.Style(
+                 fVar = fontVariations.getStandard(isDozing),
+-                color = if (isDozing) aodColor else lockscreenColor,
++                color = if (isDozing) resolveMetroAodColor() else lockscreenColor,
+                 textSize = if (isDozing) aodFontSizePx else lockscreenPaint.textSize,
+             ),
+         )
+diff --git a/packages/SystemUI/src/com/android/keyguard/NumPadAnimator.java b/packages/SystemUI/src/com/android/keyguard/NumPadAnimator.java
+index 0d246b524..7de9f3c52 100644
+--- a/packages/SystemUI/src/com/android/keyguard/NumPadAnimator.java
++++ b/packages/SystemUI/src/com/android/keyguard/NumPadAnimator.java
+@@ -144,8 +144,11 @@ class NumPadAnimator {
+         boolean shouldUpdateHeight = height != mHeight;
+         mWidth = width;
+         mHeight = height;
+-        mStartRadius = height / 2f;
+-        mEndRadius = height / 4f;
++        float density = mDigitTextView != null
++                ? mDigitTextView.getResources().getDisplayMetrics().density
++                : 3.5f;
++        mStartRadius = 4f * density;
++        mEndRadius = 2f * density;
+         mExpandAnimator.setFloatValues(mStartRadius, mEndRadius);
+         mContractAnimator.setFloatValues(mEndRadius, mStartRadius);
+         // Set initial corner radius.
+@@ -160,24 +163,11 @@ class NumPadAnimator {
+     void reloadColors(Context context) {
+         boolean isNumPadKey = mImageButton == null;
+ 
+-        if (!Flags.bouncerUiRevamp2()) {
+-            int[] customAttrs = {android.R.attr.colorControlNormal};
+-            ContextThemeWrapper ctw = new ContextThemeWrapper(context, mStyle);
+-            @SuppressLint("ResourceType") TypedArray a = ctw.obtainStyledAttributes(customAttrs);
+-
+-            mNormalBackgroundColor = a.getColor(0, context.getColor(NUM_PAD_BACKGROUND));
+-
+-            a.recycle();
+-        } else {
+-            mNormalBackgroundColor = isNumPadKey ? BouncerColors.pinDigitBg(context)
+-                            : BouncerColors.pinActionBg(context);
+-        }
+-
+-        mPressedBackgroundColor = context.getColor(Color.bgPressed);
+-        mTextColorPressed = context.getColor(Color.digitPressed);
+-
++        mNormalBackgroundColor = isNumPadKey ? 0xD91A1A1D : 0xCC26262A;
++        mPressedBackgroundColor = com.android.systemui.shade.ui.ShadeColors.metroAccentInt(context);
++        mTextColorPressed = 0xFFFFFFFF;
+         mBackground.setColor(mNormalBackgroundColor);
+-        mTextColorPrimary = context.getColor(isNumPadKey ? Color.digit : Color.action);
++        mTextColorPrimary = 0xFFFFFFFF;
+         createAnimators();
+     }
+ 
 diff --git a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt b/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
 index 9f143740c..68120640b 100644
 --- a/packages/SystemUI/src/com/android/systemui/brightness/ui/compose/BrightnessSlider.kt
@@ -277,6 +529,23 @@ index 9f143740c..68120640b 100644
      val IconPadding = 6.dp
      val ThumbTrackGapSize = 6.dp
  }
+diff --git a/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt b/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt
+index a3cdd7341..2d44415a0 100644
+--- a/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt
++++ b/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt
+@@ -181,8 +181,11 @@ constructor(
+         }
+ 
+         metricsLogger.action(MetricsProto.MetricsEvent.ACTION_QS_EXPANDED_SETTINGS_LAUNCH)
++        val settingsIntent =
++            context.packageManager.getLaunchIntentForPackage("io.github.a7exturcan.metrosettings")
++                ?: Intent(Settings.ACTION_SETTINGS)
+         activityStarter.startActivity(
+-            Intent(Settings.ACTION_SETTINGS),
++            settingsIntent,
+             true /* dismissShade */,
+             expandable.activityTransitionController(
+                 InteractionJankMonitor.CUJ_SHADE_APP_LAUNCH_FROM_SETTINGS_BUTTON
 diff --git a/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/DefaultLargeTilesRepository.kt b/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/DefaultLargeTilesRepository.kt
 index 9f4d35f60..d4839a5ee 100644
 --- a/packages/SystemUI/src/com/android/systemui/qs/panels/data/repository/DefaultLargeTilesRepository.kt
@@ -789,3 +1058,89 @@ index 22525f492..c4d1b24e6 100644
          mFocusOverlayStroke = getResources().getDimension(R.dimen.notification_focus_stroke_width);
      }
  
+diff --git a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt b/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt
+index 3b5a8e93d..9171310cb 100644
+--- a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt
++++ b/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt
+@@ -40,7 +40,16 @@ import com.android.compose.theme.PlatformTheme
+ import com.android.systemui.common.ui.compose.Icon
+ import com.android.systemui.haptics.slider.SliderHapticFeedbackFilter
+ import com.android.systemui.haptics.slider.compose.ui.SliderHapticsViewModel
++import android.database.ContentObserver
++import android.os.UserHandle
++import android.provider.Settings
++import androidx.compose.runtime.DisposableEffect
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.platform.LocalContext
+ import com.android.systemui.res.R
++import com.android.systemui.shade.ui.ShadeColors
+ import com.android.systemui.volume.dialog.domain.interactor.ExpandedAudioTileDetailsFeatureInteractor
+ import com.android.systemui.volume.dialog.sliders.dagger.VolumeDialogSliderScope
+ import com.android.systemui.volume.dialog.sliders.ui.compose.SliderTrack
+@@ -103,23 +112,35 @@ private fun VolumeDialogSlider(
+             VolumeSliderDimensions.Horizontal
+         },
+ ) {
+-    val colors =
+-        if (isVolumeDialogVertical) {
+-            SliderDefaults.colors(
+-                activeTickColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-                inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-                disabledActiveTickColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-                disabledInactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-            )
+-        } else {
+-            SliderDefaults.colors(
+-                activeTickColor = MaterialTheme.colorScheme.onPrimary,
+-                inactiveTickColor = MaterialTheme.colorScheme.onSurface,
+-                inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-                disabledActiveTickColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-                disabledInactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+-            )
++    val ctx = LocalContext.current
++    var accentInt by remember { mutableStateOf(ShadeColors.metroAccentInt(ctx)) }
++    DisposableEffect(ctx.contentResolver) {
++        val obs = object : ContentObserver(null) {
++            override fun onChange(selfChange: Boolean) {
++                ctx.mainExecutor.execute { accentInt = ShadeColors.metroAccentInt(ctx) }
++            }
+         }
++        ctx.contentResolver.registerContentObserver(
++            Settings.Secure.getUriFor(ShadeColors.METRO_ACCENT_KEY),
++            false,
++            obs,
++            UserHandle.USER_ALL,
++        )
++        onDispose { ctx.contentResolver.unregisterContentObserver(obs) }
++    }
++    val metroAccent = Color(accentInt)
++    val colors =
++        SliderDefaults.colors(
++            thumbColor = Color.White,
++            activeTrackColor = metroAccent,
++            activeTickColor = Color.White,
++            inactiveTrackColor = Color(0xFF26262A),
++            inactiveTickColor = Color.White,
++            disabledThumbColor = Color(0xFF8E8E95),
++            disabledActiveTrackColor = Color(0xFF3A3A40),
++            disabledActiveTickColor = Color(0xFF26262A),
++            disabledInactiveTrackColor = Color(0xFF1A1A1D),
++        )
+     val collectedSliderStateModel by viewModel.state.collectAsStateWithLifecycle(null)
+     val sliderStateModel = collectedSliderStateModel ?: return
+     val interactionSource = remember { MutableInteractionSource() }
+diff --git a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/compose/VolumeDialogSliderTrack.kt b/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/compose/VolumeDialogSliderTrack.kt
+index 28557c854..4070bc132 100644
+--- a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/compose/VolumeDialogSliderTrack.kt
++++ b/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/compose/VolumeDialogSliderTrack.kt
+@@ -55,7 +55,7 @@ fun SliderTrack(
+     modifier: Modifier = Modifier,
+     colors: SliderColors = SliderDefaults.colors(),
+     thumbTrackGapSize: Dp = 6.dp,
+-    trackCornerSize: Dp = 12.dp,
++    trackCornerSize: Dp = 4.dp,
+     trackInsideCornerSize: Dp = 2.dp,
+     trackSize: Dp = 40.dp,
+     isVertical: Boolean = false,

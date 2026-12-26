@@ -17,6 +17,8 @@
     <dimen name="notification_corner_radius_small">2dp</dimen>
     <dimen name="notification_scrim_corner_radius">0dp</dimen>
     <dimen name="volume_dialog_slider_corner_radius">2dp</dimen>
+    <dimen name="volume_dialog_background_corner_radius">4dp</dimen>
+    <dimen name="global_actions_corner_radius">4dp</dimen>
     <dimen name="bottom_sheet_corner_radius">0dp</dimen>
     <dimen name="overlay_button_corner_radius">0dp</dimen>
     <dimen name="overlay_action_container_corner_radius">2dp</dimen>
