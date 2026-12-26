@@ -2129,34 +2129,35 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
                             unpackRaw12Row(rawOver.data() + static_cast<size_t>(syO) * bpl, kFullW, rO.data());
                             for (int x = 0; x < kFullW; x++) {
                                 const int p0 = r0[x];
-                                const float v0 = std::max(0.0f, static_cast<float>(p0 - 256));
+                                // RDI0 RAW12P carries 10-bit IMX230 sensor values (0..1023, BLC=64).
+                                const float v0 = std::max(0.0f, static_cast<float>(p0 - kBlackLevel));
                                 float fused = v0;
-                                if (p0 >= 3100) {
+                                if (p0 >= 780) {
                                     const int sxU = std::clamp(x + dxU, 0, kFullW - 1);
-                                    const float vu = std::max(0.0f, static_cast<float>(rU[sxU] - 256)) * ratioUnder;
-                                    const float t = std::clamp((static_cast<float>(p0) - 3100.0f) / 700.0f, 0.0f, 1.0f);
+                                    const float vu = std::max(0.0f, static_cast<float>(rU[sxU] - kBlackLevel)) * ratioUnder;
+                                    const float t = std::clamp((static_cast<float>(p0) - 780.0f) / 180.0f, 0.0f, 1.0f);
                                     float ext = v0 * (1.0f - t) + vu * t;
-                                    // Smooth highlight rolloff above 3000 linear into [3000..3839]
-                                    if (ext > 3000.0f) {
-                                        float over = ext - 3000.0f;
-                                        ext = 3000.0f + (839.0f * over) / (over + 839.0f);
+                                    // Smooth highlight rolloff above 740 linear into [740..959]
+                                    if (ext > 740.0f) {
+                                        float over = ext - 740.0f;
+                                        ext = 740.0f + (219.0f * over) / (over + 219.0f);
                                     }
                                     fused = ext;
                                     lHl++;
-                                } else if (p0 <= 1150) {
+                                } else if (p0 <= 280) {
                                     const int sxO = std::clamp(x + dxO, 0, kFullW - 1);
                                     const int pO = rO[sxO];
-                                    if (pO < 3650) {
-                                        const float vo = std::max(0.0f, static_cast<float>(pO - 256)) * invRatioOver;
-                                        const float thr = std::max(96.0f, v0 * 0.35f);
+                                    if (pO < 920) {
+                                        const float vo = std::max(0.0f, static_cast<float>(pO - kBlackLevel)) * invRatioOver;
+                                        const float thr = std::max(24.0f, v0 * 0.35f);
                                         if (std::fabs(vo - v0) <= thr) {
-                                            const float wO = std::clamp((1150.0f - static_cast<float>(p0)) / 650.0f, 0.0f, 0.72f);
+                                            const float wO = std::clamp((280.0f - static_cast<float>(p0)) / 160.0f, 0.0f, 0.72f);
                                             fused = v0 * (1.0f - wO) + vo * wO;
                                             lSh++;
                                         }
                                     }
                                 }
-                                rOut[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(fused + 256.5f), 0, 4095));
+                                rOut[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(fused + static_cast<float>(kBlackLevel) + 0.5f), 0, 1023));
                             }
                             packRaw12Row(rOut.data(), kFullW, outRaw.data() + static_cast<size_t>(y) * bpl);
                         }
