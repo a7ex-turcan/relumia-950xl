@@ -58,11 +58,13 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/emulated_storage.mk)
 # Init, fstab
 PRODUCT_PACKAGES += \
     cityman-audio.sh \
+    cityman-chg-watch \
     cityman-chg-watch.sh \
     cityman-dp.sh \
     cityman-modem.sh \
     cityman-prof.sh \
     cityman-root.sh \
+    cityman-usb-heal \
     cityman-usb-heal.sh \
     cityman-wlan.sh \
     cityman-btaddr \

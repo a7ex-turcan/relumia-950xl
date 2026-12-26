@@ -23,6 +23,28 @@ prebuilt_etc {
     vendor: true,
 }
 
+cc_binary {
+    name: "cityman-usb-heal",
+    srcs: ["cityman-usb-heal.c"],
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_binary {
+    name: "cityman-chg-watch",
+    srcs: ["cityman-chg-watch.c"],
+    vendor: true,
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
 sh_binary {
     name: "cityman-usb-heal.sh",
     src: "cityman-usb-heal.sh",

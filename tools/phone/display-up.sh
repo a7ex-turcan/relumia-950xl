@@ -18,6 +18,8 @@ for m in drm drm_kms_helper drm_display_helper drm_exec gpu-sched mdt_loader drm
 	else insmod $M/$m.ko || exit 1; fi
 done
 grep -q '^ocmem ' /proc/modules || insmod $M/ocmem.ko || exit 1
+grep -q '^analogix_dp ' /proc/modules || [ ! -f $M/analogix_dp.ko ] || insmod $M/analogix_dp.ko || exit 1
+grep -q '^analogix_anx78xx ' /proc/modules || [ ! -f $M/analogix-anx78xx.ko ] || insmod $M/analogix-anx78xx.ko || exit 1
 grep -q '^msm ' /proc/modules || insmod $M/msm.ko || exit 1
 insmod $M/panel-microsoft-cityman.ko || exit 1
 sleep 2

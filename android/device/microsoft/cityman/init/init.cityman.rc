@@ -64,11 +64,17 @@ on post-fs
     chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_ccm
     chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_gamma
     chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_lsc
+    chown cameraserver camera /sys/module/qcom_camss/parameters/vfe46_pdaf
+    chown cameraserver camera /sys/module/ccs/parameters/imx230_pdaf
+    chown cameraserver camera /sys/module/ccs/parameters/imx230_pdaf_roi
     chown cameraserver camera /sys/bus/i2c/devices/7-003e/ois_mode
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_wb
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_ccm
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_gamma
     chmod 0664 /sys/module/qcom_camss/parameters/vfe46_lsc
+    chmod 0664 /sys/module/qcom_camss/parameters/vfe46_pdaf
+    chmod 0664 /sys/module/ccs/parameters/imx230_pdaf
+    chmod 0664 /sys/module/ccs/parameters/imx230_pdaf_roi
     chmod 0664 /sys/bus/i2c/devices/7-003e/ois_mode
     # Let the Iris biometric HAL (user system, group camera) drive the eye-safe 850 nm IR LED and scanning indicator
     chown system system /sys/class/leds/ir:iris/brightness
@@ -289,7 +295,7 @@ service cityman_logcat /vendor/bin/sh -c "timeout 900 /system/bin/logcat -b main
 on boot
     start cityman_usb_heal
 
-service cityman_usb_heal /vendor/bin/cityman-usb-heal.sh
+service cityman_usb_heal /vendor/bin/cityman-usb-heal
     user root
     group root
     disabled
@@ -306,7 +312,7 @@ service cityman_wdfeed /vendor/bin/cityman-wdfeed
 # Raises the charger's USB input limit and watches the battery (#51): started at post-fs, above.
 # Not oneshot: a restart after a stop stays stopped (debug.cityman.chg_state); at the shutdown
 # init's SIGTERM puts 500 mA back
-service cityman_chg_watch /vendor/bin/cityman-chg-watch.sh
+service cityman_chg_watch /vendor/bin/cityman-chg-watch
     user root
     group root
     disabled

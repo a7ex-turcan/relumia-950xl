@@ -29,6 +29,148 @@ Sony IMX230 (module 0x0a/0xeaca rev 5, sensor 0x0230):
    hot pixels and embedded PDAF shield pixels in hardware.
 --- a/drivers/media/i2c/ccs/ccs-core.c
 +++ b/drivers/media/i2c/ccs/ccs-core.c
+@@ -29,6 +29,141 @@
+ 
+ #include "ccs.h"
+ 
++static bool imx230_pdaf;
++module_param(imx230_pdaf, bool, 0664);
++MODULE_PARM_DESC(imx230_pdaf, "Enable Sony IMX230 Area-Mode on-sensor PDAF (DT=0x36)");
++
++static unsigned int imx230_pdaf_roi_cfg[5] = { 0, 0, 0, 5344, 4016 };
++static int imx230_pdaf_roi_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int m = 0, x = 0, y = 0, w = 5344, h = 4016;
++
++	if (sscanf(val, "%u,%u,%u,%u,%u", &m, &x, &y, &w, &h) < 5)
++		return -EINVAL;
++	if (m > 2 || w < 64 || h < 64)
++		return -EINVAL;
++	imx230_pdaf_roi_cfg[0] = m;
++	imx230_pdaf_roi_cfg[1] = x;
++	imx230_pdaf_roi_cfg[2] = y;
++	imx230_pdaf_roi_cfg[3] = w;
++	imx230_pdaf_roi_cfg[4] = h;
++	return 0;
++}
++
++static int imx230_pdaf_roi_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%u,%u,%u,%u,%u\n",
++			  imx230_pdaf_roi_cfg[0], imx230_pdaf_roi_cfg[1],
++			  imx230_pdaf_roi_cfg[2], imx230_pdaf_roi_cfg[3],
++			  imx230_pdaf_roi_cfg[4]);
++}
++
++static const struct kernel_param_ops imx230_pdaf_roi_ops = {
++	.set = imx230_pdaf_roi_set,
++	.get = imx230_pdaf_roi_get,
++};
++module_param_cb(imx230_pdaf_roi, &imx230_pdaf_roi_ops, NULL, 0664);
++
++/* Sony IMX230 Area-Mode PDAF MSR init decoded from W10M 0AEACA05.dcc Block 0x0000 */
++static const struct { u16 reg; u8 val; } imx230_pdaf_init_seq[] = {
++	{ 0x69bb, 0x01 }, { 0x69c4, 0x01 }, { 0x69c6, 0x01 }, { 0x7300, 0x00 },
++	{ 0x4890, 0x01 }, { 0x4800, 0x0e }, { 0x69bc, 0x05 }, { 0x69bd, 0x05 },
++	{ 0x69c1, 0x00 }, { 0x3198, 0x0f }, { 0x31a0, 0x04 }, { 0x31a1, 0x03 },
++	{ 0x31a2, 0x02 }, { 0x31a3, 0x01 }, { 0x31e4, 0x02 }, { 0x6953, 0x01 },
++	{ 0x31a8, 0x18 }, { 0x6962, 0x3a }, { 0x69cd, 0x3a },
++	/* 20-byte DSP/SPC table 0xD000..0xD013 */
++	{ 0xd000, 0xda }, { 0xd001, 0xda }, { 0xd002, 0x7b }, { 0xd003, 0x00 },
++	{ 0xd004, 0x55 }, { 0xd005, 0x34 }, { 0xd006, 0x21 }, { 0xd007, 0x00 },
++	{ 0xd008, 0x1c }, { 0xd009, 0x80 }, { 0xd00a, 0xfe }, { 0xd00b, 0xc5 },
++	{ 0xd00c, 0x55 }, { 0xd00d, 0xdc }, { 0xd00e, 0xb6 }, { 0xd00f, 0x00 },
++	{ 0xd010, 0x31 }, { 0xd011, 0x02 }, { 0xd012, 0x4a }, { 0xd013, 0x0e },
++	/* Engine & bottom MIPI DT=0x36 ancillary stats enable */
++	{ 0x3a21, 0x00 }, { 0x3000, 0x74 }, { 0x3006, 0x01 }, { 0x3007, 0x02 },
++	{ 0x31e0, 0x03 }, { 0x31e1, 0xff }, { 0x3a22, 0x20 }, { 0x3a27, 0x01 },
++	{ 0x3a28, 0x01 }, { 0x3a29, 0x00 }, { 0x3a2a, 0x01 }, { 0x3a2b, 0x01 },
++	{ 0x3a2c, 0x01 }, { 0x3a2d, 0x00 }, { 0x3a2e, 0x00 }, { 0x3a37, 0x00 },
++	{ 0x6914, 0x01 }, { 0x3050, 0x00 }, { 0x6902, 0x00 }, { 0x6915, 0x01 },
++	{ 0x3a39, 0x00 }, { 0x3011, 0x00 }, { 0x3000, 0x64 }, { 0x3013, 0x00 },
++	{ 0x3121, 0x01 }, { 0x3001, 0x01 }, { 0x3123, 0x01 }, { 0x3004, 0x00 },
++	{ 0x30a2, 0x00 },
++};
++
++static void ccs_imx230_configure_pdaf(struct ccs_sensor *sensor)
++{
++	unsigned int i;
++	u16 woi_w = sensor->pa_src.width;
++	u16 out_h = sensor->src_src.height;
++	u16 x0 = sensor->pa_src.left;
++	u16 y0 = sensor->pa_src.top;
++	u16 x1 = x0 + woi_w - 1;
++	u16 y1 = y0 + sensor->pa_src.height - 1;
++	u8 bin_log2 = 0;
++
++	if (sensor->minfo.sensor_model_id != 0x0230)
++		return;
++
++	if (!imx230_pdaf) {
++		ccs_write_addr(sensor, CCI_REG8(0x3121), 0x00);
++		ccs_write_addr(sensor, CCI_REG8(0x3123), 0x00);
++		return;
++	}
++
++	if (sensor->binning_horizontal >= 4)
++		bin_log2 = 2;
++	else if (sensor->binning_horizontal >= 2)
++		bin_log2 = 1;
++
++	for (i = 0; i < ARRAY_SIZE(imx230_pdaf_init_seq); i++)
++		ccs_write_addr(sensor, CCI_REG8(imx230_pdaf_init_seq[i].reg),
++			       imx230_pdaf_init_seq[i].val);
++
++	/* Per-mode WOI & binning coordinate mirror (0x3A21..0x3A39) */
++	ccs_write_addr(sensor, CCI_REG8(0x3a21), 0x00);
++	ccs_write_addr(sensor, CCI_REG8(0x3a22), 0x20);
++	ccs_write_addr(sensor, CCI_REG16(0x3a23), woi_w);
++	ccs_write_addr(sensor, CCI_REG16(0x3a25), out_h);
++	ccs_write_addr(sensor, CCI_REG16(0x3a2f), x0);
++	ccs_write_addr(sensor, CCI_REG16(0x3a31), y0);
++	ccs_write_addr(sensor, CCI_REG16(0x3a33), x1);
++	ccs_write_addr(sensor, CCI_REG16(0x3a35), y1);
++	ccs_write_addr(sensor, CCI_REG8(0x3a38), bin_log2);
++	ccs_write_addr(sensor, CCI_REG8(0x3a39), 0x00);
++	ccs_write_addr(sensor, CCI_REG8(0x6914), 0x01);
++	ccs_write_addr(sensor, CCI_REG8(0x3006), 0x01);
++	ccs_write_addr(sensor, CCI_REG8(0x31e0), 0x03);
++	ccs_write_addr(sensor, CCI_REG8(0x3123), 0x01);
++	ccs_write_addr(sensor, CCI_REG8(0x3013), 0x00);
++
++	/* Area-Mode ROI configuration (default: 0 = 16x12 grid over active WOI) */
++	ccs_write_addr(sensor, CCI_REG8(0x31b0), imx230_pdaf_roi_cfg[0]);
++	if (imx230_pdaf_roi_cfg[0] == 2) {
++		u16 rx = clamp_t(u16, imx230_pdaf_roi_cfg[1], x0, x1 - 64);
++		u16 ry = clamp_t(u16, imx230_pdaf_roi_cfg[2], y0, y1 - 64);
++		u16 rx1 = min_t(u16, x1, rx + imx230_pdaf_roi_cfg[3]);
++		u16 ry1 = min_t(u16, y1, ry + imx230_pdaf_roi_cfg[4]);
++
++		ccs_write_addr(sensor, CCI_REG8(0x31b4), 0x01);
++		ccs_write_addr(sensor, CCI_REG16(0x3158), rx);
++		ccs_write_addr(sensor, CCI_REG16(0x315a), ry);
++		ccs_write_addr(sensor, CCI_REG16(0x315c), rx1);
++		ccs_write_addr(sensor, CCI_REG16(0x315e), ry1);
++	} else {
++		u16 out_w = sensor->src_src.width;
++		u16 cols = (imx230_pdaf_roi_cfg[0] == 1) ? 16 : 8;
++		u16 rows = (imx230_pdaf_roi_cfg[0] == 1) ? 12 : 6;
++		u16 cell_w = max_t(u16, 32, (out_w / cols) & ~1);
++		u16 cell_h = max_t(u16, 32, (out_h / rows) & ~1);
++		u16 gx0 = (out_w > cell_w * cols) ? ((out_w - cell_w * cols) / 2) : 0;
++		u16 gy0 = (out_h > cell_h * rows) ? ((out_h - cell_h * rows) / 2) : 0;
++
++		ccs_write_addr(sensor, CCI_REG8(0x31b0), 0x00);
++		ccs_write_addr(sensor, CCI_REG16(0x3150), gx0);
++		ccs_write_addr(sensor, CCI_REG16(0x3152), gy0);
++		ccs_write_addr(sensor, CCI_REG16(0x3154), cell_w);
++		ccs_write_addr(sensor, CCI_REG16(0x3156), cell_h);
++	}
++}
++
+ #define CCS_ALIGN_DIM(dim, flags)	\
+ 	((flags) & V4L2_SEL_FLAG_GE	\
+ 	 ? ALIGN((dim), 2)		\
 @@ -516,9 +516,10 @@
  static void __ccs_update_exposure_limits(struct ccs_sensor *sensor)
  {
@@ -149,3 +291,12 @@ Sony IMX230 (module 0x0a/0xeaca rev 5, sensor 0x0230):
  
  	/* Digital crop */
  	if (CCS_LIM(sensor, DIGITAL_CROP_CAPABILITY)
+@@ -1888,6 +1914,8 @@
+ 		goto out;
+ 	}
+ 
++	ccs_imx230_configure_pdaf(sensor);
++
+ 	rval = ccs_write(sensor, MODE_SELECT, CCS_MODE_SELECT_STREAMING);
+ 
+ out:

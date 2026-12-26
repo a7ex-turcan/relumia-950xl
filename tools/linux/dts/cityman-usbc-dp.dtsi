@@ -2,21 +2,25 @@
 /*
  * cityman (Lumia 950 XL): USB-C DisplayPort Alt-Mode hardware nodes (#20).
  *
- * Exposes UC120 PD PHY (blsp2_spi4) and ANX7816 bridge (blsp2_i2c5) in base DT
- * with strict remote-safety isolation:
- * - Neither tcpci_cityman_uc120 nor analogix-anx78xx is in modules.load; both
- *   stay unloaded and at 0 power draw when persist.debug.cityman.dp=0.
- * - connector uses data-role="dual" + PDO_FIXED_DATA_SWAP|USB_COMM (0x06019096)
- *   so tcpm can accept/initiate DR_Swap with USB-C monitors (without
- *   usb-role-switch, dwc3 stays strictly peripheral), links displayport=<&anx7816>
- *   for OOB HPD delivery, and advertises Pin Assignment D only (0x00000846).
- * - mdss_hdmi / mdss_hdmi_phy / MultiMedia4 stay in tools/linux/dtso/cityman-usbc-dp.dtso
- *   for physical monitor testing so single-display Android boots avoid the mainline
- *   mdp5 dual-CRTC enable_count runtime-PM imbalance when DP-1 is disconnected.
+ * Promotes the complete Phase-3 DP hardware graph directly into the base DTB
+ * (paired with kernel patch 0050 fixing MDP5 runtime-suspend IRQ quiesce and
+ * skipping MSM HDMI HPD when ANX7816 owns DRM_BRIDGE_OP_HPD):
+ * - Zero idle power regression: when no external monitor is attached, ANX7816
+ *   powers off at probe, mdss_hdmi skips msm_hdmi_hpd_enable() (usage_count=0),
+ *   and MDSS_GDSC + ICC collapse cleanly when the internal panel turns off.
+ * - Plug-and-play Monday workflow: no DTB overlay swap or reboot needed;
+ *   enabling persist.debug.cityman.dp=1 loads tcpm/typec_displayport/UC120.
+ * - Audio PCM ordering: cityman-audio.dtsi registers MultiMedia1..3 (0..2) and
+ *   CS-Voice (3); this file appends MultiMedia4 (hw:0,4) + HDMI_RX BE DAI.
  */
+#include <dt-bindings/clock/qcom,dsi-phy-28nm.h>
+#include <dt-bindings/clock/qcom,gcc-msm8994.h>
+#include <dt-bindings/clock/qcom,mmcc-msm8994.h>
 #include <dt-bindings/clock/qcom,rpmcc.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
 
 &tlmm {
 	cityman_spi10_default: cityman-spi10-default-state {
@@ -72,5 +76,155 @@
 		clock-frequency = <19200000>;
 		pd-gpios = <&pmi8994_gpios 6 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&pmi8994_gpios 7 GPIO_ACTIVE_LOW>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				anx7816_in: endpoint {
+					remote-endpoint = <&mdss_hdmi_out>;
+				};
+			};
+		};
+	};
+};
+
+&mmcc {
+	clocks = <&xo_board>,
+		 <&gcc GPLL0_OUT_MMSSCC>,
+		 <&rpmcc RPM_SMD_MMSSNOC_AHB_CLK>,
+		 <&rpmcc RPM_SMD_GFX3D_CLK_SRC>,
+		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi1_phy DSI_BYTE_PLL_CLK>,
+		 <&mdss_hdmi_phy>;
+};
+
+&mdss {
+	mdss_hdmi_phy: phy@fd9a8600 {
+		compatible = "qcom,hdmi-phy-8994";
+		reg = <0xfd9a8600 0x400>,
+		      <0xfd9a8a00 0x200>,
+		      <0xfd9a8c00 0x200>,
+		      <0xfd9a8e00 0x200>,
+		      <0xfd9a9000 0x200>,
+		      <0xfd9a9200 0x200>;
+		reg-names = "hdmi_pll",
+			    "hdmi_tx_l0",
+			    "hdmi_tx_l1",
+			    "hdmi_tx_l2",
+			    "hdmi_tx_l3",
+			    "hdmi_phy";
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&xo_board>;
+		clock-names = "iface", "alt_iface", "xo";
+
+		vddio-supply = <&vreg_l12a_1p8>;
+		vcca-supply = <&vreg_l28a_1p0>;
+
+		power-domains = <&mmcc MDSS_GDSC>;
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+	};
+
+	mdss_hdmi: hdmi-tx@fd9a8000 {
+		compatible = "qcom,hdmi-tx-8994";
+		reg = <0xfd9a8000 0x50c>;
+		reg-names = "core_physical";
+
+		interrupt-parent = <&mdss>;
+		interrupts = <8>;
+
+		clocks = <&mmcc MDSS_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_AHB_CLK>,
+			 <&mmcc MDSS_HDMI_CLK>,
+			 <&mmcc MDSS_EXTPCLK_CLK>,
+			 <&mmcc MDSS_MDP_CLK>;
+		clock-names = "iface",
+			      "alt_iface",
+			      "core",
+			      "extp",
+			      "mdp_core";
+
+		core-vdda-supply = <&vreg_l12a_1p8>;
+		core-vcc-supply = <&vreg_l28a_1p0>;
+
+		phys = <&mdss_hdmi_phy>;
+		phy-names = "hdmi";
+
+		power-domains = <&mmcc MDSS_GDSC>;
+		#sound-dai-cells = <1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				mdss_hdmi_in: endpoint {
+					remote-endpoint = <&mdp5_intf3_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				mdss_hdmi_out: endpoint {
+					remote-endpoint = <&anx7816_in>;
+				};
+			};
+		};
+	};
+};
+
+&mdss_mdp {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@3 {
+			reg = <3>;
+			mdp5_intf3_out: endpoint {
+				remote-endpoint = <&mdss_hdmi_in>;
+			};
+		};
+	};
+};
+
+&q6afedai {
+	dai@8 {
+		reg = <HDMI_RX>;
+	};
+};
+
+&q6asmdai {
+	dai@3 {
+		reg = <3>;
+	};
+};
+
+&{/sound} {
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	hdmi-dai-link {
+		link-name = "HDMI";
+		cpu {
+			sound-dai = <&q6afedai HDMI_RX>;
+		};
+		platform {
+			sound-dai = <&q6routing>;
+		};
+		codec {
+			sound-dai = <&mdss_hdmi 0>;
+		};
 	};
 };

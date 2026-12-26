@@ -38,7 +38,7 @@ diff -urN a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
 diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 --- a/sound/soc/qcom/qdsp6/q6voice.c	1970-01-01 00:00:00.000000000 +0000
 +++ b/sound/soc/qcom/qdsp6/q6voice.c	2026-12-25 16:57:30.897622824 +0000
-@@ -0,0 +1,749 @@
+@@ -0,0 +1,771 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm Q6Voice Core Voice Driver (CVD) for MSM8994 (Lumia 950 XL, #18).
@@ -608,8 +608,30 @@ diff -urN a/sound/soc/qcom/qdsp6/q6voice.c b/sound/soc/qcom/qdsp6/q6voice.c
 +	return 0;
 +}
 +
++static const struct snd_pcm_hardware q6voice_pcm_hardware = {
++	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID,
++	.formats = SNDRV_PCM_FMTBIT_S16_LE,
++	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_48000,
++	.rate_min = 8000,
++	.rate_max = 48000,
++	.channels_min = 1,
++	.channels_max = 2,
++	.buffer_bytes_max = 8192,
++	.period_bytes_min = 320,
++	.period_bytes_max = 4096,
++	.periods_min = 2,
++	.periods_max = 4,
++};
++
++static int q6voice_pcm_open(struct snd_soc_component *component,
++			    struct snd_pcm_substream *substream)
++{
++	return snd_soc_set_runtime_hwparams(substream, &q6voice_pcm_hardware);
++}
++
 +static const struct snd_soc_component_driver q6voice_component = {
 +	.name = "q6voice-dai",
++	.open = q6voice_pcm_open,
 +	.controls = q6voice_controls,
 +	.num_controls = ARRAY_SIZE(q6voice_controls),
 +	.dapm_widgets = q6voice_widgets,

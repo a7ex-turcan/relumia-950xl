@@ -1,0 +1,405 @@
+From: relumia-950xl
+Subject: [PATCH 0050] drm/msm: quiesce MDP5 IRQs on runtime suspend and skip HDMI HPD when next_bridge handles it
+
+Fixes the MDP5 WARN_ON(enable_count <= 0) IRQ storm and MDSS_GDSC idle
+power regression when mdss_hdmi is present alongside dual-DSI:
+
+1. MDP5 runtime PM / IRQ quiesce (mdp5_kms.h, mdp5_kms.c, mdp5_irq.c):
+   - In mdp5_disable(), if the MDP5 IRQ is installed, call disable_irq()
+     (draining any in-flight mdp5_irq() on all CPUs while enable_count > 0
+     and clocks are still on), then mask REG_MDP5_INTR_EN = 0 and clear
+     REG_MDP5_INTR_CLEAR before decrementing enable_count and turning off
+     clocks/ICC.
+   - In mdp5_enable(), after enabling ICC/clocks and incrementing
+     enable_count, clear stale INTR_CLEAR, restore REG_MDP5_INTR_EN via
+     mdp_irq_update(), and call enable_irq().
+   - Guard with irq_installed (set in mdp5_irq_postinstall(), cleared in
+     mdp5_irq_uninstall()) so early probe and module unload never unbalance
+     IRQ enable depth.
+
+2. MDP5 CRTC disable / flush / cursor IRQ leaks (mdp5_crtc.c):
+   - In mdp5_crtc_atomic_disable(), flush_workqueue(priv->wq) after
+     drm_crtc_vblank_off() so async vblank_ctrl_worker(false) clears
+     vblank_mask before pm_runtime_put_sync(), and unregister
+     mdp5_crtc->vblank (clearing pending).
+   - In mdp5_crtc_atomic_flush(), do not program/flush or re-arm
+     PENDING_FLIP on an inactive CRTC (!crtc->state->active); deliver any
+     stray crtc->state->event immediately and return.
+   - In mdp5_crtc_cursor_set(), call request_pending() before
+     pm_runtime_put_sync().
+
+3. HDMI HPD / runtime PM when next_bridge owns HPD (hdmi.h, hdmi.c,
+   hdmi_hpd.c, hdmi_bridge.c):
+   - When hdmi->next_bridge provides DRM_BRIDGE_OP_HPD (e.g. ANX7816 +
+     USB-C TCPM), skip msm_hdmi_hpd_enable() at bind time so mdss_hdmi does
+     not permanently pin mdss runtime PM (MDSS_GDSC + ICC) and MDSS_MDP_CLK
+     / MDSS_AHB_CLK / MDSS_HDMI_CLK on while disconnected.
+   - When !hdmi->hpd_enabled, enable/disable hpd_clks inside
+     msm_hdmi_power_on()/power_off(), defer REG_HDMI_TOTAL..FRAME_CTRL
+     writes from mode_set() to pre_enable() after power_on(), guard
+     post_disable() and msm_hdmi_irq() against unclocked MMIO, and skip
+     msm_hdmi_hpd_disable() on unbind.
+---
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+@@ -65,6 +65,8 @@ struct mdp5_kms {
+ 	spinlock_t resource_lock;
+ 
+ 	bool rpm_enabled;
++	bool irq_installed;
++	bool irq_suspended;
+ 
+ 	struct mdp_irq error_handler;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/interconnect.h>
+ #include <linux/of_irq.h>
+ 
+@@ -235,6 +236,19 @@ static int mdp5_disable(struct mdp5_kms *mdp5_kms)
+ 
+ 	DBG("");
+ 
++	/*
++	 * Quiesce the MDP5 IRQ while enable_count > 0 and clocks are still on.
++	 * disable_irq() must run before masking REG_MDP5_INTR_EN so an
++	 * in-flight mdp5_irq() -> mdp_dispatch_irqs() -> update_irq() cannot
++	 * re-enable REG_MDP5_INTR_EN after us.
++	 */
++	if (mdp5_kms->irq_installed && !mdp5_kms->irq_suspended) {
++		disable_irq(mdp5_kms->base.base.irq);
++		mdp5_write(mdp5_kms, REG_MDP5_INTR_EN, 0);
++		mdp5_write(mdp5_kms, REG_MDP5_INTR_CLEAR, 0xffffffff);
++		mdp5_kms->irq_suspended = true;
++	}
++
+ 	mdp5_kms->enable_count--;
+ 	WARN_ON(mdp5_kms->enable_count < 0);
+ 
+@@ -258,8 +272,6 @@ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+ 
+ 	DBG("");
+ 
+-	mdp5_kms->enable_count++;
+-
+ 	for (i = 0; i < ARRAY_SIZE(mdp5_kms->icc_path); i++)
+ 		if (mdp5_kms->icc_path[i])
+ 			icc_enable(mdp5_kms->icc_path[i]);
+@@ -271,6 +283,15 @@ static int mdp5_enable(struct mdp5_kms *mdp5_kms)
+ 	clk_prepare_enable(mdp5_kms->tbu_clk);
+ 	clk_prepare_enable(mdp5_kms->tbu_rt_clk);
+ 
++	mdp5_kms->enable_count++;
++
++	if (mdp5_kms->irq_suspended) {
++		mdp5_write(mdp5_kms, REG_MDP5_INTR_CLEAR, 0xffffffff);
++		mdp_irq_update(&mdp5_kms->base);
++		mdp5_kms->irq_suspended = false;
++		enable_irq(mdp5_kms->base.base.irq);
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_irq.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_irq.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_irq.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_irq.c
+@@ -60,6 +60,7 @@ int mdp5_irq_postinstall(struct msm_kms *kms)
+ 
+ 	pm_runtime_get_sync(dev);
+ 	mdp_irq_register(mdp_kms, error_handler);
++	mdp5_kms->irq_installed = true;
+ 	pm_runtime_put_sync(dev);
+ 
+ 	return 0;
+@@ -71,6 +72,7 @@ void mdp5_irq_uninstall(struct msm_kms *kms)
+ 	struct device *dev = &mdp5_kms->pdev->dev;
+ 
+ 	pm_runtime_get_sync(dev);
++	mdp5_kms->irq_installed = false;
+ 	mdp5_write(mdp5_kms, REG_MDP5_INTR_EN, 0x00000000);
+ 	pm_runtime_put_sync(dev);
+ }
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_crtc.c
+@@ -490,6 +490,7 @@ static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	struct mdp5_crtc *mdp5_crtc = to_mdp5_crtc(crtc);
+ 	struct mdp5_crtc_state *mdp5_cstate = to_mdp5_crtc_state(crtc->state);
+ 	struct mdp5_kms *mdp5_kms = get_kms(crtc);
++	struct msm_drm_private *priv = crtc->dev->dev_private;
+ 	struct device *dev = &mdp5_kms->pdev->dev;
+ 	unsigned long flags;
+ 
+@@ -500,6 +501,14 @@ static void mdp5_crtc_atomic_disable(struct drm_crtc *crtc,
+ 
+ 	/* Disable/save vblank irq handling before power is disabled */
+ 	drm_crtc_vblank_off(crtc);
++	/*
++	 * msm_crtc_disable_vblank() queues the mask update onto priv->wq;
++	 * drain it before dropping runtime PM so vblank_mask is cleared
++	 * synchronously while MDP5 is still powered on.
++	 */
++	flush_workqueue(priv->wq);
++	mdp_irq_unregister(&mdp5_kms->base, &mdp5_crtc->vblank);
++	atomic_set(&mdp5_crtc->pending, 0);
+ 
+ 	if (mdp5_cstate->cmd_mode)
+ 		mdp_irq_unregister(&mdp5_kms->base, &mdp5_crtc->pp_done);
+@@ -810,6 +819,21 @@ static void mdp5_crtc_atomic_flush(struct drm_crtc *crtc,
+ 
+ 	DBG("%s: event: %p", crtc->name, crtc->state->event);
+ 
++	/*
++	 * msm_atomic_commit_tail() calls commit_planes() without
++	 * DRM_PLANE_COMMIT_ACTIVE_ONLY after commit_modeset_disables().
++	 * Never flush or re-arm vblank IRQs on an inactive CRTC.
++	 */
++	if (!crtc->state->active) {
++		if (crtc->state->event) {
++			spin_lock_irqsave(&dev->event_lock, flags);
++			drm_crtc_send_vblank_event(crtc, crtc->state->event);
++			crtc->state->event = NULL;
++			spin_unlock_irqrestore(&dev->event_lock, flags);
++		}
++		return;
++	}
++
+ 	WARN_ON(mdp5_crtc->event);
+ 
+ 	spin_lock_irqsave(&dev->event_lock, flags);
+@@ -1032,12 +1056,12 @@ set_cursor:
+ 	crtc_flush(crtc, flush_mask);
+ 
+ end:
+-	pm_runtime_put_sync(&pdev->dev);
+ 	if (old_bo) {
+ 		drm_flip_work_queue(&mdp5_crtc->unref_cursor_work, old_bo);
+ 		/* enable vblank to complete cursor work: */
+ 		request_pending(crtc, PENDING_CURSOR);
+ 	}
++	pm_runtime_put_sync(&pdev->dev);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.h b/drivers/gpu/drm/msm/hdmi/hdmi.h
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.h
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.h
+@@ -68,6 +68,7 @@ struct hdmi {
+ 	struct drm_encoder *encoder;
+ 
+ 	bool hdmi_mode;               /* are we in hdmi mode? */
++	bool hpd_enabled;
+ 
+ 	int irq;
+ 	struct workqueue_struct *workq;
+@@ -247,6 +248,7 @@ enum drm_connector_status msm_hdmi_bridge_detect(
+ 		struct drm_bridge *bridge);
+ int msm_hdmi_hpd_enable(struct drm_bridge *bridge);
+ void msm_hdmi_hpd_disable(struct hdmi *hdmi);
++void msm_hdmi_hpd_clocks(struct hdmi *hdmi, bool enable);
+ 
+ /*
+  * i2c adapter for ddc:
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi.c b/drivers/gpu/drm/msm/hdmi/hdmi.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi.c
+@@ -45,6 +45,9 @@ static irqreturn_t msm_hdmi_irq(int irq, void *dev_id)
+ {
+ 	struct hdmi *hdmi = dev_id;
+ 
++	if (!hdmi->hpd_enabled && !hdmi->power_on)
++		return IRQ_NONE;
++
+ 	/* Process HPD: */
+ 	msm_hdmi_hpd_irq(hdmi->bridge);
+ 
+@@ -201,10 +204,18 @@ int msm_hdmi_modeset_init(struct hdmi *hdmi,
+ 		goto fail;
+ 	}
+ 
+-	ret = msm_hdmi_hpd_enable(hdmi->bridge);
+-	if (ret < 0) {
+-		DRM_DEV_ERROR(&hdmi->pdev->dev, "failed to enable HPD: %d\n", ret);
+-		goto fail;
++	/*
++	 * When a downstream bridge (e.g. ANX7816 + USB-C TCPM) handles HPD,
++	 * leave MSM HDMI's own HPD block off so it does not pin MDSS_GDSC,
++	 * MDSS ICC bandwidth, and MDSS_MDP_CLK on while idle/disconnected.
++	 */
++	if (!hdmi->next_bridge || !(hdmi->next_bridge->ops & DRM_BRIDGE_OP_HPD)) {
++		ret = msm_hdmi_hpd_enable(hdmi->bridge);
++		if (ret < 0) {
++			DRM_DEV_ERROR(&hdmi->pdev->dev, "failed to enable HPD: %d\n", ret);
++			goto fail;
++		}
++		hdmi->hpd_enabled = true;
+ 	}
+ 
+ 	return 0;
+@@ -380,8 +391,10 @@ static void msm_hdmi_unbind(struct device *dev, struct device *master,
+ 		if (priv->hdmi->audio_pdev)
+ 			platform_device_unregister(priv->hdmi->audio_pdev);
+ 
+-		if (priv->hdmi->bridge)
++		if (priv->hdmi->bridge && priv->hdmi->hpd_enabled) {
+ 			msm_hdmi_hpd_disable(priv->hdmi);
++			priv->hdmi->hpd_enabled = false;
++		}
+ 
+ 		msm_hdmi_destroy(priv->hdmi);
+ 		priv->hdmi = NULL;
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_hpd.c b/drivers/gpu/drm/msm/hdmi/hdmi_hpd.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_hpd.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_hpd.c
+@@ -60,7 +60,7 @@ static void msm_hdmi_phy_reset(struct hdmi *hdmi)
+ 	}
+ }
+ 
+-static void enable_hpd_clocks(struct hdmi *hdmi, bool enable)
++void msm_hdmi_hpd_clocks(struct hdmi *hdmi, bool enable)
+ {
+ 	const struct hdmi_platform_config *config = hdmi->config;
+ 	struct device *dev = &hdmi->pdev->dev;
+@@ -116,7 +116,7 @@ int msm_hdmi_hpd_enable(struct drm_bridge *bridge)
+ 		gpiod_set_value_cansleep(hdmi->hpd_gpiod, 1);
+ 
+ 	pm_runtime_get_sync(dev);
+-	enable_hpd_clocks(hdmi, true);
++	msm_hdmi_hpd_clocks(hdmi, true);
+ 
+ 	msm_hdmi_set_mode(hdmi, false);
+ 	msm_hdmi_phy_reset(hdmi);
+@@ -158,7 +158,7 @@ void msm_hdmi_hpd_disable(struct hdmi *hdmi)
+ 
+ 	msm_hdmi_set_mode(hdmi, false);
+ 
+-	enable_hpd_clocks(hdmi, false);
++	msm_hdmi_hpd_clocks(hdmi, false);
+ 	pm_runtime_put(dev);
+ 
+ 	ret = pinctrl_pm_select_sleep_state(dev);
+@@ -205,11 +205,11 @@ static enum drm_connector_status detect_reg(struct hdmi *hdmi)
+ 	uint32_t hpd_int_status;
+ 
+ 	pm_runtime_get_sync(&hdmi->pdev->dev);
+-	enable_hpd_clocks(hdmi, true);
++	msm_hdmi_hpd_clocks(hdmi, true);
+ 
+ 	hpd_int_status = hdmi_read(hdmi, REG_HDMI_HPD_INT_STATUS);
+ 
+-	enable_hpd_clocks(hdmi, false);
++	msm_hdmi_hpd_clocks(hdmi, false);
+ 	pm_runtime_put(&hdmi->pdev->dev);
+ 
+ 	return (hpd_int_status & HDMI_HPD_INT_STATUS_CABLE_DETECTED) ?
+diff --git a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+--- a/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
++++ b/drivers/gpu/drm/msm/hdmi/hdmi_bridge.c
+@@ -29,6 +29,9 @@ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ 		goto err_pm_put;
+ 	}
+ 
++	if (!hdmi->hpd_enabled)
++		msm_hdmi_hpd_clocks(hdmi, true);
++
+ 	if (config->pwr_clk_cnt > 0) {
+ 		DBG("pixclock: %lu", hdmi->pixclock);
+ 		ret = clk_set_rate(hdmi->pwr_clks[0], hdmi->pixclock);
+@@ -52,6 +55,8 @@ static int msm_hdmi_power_on(struct drm_bridge *bridge)
+ err_clk_unprepare:
+ 	for (; i > 0; i--)
+ 		clk_disable_unprepare(hdmi->pwr_clks[i - 1]);
++	if (!hdmi->hpd_enabled)
++		msm_hdmi_hpd_clocks(hdmi, false);
+ 	regulator_bulk_disable(config->pwr_reg_cnt, hdmi->pwr_regs);
+ err_pm_put:
+ 	pm_runtime_put(&hdmi->pdev->dev);
+@@ -74,6 +79,9 @@ static void power_off(struct drm_bridge *bridge)
+ 	for (i = 0; i < config->pwr_clk_cnt; i++)
+ 		clk_disable_unprepare(hdmi->pwr_clks[i]);
+ 
++	if (!hdmi->hpd_enabled)
++		msm_hdmi_hpd_clocks(hdmi, false);
++
+ 	ret = regulator_bulk_disable(config->pwr_reg_cnt, hdmi->pwr_regs);
+ 	if (ret)
+ 		DRM_DEV_ERROR(dev->dev, "failed to disable pwr regulator: %d\n", ret);
+@@ -141,6 +149,9 @@ static void msm_hdmi_config_avi_infoframe(struct hdmi *hdmi)
+ 	hdmi_write(hdmi, REG_HDMI_INFOFRAME_CTRL1, val);
+ }
+ 
++static void msm_hdmi_bridge_program_mode(struct hdmi *hdmi,
++					 const struct drm_display_mode *mode);
++
+ static void msm_hdmi_bridge_pre_enable(struct drm_bridge *bridge)
+ {
+ 	struct hdmi_bridge *hdmi_bridge = to_hdmi_bridge(bridge);
+@@ -158,6 +168,9 @@ static void msm_hdmi_bridge_pre_enable(struct drm_bridge *bridge)
+ 			return;
+ 		}
+ 		hdmi->power_on = true;
++		if (!hdmi->hpd_enabled && hdmi->encoder && hdmi->encoder->crtc)
++			msm_hdmi_bridge_program_mode(hdmi,
++				&hdmi->encoder->crtc->state->adjusted_mode);
+ 		if (hdmi->hdmi_mode) {
+ 			msm_hdmi_config_avi_infoframe(hdmi);
+ 			msm_hdmi_audio_update(hdmi);
+@@ -178,6 +191,9 @@ static void msm_hdmi_bridge_post_disable(struct drm_bridge *bridge)
+ 	struct hdmi *hdmi = hdmi_bridge->hdmi;
+ 	struct hdmi_phy *phy = hdmi->phy;
+ 
++	if (!hdmi->power_on)
++		return;
++
+ 	if (hdmi->hdcp_ctrl)
+ 		msm_hdmi_hdcp_off(hdmi->hdcp_ctrl);
+ 
+@@ -195,19 +211,12 @@ static void msm_hdmi_bridge_post_disable(struct drm_bridge *bridge)
+ 	}
+ }
+ 
+-static void msm_hdmi_bridge_mode_set(struct drm_bridge *bridge,
+-		 const struct drm_display_mode *mode,
+-		 const struct drm_display_mode *adjusted_mode)
++static void msm_hdmi_bridge_program_mode(struct hdmi *hdmi,
++					 const struct drm_display_mode *mode)
+ {
+-	struct hdmi_bridge *hdmi_bridge = to_hdmi_bridge(bridge);
+-	struct hdmi *hdmi = hdmi_bridge->hdmi;
+ 	int hstart, hend, vstart, vend;
+ 	uint32_t frame_ctrl;
+ 
+-	mode = adjusted_mode;
+-
+-	hdmi->pixclock = mode->clock * 1000;
+-
+ 	hstart = mode->htotal - mode->hsync_start;
+ 	hend   = mode->htotal - mode->hsync_start + mode->hdisplay;
+ 
+@@ -256,6 +266,18 @@ static void msm_hdmi_bridge_mode_set(struct drm_bridge *bridge,
+ 		msm_hdmi_audio_update(hdmi);
+ }
+ 
++static void msm_hdmi_bridge_mode_set(struct drm_bridge *bridge,
++		 const struct drm_display_mode *mode,
++		 const struct drm_display_mode *adjusted_mode)
++{
++	struct hdmi_bridge *hdmi_bridge = to_hdmi_bridge(bridge);
++	struct hdmi *hdmi = hdmi_bridge->hdmi;
++
++	hdmi->pixclock = adjusted_mode->clock * 1000;
++	if (hdmi->hpd_enabled || hdmi->power_on)
++		msm_hdmi_bridge_program_mode(hdmi, adjusted_mode);
++}
++
+ static const struct drm_edid *msm_hdmi_bridge_edid_read(struct drm_bridge *bridge,
+ 							struct drm_connector *connector)
+ {

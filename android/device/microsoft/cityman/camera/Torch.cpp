@@ -315,6 +315,11 @@ std::vector<uint8_t> characteristics() {
     };
     add(ANDROID_REQUEST_AVAILABLE_RESULT_KEYS, resKeys, std::size(resKeys));
 
+    const int32_t sessionKeys[] = {
+            ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+    };
+    add(ANDROID_REQUEST_AVAILABLE_SESSION_KEYS, sessionKeys, std::size(sessionKeys));
+
     keys.push_back(ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS);
     add_camera_metadata_entry(m, ANDROID_REQUEST_AVAILABLE_CHARACTERISTICS_KEYS, keys.data(),
                               keys.size());

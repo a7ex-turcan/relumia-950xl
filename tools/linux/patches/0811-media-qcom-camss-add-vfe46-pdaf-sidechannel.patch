@@ -1,0 +1,373 @@
+From: relumia-950xl
+Subject: [PATCH 0811] media: qcom: camss: add concurrent VFE 4.6 RDI1 WM6 PDAF side-channel (DT=0x36)
+
+Enables concurrent capture of Sony IMX230's bottom MIPI CSI-2 Area-Mode
+PDAF ancillary line (VC=0, DT=0x36) alongside the active VFE0_PIX
+hardware Bayer-to-NV12 viewfinder on MSM8994:
+
+- CSID0 (4-1): when vfe46_pdaf is enabled, adds CID 1 for VC=0 DT=0x36
+  (UNCOMPRESSED_8_BIT, RDI raw dump) without disturbing CID 0 (RAW10/12).
+- ISPIF0: when streaming PIX0 on VFE0/CSID0 with vfe46_pdaf enabled, arms
+  RDI1 on CID 1 in lockstep and disarms it on PIX0 stop with a 50 ms
+  timeout + CMD_DISABLE_IMMEDIATELY fallback so PIX0 never stalls.
+- VFE 4.6 (vfe0): allocates 2x4 KiB coherent SMMU-mapped ping-pong
+  buffers on dedicated WM6 + dedicated UB [1920..2047] (1,236 words above
+  PIX WM0/WM1 [0..683]), copies 1280 bytes in vfe_isr() on WM6 ping-pong
+  done, and exposes the latest 1304-byte snapshot via module parameter
+  /sys/module/qcom_camss/parameters/vfe46_pdaf (write "1"/"0" to toggle).
+---
+--- a/drivers/media/platform/qcom/camss/camss-vfe.h
++++ b/drivers/media/platform/qcom/camss/camss-vfe.h
+@@ -240,6 +240,7 @@
+ 
+ extern const struct vfe_hw_ops vfe_ops_4_1;
+ extern const struct vfe_hw_ops vfe_ops_4_6;
++bool vfe46_pdaf_enabled(void);
+ extern const struct vfe_hw_ops vfe_ops_4_7;
+ extern const struct vfe_hw_ops vfe_ops_4_8;
+ extern const struct vfe_hw_ops vfe_ops_170;
+--- a/drivers/media/platform/qcom/camss/camss-csid-4-1.c
++++ b/drivers/media/platform/qcom/camss/camss-csid-4-1.c
+@@ -122,6 +122,24 @@
+ 		val |= CAMSS_CSID_CID_n_CFG_RDI_MODE_RAW_DUMP;
+ 		writel_relaxed(val, csid->base + CAMSS_CSID_CID_n_CFG(cid));
+ 
++		/*
++		 * Concurrent IMX230 PDAF ancillary line (VC=0, DT=0x36) on CID 1
++		 * (UNCOMPRESSED_8_BIT = 0x1, RDI raw dump) alongside CID 0 image.
++		 */
++		if (csid->camss->res->version == CAMSS_8x94 && csid->id == 0 &&
++		    !tg->enabled && vfe46_pdaf_enabled()) {
++			val = readl_relaxed(csid->base + CAMSS_CSID_CID_LUT_VC_n(vc));
++			val &= ~(0xff << 8);
++			val |= 0x36 << 8;
++			writel_relaxed(val, csid->base + CAMSS_CSID_CID_LUT_VC_n(vc));
++
++			val = CAMSS_CSID_CID_n_CFG_ISPIF_EN |
++			      CAMSS_CSID_CID_n_CFG_RDI_EN |
++			      (0x1 << CAMSS_CSID_CID_n_CFG_DECODE_FORMAT_SHIFT) |
++			      CAMSS_CSID_CID_n_CFG_RDI_MODE_RAW_DUMP;
++			writel_relaxed(val, csid->base + CAMSS_CSID_CID_n_CFG(1));
++		}
++
+ 		if (tg->enabled) {
+ 			val = CAMSS_CSID_TG_CTRL_ENABLE;
+ 			writel_relaxed(val, csid->base + CAMSS_CSID_TG_CTRL);
+--- a/drivers/media/platform/qcom/camss/camss-ispif.h
++++ b/drivers/media/platform/qcom/camss/camss-ispif.h
+@@ -51,6 +51,7 @@
+ 	unsigned int line_num;
+ 	struct ispif_line *line;
+ 	struct camss *camss;
++	bool pdaf_active;
+ };
+ 
+ struct camss_subdev_resources;
+--- a/drivers/media/platform/qcom/camss/camss-ispif.c
++++ b/drivers/media/platform/qcom/camss/camss-ispif.c
+@@ -835,8 +835,37 @@
+ 					  intf, cid, vfe, 1);
+ 		ispif_set_intf_cmd(ispif, CMD_ENABLE_FRAME_BOUNDARY,
+ 				   intf, vfe, vc);
++
++		if (camss->res->version == CAMSS_8x94 && intf == PIX0 &&
++		    vfe == 0 && csid == 0 && vfe46_pdaf_enabled()) {
++			ispif_select_clk_mux(ispif, RDI1, csid, vfe, 1);
++			ispif_select_csid(ispif, RDI1, csid, vfe, 1);
++			ispif_select_cid(ispif, RDI1, 1, vfe, 1);
++			ispif_config_irq(ispif, RDI1, vfe, 1);
++			ispif_set_intf_cmd(ispif, CMD_ENABLE_FRAME_BOUNDARY,
++					   RDI1, vfe, vc);
++			ispif->pdaf_active = true;
++		}
+ 	} else {
+ 		mutex_lock(&ispif->config_lock);
++		if (intf == PIX0 && vfe == 0 && ispif->pdaf_active) {
++			u32 st_val = 0;
++
++			ispif_set_intf_cmd(ispif, CMD_DISABLE_FRAME_BOUNDARY,
++					   RDI1, vfe, vc);
++			if (readl_poll_timeout(ispif->base +
++					       ISPIF_VFE_m_RDI_INTF_n_STATUS(vfe, 1),
++					       st_val, (st_val & 0xf) == 0xf,
++					       1000, 50000)) {
++				ispif_set_intf_cmd(ispif, CMD_DISABLE_IMMEDIATELY,
++						   RDI1, vfe, vc);
++			}
++			ispif_config_irq(ispif, RDI1, vfe, 0);
++			ispif_select_cid(ispif, RDI1, 1, vfe, 0);
++			ispif_select_csid(ispif, RDI1, csid, vfe, 0);
++			ispif_select_clk_mux(ispif, RDI1, csid, vfe, 0);
++			ispif->pdaf_active = false;
++		}
+ 		ispif_set_intf_cmd(ispif, CMD_DISABLE_FRAME_BOUNDARY,
+ 				   intf, vfe, vc);
+ 		mutex_unlock(&ispif->config_lock);
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
+@@ -11,8 +11,10 @@
+ 
+ #include <linux/device.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/ktime.h>
+ #include <linux/moduleparam.h>
+ #include <linux/spinlock.h>
+ #include <linux/string.h>
+@@ -1963,5 +1963,7 @@
+  * Return IRQ_HANDLED on success
+  */
++static bool vfe46_pdaf_isr(struct vfe_device *vfe, u32 *value0, u32 *value1);
++
+ static irqreturn_t vfe_isr(int irq, void *dev)
+ {
+ 	struct vfe_device *vfe = dev;
+@@ -1982,6 +1984,13 @@
+ 	if (value1 & VFE_0_IRQ_STATUS_1_BUS_BDG_HALT_ACK)
+ 		vfe->isr_ops.halt_ack(vfe);
+ 
++	/* Handle dedicated WM6 (RDI1) PDAF side-channel before normal V4L2 lines */
++	if (vfe->id == 0) {
++		if (vfe46_pdaf_isr(vfe, &value0, &value1)) {
++			/* Handled WM6 / RDI1 bits cleared inside vfe46_pdaf_isr */
++		}
++	}
++
+ 	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
+ 		if (value0 & VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(i))
+ 			vfe->isr_ops.reg_update(vfe, i);
+@@ -2272,6 +2316,194 @@
+ 	.get = vfe46_param_lsc_get,
+ };
+ module_param_cb(vfe46_lsc, &vfe46_lsc_ops, NULL, 0664);
++
++/*
++ * Concurrent IMX230 Area-Mode PDAF side-channel (VFE0_RDI1 -> WM6, UB 1920..2047).
++ * Exposes a 1304-byte binary snapshot on /sys/module/qcom_camss/parameters/vfe46_pdaf.
++ */
++#define VFE46_PDAF_WM		6
++#define VFE46_PDAF_BUF_SZ	4096
++#define VFE46_PDAF_DATA_SZ	1280
++#define VFE46_PDAF_MAGIC	0x50444146U /* "PDAF" */
++
++struct vfe46_pdaf_snapshot {
++	u32 magic;
++	u32 seq;
++	u64 ktime_ns;
++	u32 irq_cnt;
++	u32 ovf_cnt;
++	u8 data[VFE46_PDAF_DATA_SZ];
++} __packed;
++
++static struct {
++	spinlock_t lock;
++	bool enabled;
++	bool active;
++	struct vfe_device *vfe;
++	struct device *dma_dev;
++	void *cpu_buf[2];
++	dma_addr_t dma_addr[2];
++	struct vfe46_pdaf_snapshot snap;
++} vfe46_pdaf = {
++	.lock = __SPIN_LOCK_UNLOCKED(vfe46_pdaf.lock),
++};
++
++bool vfe46_pdaf_enabled(void)
++{
++	return READ_ONCE(vfe46_pdaf.enabled);
++}
++
++static bool vfe46_pdaf_isr(struct vfe_device *vfe, u32 *value0, u32 *value1)
++{
++	unsigned long flags;
++	bool handled = false;
++
++	if (!READ_ONCE(vfe46_pdaf.active)) {
++		if (vfe->wm_output_map[VFE46_PDAF_WM] == VFE_LINE_NONE) {
++			if (*value1 & VFE_0_IRQ_STATUS_1_RDIn_SOF(VFE_LINE_RDI1)) {
++				*value1 &= ~VFE_0_IRQ_STATUS_1_RDIn_SOF(VFE_LINE_RDI1);
++				handled = true;
++			}
++			if (*value0 & VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(VFE46_PDAF_WM)) {
++				*value0 &= ~VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(VFE46_PDAF_WM);
++				handled = true;
++			}
++		}
++		return handled;
++	}
++
++	if (*value1 & VFE_0_IRQ_STATUS_1_RDIn_SOF(VFE_LINE_RDI1)) {
++		*value1 &= ~VFE_0_IRQ_STATUS_1_RDIn_SOF(VFE_LINE_RDI1);
++		handled = true;
++	}
++
++	if (*value0 & VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(VFE46_PDAF_WM)) {
++		u8 active_idx = vfe_wm_get_ping_pong_status(vfe, VFE46_PDAF_WM);
++		u8 done_idx = active_idx ? 0 : 1;
++
++		*value0 &= ~VFE_0_IRQ_STATUS_0_IMAGE_MASTER_n_PING_PONG(VFE46_PDAF_WM);
++		spin_lock_irqsave(&vfe46_pdaf.lock, flags);
++		if (vfe46_pdaf.active && vfe46_pdaf.cpu_buf[done_idx]) {
++			dma_rmb();
++			vfe46_pdaf.snap.magic = VFE46_PDAF_MAGIC;
++			vfe46_pdaf.snap.seq++;
++			vfe46_pdaf.snap.ktime_ns = ktime_get_boottime_ns();
++			vfe46_pdaf.snap.irq_cnt++;
++			memcpy(vfe46_pdaf.snap.data, vfe46_pdaf.cpu_buf[done_idx],
++			       VFE46_PDAF_DATA_SZ);
++			if (done_idx == 0)
++				vfe_wm_set_ping_addr(vfe, VFE46_PDAF_WM,
++						     vfe46_pdaf.dma_addr[0]);
++			else
++				vfe_wm_set_pong_addr(vfe, VFE46_PDAF_WM,
++						     vfe46_pdaf.dma_addr[1]);
++			vfe_wm_set_framedrop_pattern(vfe, VFE46_PDAF_WM, 0x3);
++			vfe_reg_update(vfe, VFE_LINE_RDI1);
++		}
++		spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++		handled = true;
++	}
++
++	return handled;
++}
++
++static void vfe46_pdaf_start(struct vfe_device *vfe)
++{
++	unsigned long flags;
++
++	if (vfe->id != 0 || !vfe46_pdaf_enabled())
++		return;
++
++	if (!vfe46_pdaf.cpu_buf[0]) {
++		vfe46_pdaf.dma_dev = vfe->camss->dev;
++		vfe46_pdaf.cpu_buf[0] = dma_alloc_coherent(vfe46_pdaf.dma_dev,
++							   VFE46_PDAF_BUF_SZ,
++							   &vfe46_pdaf.dma_addr[0],
++							   GFP_KERNEL);
++		vfe46_pdaf.cpu_buf[1] = dma_alloc_coherent(vfe46_pdaf.dma_dev,
++							   VFE46_PDAF_BUF_SZ,
++							   &vfe46_pdaf.dma_addr[1],
++							   GFP_KERNEL);
++		if (!vfe46_pdaf.cpu_buf[0] || !vfe46_pdaf.cpu_buf[1]) {
++			dev_warn(vfe->camss->dev, "vfe46_pdaf: coherent alloc failed\n");
++			return;
++		}
++	}
++
++	memset(vfe46_pdaf.cpu_buf[0], 0, VFE46_PDAF_DATA_SZ);
++	memset(vfe46_pdaf.cpu_buf[1], 0, VFE46_PDAF_DATA_SZ);
++
++	spin_lock_irqsave(&vfe46_pdaf.lock, flags);
++	vfe_wm_set_ping_addr(vfe, VFE46_PDAF_WM, vfe46_pdaf.dma_addr[0]);
++	vfe_wm_set_pong_addr(vfe, VFE46_PDAF_WM, vfe46_pdaf.dma_addr[1]);
++	vfe_wm_set_framedrop_period(vfe, VFE46_PDAF_WM, 1);
++	vfe_wm_set_framedrop_pattern(vfe, VFE46_PDAF_WM, 0x3);
++	vfe_set_cgc_override(vfe, VFE46_PDAF_WM, 1);
++	vfe_enable_irq_wm_line(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1, 1);
++	vfe_bus_connect_wm_to_rdi(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1);
++	vfe_wm_set_subsample(vfe, VFE46_PDAF_WM);
++	vfe_set_rdi_cid(vfe, VFE_LINE_RDI1, 1);
++	vfe_wm_set_ub_cfg(vfe, VFE46_PDAF_WM, 1920, 127);
++	vfe_wm_frame_based(vfe, VFE46_PDAF_WM, 1);
++	vfe_wm_enable(vfe, VFE46_PDAF_WM, 1);
++	vfe_bus_reload_wm(vfe, VFE46_PDAF_WM);
++	vfe_reg_update(vfe, VFE_LINE_RDI1);
++	vfe46_pdaf.vfe = vfe;
++	vfe46_pdaf.snap.magic = VFE46_PDAF_MAGIC;
++	vfe46_pdaf.snap.seq = 0;
++	vfe46_pdaf.snap.irq_cnt = 0;
++	vfe46_pdaf.snap.ovf_cnt = 0;
++	WRITE_ONCE(vfe46_pdaf.active, true);
++	spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++}
++
++static void vfe46_pdaf_stop(struct vfe_device *vfe, bool hw_access)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe46_pdaf.lock, flags);
++	if (!vfe46_pdaf.active || vfe46_pdaf.vfe != vfe) {
++		spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++		return;
++	}
++	WRITE_ONCE(vfe46_pdaf.active, false);
++	vfe46_pdaf.vfe = NULL;
++	if (hw_access && vfe->power_count > 0) {
++		vfe_wm_enable(vfe, VFE46_PDAF_WM, 0);
++		vfe_bus_disconnect_wm_from_rdi(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1);
++		vfe_enable_irq_wm_line(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1, 0);
++		vfe_set_cgc_override(vfe, VFE46_PDAF_WM, 0);
++		vfe_reg_update(vfe, VFE_LINE_RDI1);
++	}
++	spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++}
++
++static int vfe46_param_pdaf_set(const char *val, const struct kernel_param *kp)
++{
++	bool en = false;
++	int rc = kstrtobool(val, &en);
++
++	if (rc)
++		return rc;
++	WRITE_ONCE(vfe46_pdaf.enabled, en);
++	return 0;
++}
++
++static int vfe46_param_pdaf_get(char *buf, const struct kernel_param *kp)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe46_pdaf.lock, flags);
++	memcpy(buf, &vfe46_pdaf.snap, sizeof(vfe46_pdaf.snap));
++	spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++	return sizeof(vfe46_pdaf.snap);
++}
++
++static const struct kernel_param_ops vfe46_pdaf_ops = {
++	.set = vfe46_param_pdaf_set,
++	.get = vfe46_param_pdaf_get,
++};
++module_param_cb(vfe46_pdaf, &vfe46_pdaf_ops, NULL, 0664);
+ 
+ static const struct vfe_hw_ops_gen1 vfe_ops_gen1_4_6 = {
+ 	.bus_connect_wm_to_rdi = vfe_bus_connect_wm_to_rdi,
+@@ -2311,15 +2482,27 @@
+ 	.wm_set_ub_cfg = vfe_wm_set_ub_cfg,
+ };
+ 
++static int vfe46_enable(struct vfe_line *line)
++{
++	int ret = vfe_gen1_enable(line);
++
++	if (!ret && line->id == VFE_LINE_PIX)
++		vfe46_pdaf_start(to_vfe(line));
++	return ret;
++}
++
+ static int vfe46_disable(struct vfe_line *line)
+ {
+-	if (line->id == VFE_LINE_PIX)
++	if (line->id == VFE_LINE_PIX) {
++		vfe46_pdaf_stop(to_vfe(line), true);
+ 		vfe46_clear_active_pix(to_vfe(line));
++	}
+ 	return vfe_gen1_disable(line);
+ }
+ 
+ static void vfe46_pm_domain_off(struct vfe_device *vfe)
+ {
++	vfe46_pdaf_stop(vfe, false);
+ 	vfe46_clear_active_pix(vfe);
+ 	vfe_pm_domain_off(vfe);
+ }
+@@ -2337,7 +2522,7 @@
+ 	.reg_update = vfe_reg_update,
+ 	.subdev_init = vfe_subdev_init,
+ 	.vfe_disable = vfe46_disable,
+-	.vfe_enable = vfe_gen1_enable,
++	.vfe_enable = vfe46_enable,
+ 	.vfe_halt = vfe_gen1_halt,
+ 	.violation_read = vfe_violation_read,
+ };

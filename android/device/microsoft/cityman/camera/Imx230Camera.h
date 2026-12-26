@@ -62,6 +62,8 @@ class Imx230Camera {
 
     // Selects preferred VFE 4.6 HW PIX output size & OIS mode (Photo 4:3 vs Video 16:9 / 60fps).
     void setPreferredPixSize(int w, int h, bool videoMode, bool highSpeed60 = false);
+    bool isHighSpeed60() const { return mHighSpeed60; }
+    bool setHighSpeed60(bool enable);
     int pixWidth() const { return mPixW; }
     int pixHeight() const { return mPixH; }
     int pixYStride() const { return mPixYStride; }
@@ -158,6 +160,9 @@ class Imx230Camera {
     void querySensorLineNs();
     void setLensFocus(int dac);
     void setLensOis(bool enable);
+    void setHardwarePdafEnabled(bool enable);
+    bool readHardwarePdaf(const MeteringRegion& afRegion, int& outTargetDac, int& outBestConf,
+                          int& outPhaseQ2) const;
     uint64_t computeSharpnessRaw(const uint8_t* raw, int bpl, const MeteringRegion& afRegion) const;
     uint64_t computeSharpnessNv12(const uint8_t* nv12, const MeteringRegion& afRegion) const;
     void computeLumaGridNv12(const uint8_t* nv12, float outGrid[48]) const;
@@ -260,6 +265,8 @@ class Imx230Camera {
     int mAeSkipFrames = 0;
     bool mUserAfTrigger = false;
     bool mUserAfLocked = false;
+    bool mPdafEnabled = false;
+    bool mPdafUsed = false;
     MeteringRegion mSweepAfRegion {};
 
     uint8_t mGammaLut[1024];

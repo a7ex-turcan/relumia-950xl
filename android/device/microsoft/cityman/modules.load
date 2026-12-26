@@ -3,6 +3,8 @@ qnoc-msm8994
 qcom_pmi8994_fg
 qcom-pmi8994-haptics
 ocmem
+analogix_dp
+analogix-anx78xx
 msm
 panel-microsoft-cityman
 ath10k_pci

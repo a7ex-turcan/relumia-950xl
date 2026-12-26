@@ -78,7 +78,23 @@ constexpr const char* kVfe46WbPath = "/sys/module/qcom_camss/parameters/vfe46_wb
 constexpr const char* kVfe46CcmPath = "/sys/module/qcom_camss/parameters/vfe46_ccm";
 constexpr const char* kVfe46GammaPath = "/sys/module/qcom_camss/parameters/vfe46_gamma";
 constexpr const char* kVfe46LscPath = "/sys/module/qcom_camss/parameters/vfe46_lsc";
+constexpr const char* kVfe46PdafPath = "/sys/module/qcom_camss/parameters/vfe46_pdaf";
+constexpr const char* kImx230PdafPath = "/sys/module/ccs/parameters/imx230_pdaf";
 constexpr const char* kBu242OisModePath = "/sys/bus/i2c/devices/7-003e/ois_mode";
+
+// Binary snapshot exposed by camss-vfe-4-6.c (0811) on /sys/module/qcom_camss/parameters/vfe46_pdaf.
+struct __attribute__((packed)) Vfe46PdafSnapshot {
+    uint32_t magic;      // 0x50444146 ("PDAF")
+    uint32_t seq;
+    uint64_t ktimeNs;
+    uint32_t irqCnt;
+    uint32_t ovfCnt;
+    uint8_t data[1280];
+};
+constexpr uint32_t kVfe46PdafMagic = 0x50444146U;
+// Live-calibrated on Lumia 950 XL IMX230 + BU242xx (DAC 800..1200 optical peak sweep):
+// phase_q2 = ((int8_t)b1 << 2) | (b2 >> 6), K_dcc = 1.06 DAC per Q2 LSB (4.24 DAC/unit).
+constexpr float kPdafDacPerQ2 = 1.06f;
 
 // Exact Microsoft 0AEACA05.dcc (Lumia 950 XL IMX230) 28-point Planckian AWB locus:
 // {cct_K, sensor R/G, sensor B/G}. WB gains for a neutral grey surface are (1/(R/G), 1/(B/G)).
@@ -1257,6 +1273,7 @@ bool Imx230Camera::configureAndStartPixStream(int numBufs, bool tryDmabuf) {
     applyExposureAndGain();
     updateCcmForCct();
     applyHwIspParams(/*force=*/true);
+    setHardwarePdafEnabled(true);
 
     mVideoFd = open(mDevVideoPix.c_str(), O_RDWR | O_NONBLOCK);
     if (mVideoFd < 0) {
@@ -1798,6 +1815,21 @@ void Imx230Camera::setPreferredPixSize(int w, int h, bool videoMode, bool highSp
     mPixUvOff = static_cast<size_t>(mPixYStride) * alignedH;
 }
 
+bool Imx230Camera::setHighSpeed60(bool enable) {
+    if (!mSensorCrop16x9) return false;
+    if (mHighSpeed60 == enable) return true;
+    if (!mHwIspAvailable || !mUseHwIsp) {
+        mHighSpeed60 = enable;
+        return true;
+    }
+    LOG(INFO) << "dynamic 16:9 FPS switch: highSpeed60=" << (enable ? 1 : 0) << " (" << mPixW
+              << "x" << mPixH << ")";
+    const bool wasDmabuf = mUseDmabuf;
+    stopStreamOnly();
+    mHighSpeed60 = enable;
+    return configureAndStartPixStream(kNumBufs, /*tryDmabuf=*/wasDmabuf);
+}
+
 bool Imx230Camera::reconfigurePixDmabufLayout(size_t yStride, size_t uvOff) {
     if (!mHwIspAvailable || !mUseHwIsp) return false;
     if (yStride < static_cast<size_t>(mPixW) || (yStride % 8) != 0 ||
@@ -1882,6 +1914,7 @@ bool Imx230Camera::start() {
 
 void Imx230Camera::stop() {
     stopStreamOnly();
+    setHardwarePdafEnabled(false);
     if (mPixelArrayFd >= 0) {
         close(mPixelArrayFd);
         mPixelArrayFd = -1;
@@ -1903,6 +1936,7 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
     LOG(INFO) << "switching IMX230 to native 20 MP (" << kFullW << "x" << kFullH
               << (hdrMode ? ", HDR+" : "") << ") for still";
     stopStreamOnly();
+    setHardwarePdafEnabled(false);
     const int64_t tStopped = bootTimeNs();
     LOG(INFO) << "20 MP switch: PIX stopped in " << ((tStopped - tStart) / 1000000LL) << " ms";
 
@@ -2498,6 +2532,78 @@ void Imx230Camera::setLensOis(bool enable) {
     }
 }
 
+void Imx230Camera::setHardwarePdafEnabled(bool enable) {
+    if (mPdafEnabled == enable) return;
+    const char* v = enable ? "1\n" : "0\n";
+    bool ok1 = ::android::base::WriteStringToFile(v, kImx230PdafPath);
+    bool ok2 = ::android::base::WriteStringToFile(v, kVfe46PdafPath);
+    if (ok1 && ok2) {
+        mPdafEnabled = enable;
+    } else if (!enable) {
+        mPdafEnabled = false;
+    }
+}
+
+bool Imx230Camera::readHardwarePdaf(const MeteringRegion& afRegion, int& outTargetDac,
+                                    int& outBestConf, int& outPhaseQ2) const {
+    if (!mPdafEnabled || !mUseHwIsp) return false;
+    int fd = open(kVfe46PdafPath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    Vfe46PdafSnapshot snap {};
+    ssize_t n = read(fd, &snap, sizeof(snap));
+    close(fd);
+    if (n < static_cast<ssize_t>(sizeof(snap)) || snap.magic != kVfe46PdafMagic || snap.seq == 0) {
+        return false;
+    }
+    const int64_t nowNs = bootTimeNs();
+    if (snap.ktimeNs == 0 || nowNs - static_cast<int64_t>(snap.ktimeNs) > 500000000LL) {
+        return false;
+    }
+
+    // 8x6 full-frame grid packed into rows 0..5, cols 0..7 of the 16x12 RAW12 DT=0x36 buffer.
+    int c0 = 2, c1 = 5, r0 = 2, r1 = 3;  // default center 4x2 zones
+    if (afRegion.weight > 0 && afRegion.x1 > afRegion.x0 && afRegion.y1 > afRegion.y0) {
+        const int cx = (afRegion.x0 + afRegion.x1) / 2;
+        const int cy = (afRegion.y0 + afRegion.y1) / 2;
+        const int cc = std::clamp((cx * 8) / kFullW, 0, 7);
+        const int cr = std::clamp((cy * 6) / kFullH, 0, 5);
+        c0 = std::max(0, cc - 1);
+        c1 = std::min(7, cc + 1);
+        r0 = std::max(0, cr - 1);
+        r1 = std::min(5, cr + 1);
+    }
+
+    int bestConf = 0;
+    double wSum = 0.0;
+    double phSum = 0.0;
+    for (int r = r0; r <= r1; r++) {
+        for (int c = c0; c <= c1; c++) {
+            const int idx = r * 16 + c;
+            const uint8_t* p = snap.data + 6 + idx * 6;
+            if (p[2] != 0x55 || p[4] != 0x55 || p[5] != 0x55) continue;
+            const int conf = static_cast<int>(p[0]);
+            const int phQ2 = (static_cast<int>(static_cast<int8_t>(p[1])) << 2) |
+                             static_cast<int>(p[3] >> 6);
+            if (phQ2 <= -510 || phQ2 >= 510) continue;
+            if (conf > bestConf) bestConf = conf;
+            if (conf >= 90) {
+                // Favor high-confidence cells (W10M NIPS3A >= 230 tier) quadratically.
+                const double w = static_cast<double>(conf) * static_cast<double>(conf);
+                wSum += w;
+                phSum += w * static_cast<double>(phQ2);
+            }
+        }
+    }
+    if (bestConf < 100 || wSum <= 0.0) return false;
+
+    const int avgPhQ2 = static_cast<int>(std::lround(phSum / wSum));
+    const int deltaDac = static_cast<int>(std::lround(static_cast<double>(avgPhQ2) * kPdafDacPerQ2));
+    outTargetDac = std::clamp(mFocusDac - deltaDac, kFocusMin, kFocusMax);
+    outBestConf = bestConf;
+    outPhaseQ2 = avgPhQ2;
+    return true;
+}
+
 void Imx230Camera::unpackRaw12ToRaw16(const uint8_t* raw, int width, int height, uint8_t* dst,
                                       uint32_t dstStrideBytes) const {
     const int srcBpl = (width * 3) / 2;
@@ -2725,6 +2831,49 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
             mAfState = ANDROID_CONTROL_AF_STATE_INACTIVE;
             mLensMoving = false;
         } else {
+            auto startAfSearch = [&](bool isUser, const MeteringRegion& region) {
+                mUserAfTrigger = isUser;
+                mUserAfLocked = false;
+                mSweepAfRegion = isUser ? region : MeteringRegion{};
+                mAfState = isUser ? ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN
+                                  : ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
+                mLensMoving = true;
+
+                int pdafTarget = mFocusDac, pdafConf = 0, pdafPhQ2 = 0;
+                if (readHardwarePdaf(mSweepAfRegion, pdafTarget, pdafConf, pdafPhQ2)) {
+                    mPdafUsed = true;
+                    LOG(INFO) << "BU242xx PDAF jump: cur=" << mFocusDac << " -> target="
+                              << pdafTarget << " (phaseQ2=" << pdafPhQ2 << ", conf=" << pdafConf
+                              << ", user=" << (isUser ? 1 : 0) << ")";
+                    mBestDac = pdafTarget;
+                    mFineCenterDac = pdafTarget;
+                    mBestSharpness = 0;
+                    mFineScores[0] = mFineScores[1] = mFineScores[2] = 0;
+                    if (pdafConf >= 200 && std::abs(pdafTarget - mFocusDac) <= 12) {
+                        setLensFocus(pdafTarget);
+                        mAfPhase = AfPhase::SettleLock;
+                        mAfSettle = kAfSettleFrames;
+                    } else {
+                        // 1-frame PDAF jump + 3-point +/-18 DAC micro-CDAF polish.
+                        mAfPhase = AfPhase::FineSweep;
+                        mSweepStep = 0;
+                        setLensFocus(std::clamp(mFineCenterDac - kFineStepDac, kFocusMin,
+                                                kFocusMax));
+                        mAfSettle = kAfSettleFrames;
+                    }
+                    return;
+                }
+
+                mPdafUsed = false;
+                mAfPhase = AfPhase::CoarseSweep;
+                mSweepStep = 0;
+                mBestSharpness = 0;
+                mWorstSharpness = UINT64_MAX;
+                mBestDac = isUser ? mFocusDac : kFocusInf;
+                setLensFocus(kCoarseSweep[0]);
+                mAfSettle = kAfSettleFrames;
+            };
+
             if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL) {
                 mAfPhase = AfPhase::Idle;
                 mAfSettle = 0;
@@ -2734,18 +2883,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                 mUserAfLocked = false;
                 mSweepAfRegion = {};
             } else if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_START) {
-                mAfPhase = AfPhase::CoarseSweep;
-                mSweepStep = 0;
-                mBestSharpness = 0;
-                mWorstSharpness = UINT64_MAX;
-                mBestDac = mFocusDac;
-                mUserAfTrigger = true;
-                mUserAfLocked = false;
-                mSweepAfRegion = afRegion;
-                mAfState = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
-                mLensMoving = true;
-                setLensFocus(kCoarseSweep[0]);
-                mAfSettle = kAfSettleFrames;
+                startAfSearch(/*isUser=*/true, afRegion);
             } else if (mAfPhase == AfPhase::CoarseSweep) {
                 if (mAfSettle > 0) {
                     mAfSettle--;
@@ -2837,7 +2975,8 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                     mUserAfTrigger = false;
                     mAfState = isUserLock ? ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED
                                           : ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED;
-                    LOG(INFO) << "BU242xx CDAF locked: dac=" << mFocusDac
+                    LOG(INFO) << "BU242xx " << (mPdafUsed ? "PDAF+CDAF" : "CDAF")
+                              << " locked: dac=" << mFocusDac
                               << " (user=" << (isUserLock ? 1 : 0)
                               << ", center=" << mFineCenterDac << ", scores=" << mFineScores[0]
                               << "/" << mFineScores[1] << "/" << mFineScores[2]
@@ -2853,15 +2992,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                     if (aeReady) {
                         if (!mHasLockedGrid) {
                             // One initial autofocus sweep once AE settles after camera open.
-                            mAfPhase = AfPhase::CoarseSweep;
-                            mSweepStep = 0;
-                            mBestSharpness = 0;
-                            mWorstSharpness = UINT64_MAX;
-                            mBestDac = kFocusInf;
-                            mAfState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
-                            mLensMoving = true;
-                            setLensFocus(kCoarseSweep[0]);
-                            mAfSettle = kAfSettleFrames;
+                            startAfSearch(/*isUser=*/false, MeteringRegion{});
                         } else if (needGrid) {
                             // Compare exposure-normalized 8x6 grids so AE brightness adjustments
                             // never falsely trigger CDAF focus-hunting waves.
@@ -2907,18 +3038,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                                 if (mSceneStableFrames >= 4) {
                                     mSceneChanged = false;
                                     mSceneStableFrames = 0;
-                                    mUserAfTrigger = false;
-                                    mUserAfLocked = false;
-                                    mSweepAfRegion = {};
-                                    mAfPhase = AfPhase::CoarseSweep;
-                                    mSweepStep = 0;
-                                    mBestSharpness = 0;
-                                    mWorstSharpness = UINT64_MAX;
-                                    mBestDac = kFocusInf;
-                                    mAfState = ANDROID_CONTROL_AF_STATE_PASSIVE_SCAN;
-                                    mLensMoving = true;
-                                    setLensFocus(kCoarseSweep[0]);
-                                    mAfSettle = kAfSettleFrames;
+                                    startAfSearch(/*isUser=*/false, MeteringRegion{});
                                 }
                             }
                         }

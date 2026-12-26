@@ -325,7 +325,7 @@ new file mode 100644
 index 0000000..ffc8977
 --- /dev/null
 +++ b/interfaces/audio/mainline/routing/VoiceCallController.cpp
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,289 @@
 +/*
 + * SPDX-FileCopyrightText: relumia-950xl contributors
 + * SPDX-License-Identifier: Apache-2.0
@@ -406,6 +406,10 @@ index 0000000..ffc8977
 +                     << ") failed: " << alsa::ErrorString(err);
 +        snd_pcm_close(pcm);
 +        return nullptr;
++    }
++    if ((err = snd_pcm_start(pcm)) < 0) {
++        LOG(WARNING) << "VoiceCall: snd_pcm_start(" << pcm_name
++                     << ") returned: " << alsa::ErrorString(err);
 +    }
 +
 +    LOG(INFO) << "VoiceCall: prepared hostless " << pcm_name << " ("

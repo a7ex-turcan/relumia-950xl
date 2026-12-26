@@ -842,6 +842,20 @@ void CameraSession::workerLoop() {
                     !inFlight.empty()) {
                     drainDmabufInFlight(inFlight);
                 }
+                if (mCamera.pixWidth() * 9 == mCamera.pixHeight() * 16 && !cand.settings.empty()) {
+                    const camera_metadata_t* rm =
+                            reinterpret_cast<const camera_metadata_t*>(cand.settings.data());
+                    camera_metadata_ro_entry_t fe {};
+                    if (find_camera_metadata_ro_entry(rm, ANDROID_CONTROL_AE_TARGET_FPS_RANGE,
+                                                      &fe) == 0 &&
+                        fe.count >= 2) {
+                        const bool want60 = (fe.data.i32[1] >= 50);
+                        if (want60 != mCamera.isHighSpeed60()) {
+                            drainDmabufInFlight(inFlight);
+                            mCamera.setHighSpeed60(want60);
+                        }
+                    }
+                }
                 if (!verifyDmabufLayout(pb.streamId, pb.handle, mCamera.pixWidth(),
                                         mCamera.pixHeight())) {
                     drainDmabufInFlight(inFlight);
