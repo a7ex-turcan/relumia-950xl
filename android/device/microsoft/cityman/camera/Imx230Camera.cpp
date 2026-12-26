@@ -2787,7 +2787,9 @@ uint64_t Imx230Camera::computeSharpnessRaw(const uint8_t* raw, int bpl,
 void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSteps, bool aeLock,
                             bool awbLock, uint8_t aePrecap, const MeteringRegion& aeRegion,
                             uint8_t afMode, uint8_t afTrigger, float focusDistanceDiopters,
-                            const MeteringRegion& afRegion, bool oisOn, int32_t minFps) {
+                            const MeteringRegion& afRegion, bool oisOn, int32_t minFps,
+                            uint8_t aeMode, int32_t manualIso, int64_t manualExpNs,
+                            uint8_t awbMode) {
     const int bpl = (kRawW * 3) / 2;
     const size_t minBytes = mUseHwIsp ? (static_cast<size_t>(mPixW) * mPixH * 3 / 2)
                                       : (static_cast<size_t>(bpl) * kRawH);
@@ -3060,11 +3062,52 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
     // Hold AE/AWB briefly only while actively sweeping focus (never during SettleLock/Locked).
     if (mAfPhase == AfPhase::CoarseSweep || mAfPhase == AfPhase::FineSweep) return;
 
+    // Manual White Balance presets (Lumia Pro dial: WB 2800K..7500K)
+    bool manualWbApplied = false;
+    if (awbMode != ANDROID_CONTROL_AWB_MODE_AUTO) {
+        float targetR = mRGain, targetB = mBGain, targetCct = mCct;
+        switch (awbMode) {
+            case ANDROID_CONTROL_AWB_MODE_INCANDESCENT:     targetCct = 2850.0f; targetR = 1.24f; targetB = 2.15f; break;
+            case ANDROID_CONTROL_AWB_MODE_FLUORESCENT:      targetCct = 4000.0f; targetR = 1.56f; targetB = 1.66f; break;
+            case ANDROID_CONTROL_AWB_MODE_DAYLIGHT:         targetCct = 5500.0f; targetR = 1.88f; targetB = 1.38f; break;
+            case ANDROID_CONTROL_AWB_MODE_CLOUDY_DAYLIGHT:  targetCct = 6500.0f; targetR = 2.02f; targetB = 1.28f; break;
+            case ANDROID_CONTROL_AWB_MODE_SHADE:            targetCct = 7500.0f; targetR = 2.14f; targetB = 1.20f; break;
+            default: break;
+        }
+        if (std::abs(mCct - targetCct) > 20.0f || std::abs(mRGain - targetR) > 0.02f) {
+            mCct = targetCct;
+            mRGain = targetR;
+            mBGain = targetB;
+            updateCcmForCct();
+            applyHwIspParams(/*force=*/false);
+        }
+        manualWbApplied = true;
+    }
+
+    // Manual ISO + Shutter (Lumia Pro dial: CONTROL_AE_MODE_OFF)
+    if (aeMode == ANDROID_CONTROL_AE_MODE_OFF && (manualIso > 0 || manualExpNs > 0)) {
+        if (manualExpNs > 0 && mLineNs > 0) {
+            int lines = static_cast<int>(manualExpNs / mLineNs);
+            mExposure = std::clamp(lines, 4, mMaxExposure);
+        }
+        if (manualIso > 0) {
+            float totalGain = std::clamp(static_cast<float>(manualIso) / 100.0f, 1.0f, 32.0f);
+            float ag = std::min(totalGain, 8.0f);
+            float dg = std::clamp(totalGain / ag, 1.0f, 4.0f);
+            mGain = std::clamp(static_cast<int>(512.0f - 512.0f / ag + 0.5f), 0, 448);
+            mDigitalGain = std::clamp(static_cast<int>(dg * 256.0f + 0.5f), 256, 1024);
+        }
+        applyExposureAndGain();
+        mAeState = ANDROID_CONTROL_AE_STATE_INACTIVE;
+        if (manualWbApplied || awbLock) return;
+        aeLock = true;
+    }
+
     if (mAeState == ANDROID_CONTROL_AE_STATE_CONVERGED && (mFrameCount & 3) != 0) return;
     if (aeLock) {
         mAeState = ANDROID_CONTROL_AE_STATE_LOCKED;
     }
-    if (aeLock && awbLock) return;
+    if (aeLock && (awbLock || manualWbApplied)) return;
 
     (void)minFps;
 
@@ -3106,7 +3149,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
         }
         if (yWeightSum <= 0.0) return;
 
-        if (!awbLock && awbCount >= 24) {
+        if (!awbLock && !manualWbApplied && awbCount >= 24) {
             const float meanCb = static_cast<float>(cbBiasSum / awbCount);
             const float meanCr = static_cast<float>(crBiasSum / awbCount);
             const float meanAwbY = std::max(40.0f, static_cast<float>(awbYSum / awbCount));

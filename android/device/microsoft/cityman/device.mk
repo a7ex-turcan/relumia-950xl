@@ -178,6 +178,9 @@ TARGET_FOLLOWS_LATEST_VINTF_TARGET_LEVEL := true
 PRODUCT_SOONG_NAMESPACES += \
     $(DEVICE_PATH)
 
+# Optional Lineage METRO app suite (Launcher, Camera, Keyboard, Clock) staged by setup-tree.sh
+-include vendor/microsoft/cityman-metro/cityman-metro.mk
+
 # Dynamic partitions (super): each image gets the size of its contents, not a fixed one
 PRODUCT_USE_DYNAMIC_PARTITIONS := true
 PRODUCT_USE_DYNAMIC_PARTITION_SIZE := true

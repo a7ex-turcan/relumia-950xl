@@ -87,3 +87,8 @@ TARGET_VENDOR_PROP += $(DEVICE_PATH)/properties/vendor.prop
 
 BOARD_VENDOR_SEPOLICY_DIRS += \
     $(DEVICE_PATH)/sepolicy/vendor
+
+# Optional Lineage METRO boot animation staged by tools/lineage/setup-tree.sh from ../metro-reborn
+ifneq ($(wildcard vendor/microsoft/cityman-metro/bootanimation.zip),)
+TARGET_BOOTANIMATION := vendor/microsoft/cityman-metro/bootanimation.zip
+endif

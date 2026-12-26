@@ -109,7 +109,8 @@ class Imx230Camera {
     void update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSteps, bool aeLock,
                   bool awbLock, uint8_t aePrecap, const MeteringRegion& aeRegion, uint8_t afMode,
                   uint8_t afTrigger, float focusDistanceDiopters, const MeteringRegion& afRegion,
-                  bool oisOn, int32_t minFps = 10);
+                  bool oisOn, int32_t minFps = 10, uint8_t aeMode = 1, int32_t manualIso = 0,
+                  int64_t manualExpNs = 0, uint8_t awbMode = 1);
 
     // Renders either hardware VFE 4.6 NV12 (fast memcpy / bilinear resize) or RAW12P fallback
     // into an Android YCbCr_420_888 buffer.

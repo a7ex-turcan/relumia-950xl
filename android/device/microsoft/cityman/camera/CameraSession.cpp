@@ -82,6 +82,16 @@ int32_t getI32Setting(const std::vector<uint8_t>& raw, uint32_t tag, int32_t fal
     return fallback;
 }
 
+int64_t getI64Setting(const std::vector<uint8_t>& raw, uint32_t tag, int64_t fallback) {
+    if (raw.empty()) return fallback;
+    const camera_metadata_t* m = reinterpret_cast<const camera_metadata_t*>(raw.data());
+    camera_metadata_ro_entry_t e {};
+    if (find_camera_metadata_ro_entry(m, tag, &e) == 0 && e.count > 0) {
+        return e.data.i64[0];
+    }
+    return fallback;
+}
+
 float getFloatSetting(const std::vector<uint8_t>& raw, uint32_t tag, float fallback) {
     if (raw.empty()) return fallback;
     const camera_metadata_t* m = reinterpret_cast<const camera_metadata_t*>(raw.data());
@@ -620,8 +630,14 @@ void CameraSession::run3AFromBuffer(const uint8_t* frame, size_t bytes,
             minFps = fe.data.i32[0];
         }
     }
+    const uint8_t aeMode = getU8Setting(settings, ANDROID_CONTROL_AE_MODE,
+                                        ANDROID_CONTROL_AE_MODE_ON);
+    const int32_t manualIso = getI32Setting(settings, ANDROID_SENSOR_SENSITIVITY, 0);
+    const int64_t manualExpNs = getI64Setting(settings, ANDROID_SENSOR_EXPOSURE_TIME, 0);
+    const uint8_t awbMode = getU8Setting(settings, ANDROID_CONTROL_AWB_MODE,
+                                         ANDROID_CONTROL_AWB_MODE_AUTO);
     mCamera.update3A(frame, bytes, aeComp, aeLock, awbLock, precap, aeReg, afMode, afTrigger,
-                     focusDist, afReg, oisOn, minFps);
+                     focusDist, afReg, oisOn, minFps, aeMode, manualIso, manualExpNs, awbMode);
 }
 
 bool CameraSession::isDmabufPreviewReq(const PendingRequest& req, int* outPreviewIdx) const {
