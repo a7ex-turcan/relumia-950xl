@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: relumia-950xl contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    Deep AMOLED Metro dark canvas (#0B0B0C) for the Quick Settings / notification shade.
+-->
+<resources>
+    <color name="shade_scrim_background_dark">#FF0B0B0C</color>
+</resources>

@@ -61,4 +61,8 @@
     <bool name="config_isDesktopModeSupported">true</bool>
     <bool name="config_isDesktopModeDevOptionSupported">true</bool>
     <bool name="config_enterDesktopByDefaultOnFreeformDisplay">true</bool>
+
+    <!-- Lineage METRO sharp system dialog & button geometry (metro-reborn Dialogs.dc.html) -->
+    <dimen name="config_dialogCornerRadius">2dp</dimen>
+    <dimen name="config_buttonCornerRadius">0dp</dimen>
 </resources>
