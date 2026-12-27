@@ -157,7 +157,7 @@ index f6bf90e80..3187eceb3 100644
  
      @Composable
 diff --git a/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt b/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
-index 5ee4b9536..8fe813217 100644
+index 5ee4b9536..e9acd30f7 100644
 --- a/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
 +++ b/packages/SystemUI/customization/clocks/common/src/com/android/systemui/customization/clocks/view/DigitalClockTextView.kt
 @@ -223,13 +223,22 @@ abstract class DigitalClockTextView(private val clockCtx: ClockContext) :
@@ -174,10 +174,12 @@ index 5ee4b9536..8fe813217 100644
 +    }
 +
      fun updateColor(lockscreenColor: Int, aodColor: Int = Color.WHITE) {
-         this.lockscreenColor = lockscreenColor
+-        this.lockscreenColor = lockscreenColor
 -        this.aodColor = aodColor
+-        lockscreenPaint.color = lockscreenColor
++        this.lockscreenColor = Color.WHITE
 +        this.aodColor = resolveMetroAodColor()
-         lockscreenPaint.color = lockscreenColor
++        lockscreenPaint.color = Color.WHITE
  
          textAnimator.setTextStyle(
 -            TextAnimator.Style(color = if (dozeFraction < 0.5f) lockscreenColor else aodColor)

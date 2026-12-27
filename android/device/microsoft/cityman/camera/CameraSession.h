@@ -92,6 +92,8 @@ class CameraSession : public BnCameraDeviceSession {
         PendingRequest req;
         int slot = -1;
         int previewIdx = -1;
+        bool dequeued = false;
+        int64_t tsNs = 0;
     };
 
     void workerLoop();

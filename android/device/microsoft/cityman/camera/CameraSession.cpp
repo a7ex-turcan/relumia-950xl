@@ -330,9 +330,12 @@ ndk::ScopedAStatus CameraSession::configureStreams(const StreamConfiguration& cf
         HalStream& hs = (*out)[i];
         hs.id = s.id;
         hs.overrideDataSpace = s.dataSpace;
-        hs.producerUsage = static_cast<BufferUsage>(static_cast<int64_t>(s.usage) |
-                                                    static_cast<int64_t>(BufferUsage::CPU_WRITE_OFTEN) |
-                                                    static_cast<int64_t>(BufferUsage::CAMERA_OUTPUT));
+        hs.producerUsage = static_cast<BufferUsage>(
+                static_cast<int64_t>(s.usage) |
+                static_cast<int64_t>(BufferUsage::CPU_WRITE_OFTEN) |
+                (s.format == PixelFormat::RAW16
+                         ? 0
+                         : static_cast<int64_t>(BufferUsage::CAMERA_OUTPUT)));
         hs.consumerUsage = static_cast<BufferUsage>(0);
         hs.maxBuffers = 4;
 
@@ -491,7 +494,8 @@ ndk::ScopedAStatus CameraSession::processCaptureRequest(
             const auto& pb = preq.buffers[i];
             auto sit = mStreams.find(pb.streamId);
             if (sit == mStreams.end()) continue;
-            if (sit->second.format == PixelFormat::BLOB) {
+            if (sit->second.format == PixelFormat::BLOB ||
+                sit->second.format == PixelFormat::RAW16) {
                 hasBlob = true;
                 break;
             }
@@ -788,6 +792,11 @@ void CameraSession::completeDmabufReq(InFlightDmabuf& inf, int64_t tsNs) {
 
 void CameraSession::drainDmabufInFlight(std::deque<InFlightDmabuf>& inFlight) {
     while (!inFlight.empty()) {
+        while (!inFlight.empty() && inFlight.front().dequeued) {
+            completeDmabufReq(inFlight.front(), inFlight.front().tsNs);
+            inFlight.pop_front();
+        }
+        if (inFlight.empty()) return;
         mCamera.ensureMinDmabufQueued();
         int64_t tsNs = 0;
         int slot = mCamera.dequeueDmabuf(&tsNs, 1500);
@@ -799,18 +808,20 @@ void CameraSession::drainDmabufInFlight(std::deque<InFlightDmabuf>& inFlight) {
             return;
         }
         if (slot < Imx230Camera::kNumScratchDmabufs) continue;
-        if (slot == inFlight.front().slot) {
-            completeDmabufReq(inFlight.front(), tsNs);
-            inFlight.pop_front();
-        } else {
-            // Find matching slot if out-of-order (should not happen on FIFO VFE queue)
-            for (auto it = inFlight.begin(); it != inFlight.end(); ++it) {
-                if (it->slot == slot) {
-                    completeDmabufReq(*it, tsNs);
-                    inFlight.erase(it);
-                    break;
-                }
+        // Mark matching in-flight slot ready, but ONLY emit notifyShutter/result in strict
+        // monotonic FIFO frame order from the front of the queue (Camera3 requires strict
+        // shutter ordering; completing a later frame ahead of an earlier one triggers fatal
+        // Camera3-Device error 4).
+        for (auto& inf : inFlight) {
+            if (inf.slot == slot && !inf.dequeued) {
+                inf.dequeued = true;
+                inf.tsNs = tsNs;
+                break;
             }
+        }
+        while (!inFlight.empty() && inFlight.front().dequeued) {
+            completeDmabufReq(inFlight.front(), inFlight.front().tsNs);
+            inFlight.pop_front();
         }
     }
 }
@@ -880,6 +891,15 @@ void CameraSession::workerLoop() {
                     break;
                 }
                 updateFlashFromSettings(cand.settings);
+                // If this bufferId is already in-flight in the VFE ring, drain first so two
+                // pending requests never alias the same DMABUF slot.
+                for (const auto& existing : inFlight) {
+                    if (existing.previewIdx >= 0 &&
+                        existing.req.buffers[existing.previewIdx].bufferId == pb.bufferId) {
+                        drainDmabufInFlight(inFlight);
+                        break;
+                    }
+                }
                 int slot = mCamera.queueDmabuf(pb.bufferId, pb.handle->data[0]);
                 if (slot < 0) {
                     drainDmabufInFlight(inFlight);
@@ -909,17 +929,16 @@ void CameraSession::workerLoop() {
                         inFlight.pop_front();
                     }
                 } else if (slot >= Imx230Camera::kNumScratchDmabufs) {
-                    if (slot == inFlight.front().slot) {
-                        completeDmabufReq(inFlight.front(), tsNs);
-                        inFlight.pop_front();
-                    } else {
-                        for (auto it = inFlight.begin(); it != inFlight.end(); ++it) {
-                            if (it->slot == slot) {
-                                completeDmabufReq(*it, tsNs);
-                                inFlight.erase(it);
-                                break;
-                            }
+                    for (auto& inf : inFlight) {
+                        if (inf.slot == slot && !inf.dequeued) {
+                            inf.dequeued = true;
+                            inf.tsNs = tsNs;
+                            break;
                         }
+                    }
+                    while (!inFlight.empty() && inFlight.front().dequeued) {
+                        completeDmabufReq(inFlight.front(), inFlight.front().tsNs);
+                        inFlight.pop_front();
                     }
                 }
                 {

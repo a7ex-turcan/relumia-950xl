@@ -190,6 +190,8 @@ EOF
 	stage_apk "MetroMusic"    "$METRO/music/build/outputs/apk/release/music-release.apk"     "false" "true"
 	stage_apk "MetroMessages" "$METRO/messages/build/outputs/apk/release/messages-release.apk" "false" "true"
 	stage_apk "MetroSetup"    "$METRO/setup/build/outputs/apk/release/setup-release.apk"     "true" "true"
+	stage_apk "MetroPhotos"   "$METRO/photos/build/outputs/apk/release/photos-release.apk"   "false" "true"
+	stage_apk "MetroPeople"   "$METRO/people/build/outputs/apk/release/people-release.apk"   "false" "true"
 	cat > "$M/privapp-permissions-metro.xml" << 'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
