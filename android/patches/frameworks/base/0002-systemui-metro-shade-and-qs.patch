@@ -529,6 +529,106 @@ index 9f143740c..68120640b 100644
      val IconPadding = 6.dp
      val ThumbTrackGapSize = 6.dp
  }
+diff --git a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
+index 6748a358f..4a417db1d 100644
+--- a/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
++++ b/packages/SystemUI/src/com/android/systemui/keyguard/ui/view/KeyguardIndicationArea.kt
+@@ -17,8 +17,14 @@
+ 
+ package com.android.systemui.keyguard.ui.view
+ 
++import android.animation.ObjectAnimator
++import android.animation.ValueAnimator
+ import android.content.Context
++import android.graphics.Color
++import android.provider.Settings
+ import android.text.TextUtils
++import android.view.animation.LinearInterpolator
++import android.widget.FrameLayout
+ import android.util.AttributeSet
+ import android.view.Gravity
+ import android.view.View
+@@ -35,6 +41,7 @@ class KeyguardIndicationArea(context: Context, private val attrs: AttributeSet?)
+         setId(R.id.keyguard_indication_area)
+         orientation = LinearLayout.VERTICAL
+ 
++        addView(metroIrisScanTrack())
+         addView(indicationTopRow(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+         addView(
+             indicationBottomRow(),
+@@ -84,6 +91,72 @@ class KeyguardIndicationArea(context: Context, private val attrs: AttributeSet?)
+         }
+     }
+ 
++    private var metroIrisTrack: FrameLayout? = null
++    private var metroIrisBar: View? = null
++    private var metroIrisAnim: ObjectAnimator? = null
++
++    private fun metroIrisScanTrack(): View {
++        val density = context.resources.displayMetrics.density
++        val trackW = (144f * density).toInt()
++        val trackH = (3f * density).toInt().coerceAtLeast(2)
++        val barW = (48f * density).toInt()
++        val bar = View(context).apply {
++            setBackgroundColor(readMetroAccent())
++            layoutParams = FrameLayout.LayoutParams(barW, MATCH_PARENT)
++        }
++        val track = FrameLayout(context).apply {
++            tag = "metro_iris_scan_bar"
++            setBackgroundColor(0xFF26262A.toInt())
++            visibility = View.GONE
++            layoutParams = LinearLayout.LayoutParams(trackW, trackH).apply {
++                gravity = Gravity.CENTER_HORIZONTAL
++                bottomMargin = (8f * density).toInt()
++            }
++            addView(bar)
++        }
++        metroIrisTrack = track
++        metroIrisBar = bar
++        return track
++    }
++
++    private fun readMetroAccent(): Int {
++        return try {
++            val raw = Settings.Secure.getString(context.contentResolver, "metro_accent_color")
++            if (!raw.isNullOrBlank()) Color.parseColor(raw.trim()) else 0xFFE3007D.toInt()
++        } catch (_: Throwable) {
++            0xFFE3007D.toInt()
++        }
++    }
++
++    fun setMetroIrisScanning(running: Boolean) {
++        val track = metroIrisTrack ?: return
++        val bar = metroIrisBar ?: return
++        if (running) {
++            bar.setBackgroundColor(readMetroAccent())
++            track.visibility = View.VISIBLE
++            metroIrisAnim?.cancel()
++            val density = context.resources.displayMetrics.density
++            val travel = (144f - 48f) * density
++            metroIrisAnim = ObjectAnimator.ofFloat(bar, View.TRANSLATION_X, 0f, travel).apply {
++                duration = 900L
++                repeatCount = ValueAnimator.INFINITE
++                repeatMode = ValueAnimator.REVERSE
++                interpolator = LinearInterpolator()
++                start()
++            }
++        } else {
++            metroIrisAnim?.cancel()
++            metroIrisAnim = null
++            track.visibility = View.GONE
++        }
++    }
++
++    override fun onDetachedFromWindow() {
++        metroIrisAnim?.cancel()
++        metroIrisAnim = null
++        super.onDetachedFromWindow()
++    }
++
+     private fun Int.dp(): Int {
+         return context.resources.getDimensionPixelSize(this)
+     }
 diff --git a/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt b/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt
 index a3cdd7341..2d44415a0 100644
 --- a/packages/SystemUI/src/com/android/systemui/qs/footer/domain/interactor/FooterActionsInteractor.kt
@@ -983,6 +1083,46 @@ index d9d4feb25..5d29696c4 100644
      }
  
      @JvmStatic
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+index 78b0da52d..d9acaf7a8 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/KeyguardIndicationController.java
+@@ -111,6 +111,7 @@ import com.android.systemui.dock.DockManager;
+ import com.android.systemui.keyguard.KeyguardIndication;
+ import com.android.systemui.keyguard.KeyguardIndicationRotateTextViewController;
+ import com.android.systemui.keyguard.ScreenLifecycle;
++import com.android.systemui.keyguard.ui.view.KeyguardIndicationArea;
+ import com.android.systemui.keyguard.domain.interactor.KeyguardInteractor;
+ import com.android.systemui.keyguard.shared.model.AuthenticationFlags;
+ import com.android.systemui.keyguard.util.IndicationHelper;
+@@ -1660,8 +1661,15 @@ public class KeyguardIndicationController {
+         @Override
+         public void onBiometricRunningStateChanged(boolean running,
+                 BiometricSourceType biometricSourceType) {
+-            if (!running && biometricSourceType == FACE) {
+-                showTrustAgentErrorMessage(mTrustAgentErrorMessage);
++            if (biometricSourceType == FACE) {
++                if (mIndicationArea instanceof KeyguardIndicationArea) {
++                    ((KeyguardIndicationArea) mIndicationArea).setMetroIrisScanning(running);
++                }
++                if (running) {
++                    showBiometricMessage("looking for you\u2026", null, FACE);
++                } else {
++                    showTrustAgentErrorMessage(mTrustAgentErrorMessage);
++                }
+             }
+         }
+ 
+@@ -1669,6 +1677,9 @@ public class KeyguardIndicationController {
+         public void onBiometricAuthenticated(int userId, BiometricSourceType biometricSourceType,
+                 boolean isStrongBiometric) {
+             super.onBiometricAuthenticated(userId, biometricSourceType, isStrongBiometric);
++            if (biometricSourceType == FACE && mIndicationArea instanceof KeyguardIndicationArea) {
++                ((KeyguardIndicationArea) mIndicationArea).setMetroIrisScanning(false);
++            }
+             hideBiometricMessage();
+             if (biometricSourceType == FACE) {
+                 mFaceAcquiredMessageDeferral.reset();
 diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java b/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
 index 513611c04..140126e79 100644
 --- a/packages/SystemUI/src/com/android/systemui/statusbar/notification/row/ActivatableNotificationView.java
@@ -1058,6 +1198,79 @@ index 22525f492..c4d1b24e6 100644
          mFocusOverlayStroke = getResources().getDimension(R.dimen.notification_focus_stroke_width);
      }
  
+diff --git a/packages/SystemUI/src/com/android/systemui/statusbar/phone/SystemUIDialog.java b/packages/SystemUI/src/com/android/systemui/statusbar/phone/SystemUIDialog.java
+index ae0ec90bb..07d3e7c43 100644
+--- a/packages/SystemUI/src/com/android/systemui/statusbar/phone/SystemUIDialog.java
++++ b/packages/SystemUI/src/com/android/systemui/statusbar/phone/SystemUIDialog.java
+@@ -20,11 +20,16 @@ import android.app.AlertDialog;
+ import android.app.Dialog;
+ import android.content.BroadcastReceiver;
+ import android.content.Context;
++import android.content.DialogInterface;
+ import android.content.Intent;
+ import android.content.IntentFilter;
+ import android.content.res.Configuration;
+ import android.graphics.Insets;
++import android.graphics.Color;
+ import android.graphics.drawable.Drawable;
++import android.graphics.drawable.GradientDrawable;
++import android.provider.Settings;
++import android.widget.Button;
+ import android.os.Bundle;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+@@ -410,6 +415,51 @@ public class SystemUIDialog extends AlertDialog {
+ 
+         mDelegate.onStart(this);
+         start();
++        applyMetroDialogStyle();
++    }
++
++    private void applyMetroDialogStyle() {
++        try {
++            final float d = mContext.getResources().getDisplayMetrics().density;
++            int accent = 0xFFE3007D;
++            String raw = Settings.Secure.getString(
++                    mContext.getContentResolver(), "metro_accent_color");
++            if (raw != null && !raw.trim().isEmpty()) {
++                accent = Color.parseColor(raw.trim());
++            }
++            Window w = getWindow();
++            if (w != null) {
++                GradientDrawable bg = new GradientDrawable();
++                bg.setShape(GradientDrawable.RECTANGLE);
++                bg.setCornerRadius(0f);
++                bg.setColor(0xFF1A1A1D);
++                bg.setStroke(Math.max(1, Math.round(1f * d)), 0xFF3A3A40);
++                w.setBackgroundDrawable(bg);
++            }
++            Button pos = getButton(DialogInterface.BUTTON_POSITIVE);
++            if (pos != null) {
++                GradientDrawable fill = new GradientDrawable();
++                fill.setShape(GradientDrawable.RECTANGLE);
++                fill.setCornerRadius(0f);
++                fill.setColor(accent);
++                pos.setBackground(fill);
++                pos.setTextColor(Color.WHITE);
++            }
++            for (int which : new int[] {
++                    DialogInterface.BUTTON_NEGATIVE, DialogInterface.BUTTON_NEUTRAL }) {
++                Button btn = getButton(which);
++                if (btn != null) {
++                    GradientDrawable outline = new GradientDrawable();
++                    outline.setShape(GradientDrawable.RECTANGLE);
++                    outline.setCornerRadius(0f);
++                    outline.setColor(0xFF0B0B0C);
++                    outline.setStroke(Math.max(2, Math.round(2f * d)), Color.WHITE);
++                    btn.setBackground(outline);
++                    btn.setTextColor(Color.WHITE);
++                }
++            }
++        } catch (Throwable ignored) {
++        }
+     }
+ 
+     /**
 diff --git a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt b/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt
 index 3b5a8e93d..9171310cb 100644
 --- a/packages/SystemUI/src/com/android/systemui/volume/dialog/sliders/ui/VolumeDialogSliderViewBinder.kt

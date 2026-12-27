@@ -22,4 +22,6 @@
     <dimen name="bottom_sheet_corner_radius">0dp</dimen>
     <dimen name="overlay_button_corner_radius">0dp</dimen>
     <dimen name="overlay_action_container_corner_radius">2dp</dimen>
+    <dimen name="media_output_dialog_corner_radius">0dp</dimen>
+    <dimen name="internet_dialog_corner_radius">0dp</dimen>
 </resources>

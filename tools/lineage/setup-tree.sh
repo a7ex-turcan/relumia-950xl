@@ -207,6 +207,7 @@ EOF
 		echo "    $M/privapp-permissions-metro.xml:\$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/privapp-permissions-metro.xml"
 		if [ -n "$METRO_PKGS" ]; then
 			echo "PRODUCT_PACKAGES +=$METRO_PKGS"
+			echo "PRODUCT_DEXPREOPT_SPEED_APPS +=$METRO_PKGS"
 		fi
 	} > "$M/cityman-metro.mk"
 	echo "   staged bootanimation.zip +$METRO_PKGS"

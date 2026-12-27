@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SPDX-FileCopyrightText: relumia-950xl contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    Lumia 950 XL Windows Hello Iris phrasing for Metro Lockscreen & Biometric prompts.
+-->
+<resources>
+    <string name="biometric_dialog_face_icon_description_authenticating">looking for you…</string>
+    <string name="biometric_dialog_face_icon_description_authenticated">hello · iris recognized</string>
+    <string name="keyguard_face_successful_unlock_alt1">hello · iris recognized</string>
+    <string name="keyguard_face_failed">iris not recognized</string>
+</resources>
