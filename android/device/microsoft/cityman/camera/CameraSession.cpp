@@ -1085,6 +1085,8 @@ std::vector<uint8_t> CameraSession::buildResultMetadata(const std::vector<uint8_
     add(ANDROID_SENSOR_TIMESTAMP, &timestampNs, 1);
     add(ANDROID_SENSOR_EXPOSURE_TIME, &expNs, 1);
     add(ANDROID_SENSOR_SENSITIVITY, &iso, 1);
+    const int32_t postRawBoost = 100;
+    add(ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST, &postRawBoost, 1);
     const float dynBlack[4] = {64.0f, 64.0f, 64.0f, 64.0f};
     const int32_t dynWhite = 1023;
     const camera_metadata_rational_t neutral[3] = {
