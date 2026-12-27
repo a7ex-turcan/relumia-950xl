@@ -45,28 +45,68 @@ QualityResult IrisMatcher::extractDescriptor(const IrFrame& irOn, const IrFrame&
     }
 
     // W10M OEM\MMO\Camera\tertiary\cropWidthLeft = 300 (at 1920 -> 150 at 960x544).
-    // Focus on the central optically-aligned eye band (512x256 in 960x544 space).
+    // Nominal optically-aligned eye band (512x256 in 960x544 space).
     const int roiW = std::min(512, irOn.width - 16);
     const int roiH = std::min(256, irOn.height - 16);
-    const int roiX = std::clamp(150 + (irOn.width - 150 - roiW) / 2, 4, irOn.width - roiW - 4);
-    const int roiY = std::clamp((irOn.height - roiH) / 2, 4, irOn.height - roiH - 4);
+    const int nomX = std::clamp(150 + (irOn.width - 150 - roiW) / 2, 4, irOn.width - roiW - 4);
+    const int nomY = std::clamp((irOn.height - roiH) / 2, 4, irOn.height - roiH - 4);
 
-    // 1. Compute ROI mean + active 850 nm IR-ON minus IR-OFF differential (anti-spoof).
-    double onSum = 0.0;
-    double diffSum = 0.0;
+    // 1. Fast IR-reflection centroid tracking (stride 4, ~0.3 ms) inside the eye band
+    //    so natural +/-3 cm holding offsets stay aligned to the 8x4 HOG grid.
     const bool hasOff = (irOff.width == irOn.width && irOff.height == irOn.height &&
                          irOff.y8.size() == irOn.y8.size());
+    int roiX = nomX;
+    int roiY = nomY;
+    if (hasOff) {
+        const int srchX0 = std::max(4, nomX - 48);
+        const int srchY0 = std::max(4, nomY - 32);
+        const int srchX1 = std::min(irOn.width - 4, nomX + roiW + 48);
+        const int srchY1 = std::min(irOn.height - 4, nomY + roiH + 32);
+        double wSum = 0.0;
+        double wx = 0.0;
+        double wy = 0.0;
+        for (int y = srchY0; y < srchY1; y += 4) {
+            const uint8_t* pOn = irOn.y8.data() + y * irOn.width;
+            const uint8_t* pOff = irOff.y8.data() + y * irOff.width;
+            for (int x = srchX0; x < srchX1; x += 4) {
+                if (pOn[x] >= 252) continue; // ignore specular highlights / glasses glare
+                int d = static_cast<int>(pOn[x]) - static_cast<int>(pOff[x]);
+                if (d > 10) {
+                    double w = static_cast<double>(d);
+                    wSum += w;
+                    wx += w * x;
+                    wy += w * y;
+                }
+            }
+        }
+        if (wSum > 500.0) {
+            int cx = static_cast<int>(wx / wSum);
+            int cy = static_cast<int>(wy / wSum);
+            int dx = std::clamp(cx - (nomX + roiW / 2), -48, 48);
+            int dy = std::clamp(cy - (nomY + roiH / 2), -32, 32);
+            roiX = std::clamp(nomX + dx, 4, irOn.width - roiW - 4);
+            roiY = std::clamp(nomY + dy, 4, irOn.height - roiH - 4);
+        }
+    }
+
+    // 2. Compute ROI mean + active 850 nm IR-ON minus IR-OFF differential (anti-spoof).
+    double onSum = 0.0;
+    double diffSum = 0.0;
+    double validPix = 0.0;
     for (int y = roiY; y < roiY + roiH; y++) {
         const uint8_t* pOn = irOn.y8.data() + y * irOn.width;
         const uint8_t* pOff = hasOff ? (irOff.y8.data() + y * irOff.width) : nullptr;
         for (int x = roiX; x < roiX + roiW; x++) {
             onSum += pOn[x];
-            if (pOff) diffSum += std::max(0, static_cast<int>(pOn[x]) - static_cast<int>(pOff[x]));
+            if (pOff && pOn[x] < 252) {
+                diffSum += std::max(0, static_cast<int>(pOn[x]) - static_cast<int>(pOff[x]));
+                validPix += 1.0;
+            }
         }
     }
     const double nPix = static_cast<double>(roiW) * roiH;
     out.roiMean = static_cast<float>(onSum / nPix);
-    out.irDelta = hasOff ? static_cast<float>(diffSum / nPix) : out.roiMean;
+    out.irDelta = hasOff ? static_cast<float>(diffSum / std::max(1.0, validPix)) : out.roiMean;
 
     if (out.roiMean < 18.0f) return QualityResult::TOO_DARK;
     if (out.roiMean > 242.0f) return QualityResult::TOO_BRIGHT;
@@ -87,7 +127,7 @@ QualityResult IrisMatcher::extractDescriptor(const IrFrame& irOn, const IrFrame&
         float v = static_cast<float>(irOn.y8[y * irOn.width + x]);
         if (hasOff) {
             float off = static_cast<float>(irOff.y8[y * irOff.width + x]);
-            v = std::max(0.0f, v - 0.85f * off);
+            v = std::max(0.0f, v - 0.95f * off);
         }
         return v;
     };

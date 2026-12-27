@@ -42,11 +42,7 @@ done
 
 sleep 1
 ST=$(cat /sys/bus/spi/devices/spi0.0/status 2>/dev/null || echo "no-uc120")
-log "UC120 up: $ST"
-case "$ST" in
-*orient=CC1*)
-	log "NOTE: plug is on CC1 while HD3SS460 is static CC2 (POL=1); flip USB-C plug 180 deg if no video" ;;
-esac
+log "UC120 up (auto-reversible HD3SS460 POL): $ST"
 
 # If a USB-PD monitor connects as UFP (waiting for sink DR_Swap), nudge data_role -> host once.
 i=0

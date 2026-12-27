@@ -51,6 +51,20 @@ float getMatchThreshold() {
     float v = std::strtof(prop.c_str(), nullptr);
     return std::clamp(v, 0.50f, 0.99f);
 }
+
+// Proportional 1-burst AE toward the Siiri 850 nm sweet spot (~105 luma) while keeping
+// exposure/gain within proven Siiri sensor limits [80..1050] / [64..420].
+void adaptExposure(float roiMean, int& exposure, int& gain) {
+    if (roiMean < 55.0f) {
+        float scale = std::clamp(105.0f / std::max(roiMean, 12.0f), 1.25f, 2.0f);
+        exposure = std::clamp(static_cast<int>(exposure * scale), 80, 1050);
+        gain = std::clamp(gain + 48, 64, 420);
+    } else if (roiMean > 185.0f) {
+        float scale = std::clamp(105.0f / roiMean, 0.45f, 0.80f);
+        exposure = std::clamp(static_cast<int>(exposure * scale), 80, 1050);
+        gain = std::clamp(gain - 48, 64, 420);
+    }
+}
 }  // namespace
 
 IrisSession::IrisSession(int32_t sensorId, int32_t userId, std::shared_ptr<ISessionCallback> cb)
@@ -152,8 +166,8 @@ void IrisSession::runEnrollLoop(std::shared_ptr<std::atomic<bool>> cancelFlag,
 
     sendFrame(AcquiredInfo::START, EnrollmentStage::UNKNOWN);
 
-    int exposure = 550;
-    int gain = 224;
+    int exposure = 700;
+    int gain = 280;
     mCamera.setExposureGain(exposure, gain);
 
     if (!mCamera.start()) {
@@ -197,61 +211,77 @@ void IrisSession::runEnrollLoop(std::shared_ptr<std::atomic<bool>> cancelFlag,
         if (previewWin) renderPreviewFrame(previewWin, offFrame);
         if (cancelFlag->load()) break;
 
-        // 3. Synchronize to a fresh frame boundary and fire a short eye-safe 850 nm IR burst
-        // (1 transition + up to 2 lit frames = ~100 ms, strictly below the 220 ms HW safety timer).
+        // Bright-ambient guard: if room/window NIR is already saturating before IR fires,
+        // step exposure down first so we don't blow out the 850 nm burst and waste a cooldown.
+        if (offFrame.meanLuma > 155.0f && exposure > 120) {
+            exposure = std::max(80, exposure / 2);
+            gain = std::max(64, gain - 64);
+            mCamera.setExposureGain(exposure, gain);
+            mCamera.grabFrame(offFrame, 250);
+            mCamera.grabFrame(offFrame, 250);
+            if (previewWin) renderPreviewFrame(previewWin, offFrame);
+        }
+
+        // 3. Synchronize to a fresh frame boundary and fire a minimal eye-safe 850 nm IR burst
+        // (1 transition + 2 lit frames = ~95 ms, strictly below the 220 ms HW safety timer).
+        // Turn IR OFF immediately after capture so feature extraction runs with IR already off.
         mCamera.drainFrames(4);
         if (!mCamera.setIrIlluminator(true, 8)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
 
-        cityman::iris::IrFrame onFrame;
-        // Skip 1 transition frame while IR LED stabilizes, then evaluate up to 2 illuminated frames.
-        mCamera.grabFrame(onFrame, 250);
+        cityman::iris::IrFrame transF, litA, litB;
+        mCamera.grabFrame(transF, 220);
+        bool okA = !cancelFlag->load() && mCamera.grabFrame(litA, 220);
+        bool okB = !cancelFlag->load() && mCamera.grabFrame(litB, 220);
+        mCamera.setIrIlluminator(false, 0);
+
+        // Pick the better-illuminated frame (higher mean luma = settled IR exposure).
+        cityman::iris::IrFrame* bestOn = nullptr;
+        if (okA && okB) {
+            bestOn = (litB.meanLuma >= litA.meanLuma) ? &litB : &litA;
+        } else if (okA) {
+            bestOn = &litA;
+        } else if (okB) {
+            bestOn = &litB;
+        }
+
         bool gotGood = false;
-        for (int f = 0; f < 2 && !cancelFlag->load(); f++) {
-            if (!mCamera.grabFrame(onFrame, 250)) break;
-            if (previewWin) renderPreviewFrame(previewWin, onFrame);
+        if (bestOn && !cancelFlag->load()) {
+            if (previewWin) renderPreviewFrame(previewWin, *bestOn);
 
             cityman::iris::IrisDescriptor desc;
-            auto qr = cityman::iris::IrisMatcher::extractDescriptor(onFrame, offFrame, desc);
+            auto qr = cityman::iris::IrisMatcher::extractDescriptor(*bestOn, offFrame, desc);
             {
                 std::lock_guard<std::mutex> lk(mStateLock);
                 mLastIrDelta = desc.irDelta;
             }
-            if (qr == cityman::iris::QualityResult::TOO_DARK) {
-                exposure = std::min(1050, exposure + 150);
-                gain = std::min(400, gain + 48);
+            if (qr == cityman::iris::QualityResult::TOO_DARK ||
+                qr == cityman::iris::QualityResult::TOO_BRIGHT) {
+                adaptExposure(desc.roiMean, exposure, gain);
                 mCamera.setExposureGain(exposure, gain);
                 sendFrame(qualityToAcquired(qr), EnrollmentStage::WAITING_FOR_CENTERING);
-                continue;
-            }
-            if (qr == cityman::iris::QualityResult::TOO_BRIGHT) {
-                exposure = std::max(120, exposure - 150);
-                gain = std::max(64, gain - 48);
+            } else if (qr != cityman::iris::QualityResult::OK) {
+                adaptExposure(desc.roiMean, exposure, gain);
                 mCamera.setExposureGain(exposure, gain);
                 sendFrame(qualityToAcquired(qr), EnrollmentStage::WAITING_FOR_CENTERING);
-                continue;
+            } else {
+                adaptExposure(desc.roiMean, exposure, gain);
+                mCamera.setExposureGain(exposure, gain);
+                captured.push_back(desc.vec);
+                gotGood = true;
+                int remaining =
+                        cityman::iris::kTemplatesPerEnrollment - static_cast<int>(captured.size());
+                ALOGI("Iris enroll capture %zu/%d (irDelta=%.1f sharp=%.1f roiMean=%.1f)",
+                      captured.size(), cityman::iris::kTemplatesPerEnrollment, desc.irDelta,
+                      desc.sharpness, desc.roiMean);
+                if (remaining > 0) {
+                    sendFrame(AcquiredInfo::GOOD, EnrollmentStage::HOLD_STILL_IN_CENTER);
+                    if (mCb) mCb->onEnrollmentProgress(0, remaining);
+                }
             }
-            if (qr != cityman::iris::QualityResult::OK) {
-                sendFrame(qualityToAcquired(qr), EnrollmentStage::WAITING_FOR_CENTERING);
-                continue;
-            }
-
-            captured.push_back(desc.vec);
-            gotGood = true;
-            int remaining = cityman::iris::kTemplatesPerEnrollment - static_cast<int>(captured.size());
-            ALOGI("Iris enroll capture %zu/%d (irDelta=%.1f sharp=%.1f)",
-                  captured.size(), cityman::iris::kTemplatesPerEnrollment,
-                  desc.irDelta, desc.sharpness);
-            if (remaining > 0) {
-                sendFrame(AcquiredInfo::GOOD, EnrollmentStage::HOLD_STILL_IN_CENTER);
-                if (mCb) mCb->onEnrollmentProgress(0, remaining);
-            }
-            break;
         }
-        // Always turn IR illuminator OFF promptly after short burst.
-        mCamera.setIrIlluminator(false, 0);
         if (!gotGood && !cancelFlag->load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
@@ -299,8 +329,8 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
         }
     }
 
-    int exposure = 550;
-    int gain = 224;
+    int exposure = 700;
+    int gain = 280;
     mCamera.setExposureGain(exposure, gain);
 
     if (!mCamera.start()) {
@@ -312,7 +342,7 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
     mCamera.setIndicatorLed(true);
 
     const float threshold = getMatchThreshold();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool firstFrameSent = false;
     bool matched = false;
     int32_t matchedId = -1;
@@ -339,38 +369,60 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
         }
         if (cancelFlag->load()) break;
 
-        // Synchronize to a fresh frame boundary and fire a short eye-safe 850 nm IR burst
-        // (~100 ms total, strictly below the 220 ms PMI8994 HW safety timer).
+        // Pre-burst bright ambient guard so sunlit / bright office scenes converge immediately.
+        if (offFrame.meanLuma > 155.0f && exposure > 120) {
+            exposure = std::max(80, exposure / 2);
+            gain = std::max(64, gain - 64);
+            mCamera.setExposureGain(exposure, gain);
+            mCamera.grabFrame(offFrame, 250);
+            mCamera.grabFrame(offFrame, 250);
+        }
+
+        // Synchronize to a fresh frame boundary and fire a minimal eye-safe 850 nm IR burst
+        // (~95 ms total, strictly below the 220 ms PMI8994 HW safety timer).
+        // Turn IR OFF immediately after capture before running feature extraction & matching.
         mCamera.drainFrames(4);
         if (!mCamera.setIrIlluminator(true, 8)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
             continue;
         }
 
-        cityman::iris::IrFrame onFrame;
-        mCamera.grabFrame(onFrame, 250);
-        for (int f = 0; f < 2 && !cancelFlag->load(); f++) {
-            if (!mCamera.grabFrame(onFrame, 250)) break;
+        cityman::iris::IrFrame transF, litA, litB;
+        mCamera.grabFrame(transF, 220);
+        bool okA = !cancelFlag->load() && mCamera.grabFrame(litA, 220);
+        bool okB = !cancelFlag->load() && mCamera.grabFrame(litB, 220);
+        mCamera.setIrIlluminator(false, 0);
 
+        // Evaluate the two captured frames offline (best-lit first).
+        cityman::iris::IrFrame* frames[2] = {nullptr, nullptr};
+        int nFrames = 0;
+        if (okA && okB) {
+            if (litB.meanLuma >= litA.meanLuma) {
+                frames[0] = &litB;
+                frames[1] = &litA;
+            } else {
+                frames[0] = &litA;
+                frames[1] = &litB;
+            }
+            nFrames = 2;
+        } else if (okA) {
+            frames[0] = &litA;
+            nFrames = 1;
+        } else if (okB) {
+            frames[0] = &litB;
+            nFrames = 1;
+        }
+
+        for (int f = 0; f < nFrames && !cancelFlag->load() && !matched; f++) {
             cityman::iris::IrisDescriptor desc;
-            auto qr = cityman::iris::IrisMatcher::extractDescriptor(onFrame, offFrame, desc);
+            auto qr = cityman::iris::IrisMatcher::extractDescriptor(*frames[f], offFrame, desc);
             {
                 std::lock_guard<std::mutex> lk(mStateLock);
                 mLastIrDelta = desc.irDelta;
             }
-            if (qr == cityman::iris::QualityResult::TOO_DARK) {
-                exposure = std::min(1050, exposure + 150);
-                gain = std::min(400, gain + 48);
+            if (f == 0) {
+                adaptExposure(desc.roiMean, exposure, gain);
                 mCamera.setExposureGain(exposure, gain);
-                sendAuthFrame(qualityToAcquired(qr));
-                continue;
-            }
-            if (qr == cityman::iris::QualityResult::TOO_BRIGHT) {
-                exposure = std::max(120, exposure - 150);
-                gain = std::max(64, gain - 48);
-                mCamera.setExposureGain(exposure, gain);
-                sendAuthFrame(qualityToAcquired(qr));
-                continue;
             }
             if (qr != cityman::iris::QualityResult::OK) {
                 sendAuthFrame(qualityToAcquired(qr));
@@ -398,7 +450,6 @@ void IrisSession::runAuthenticateLoop(std::shared_ptr<std::atomic<bool>> cancelF
             if (validAttempts >= 4) break;
         }
 
-        mCamera.setIrIlluminator(false, 0);
         if (!detectOnly && validAttempts >= 4) break;
     }
 
