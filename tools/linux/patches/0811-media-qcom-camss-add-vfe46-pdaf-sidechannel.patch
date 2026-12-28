@@ -138,7 +138,7 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
  	for (i = VFE_LINE_RDI0; i < vfe->res->line_num; i++)
  		if (value0 & VFE_0_IRQ_STATUS_0_line_n_REG_UPDATE(i))
  			vfe->isr_ops.reg_update(vfe, i);
-@@ -2272,6 +2316,194 @@
+@@ -2272,6 +2316,222 @@
  	.get = vfe46_param_lsc_get,
  };
  module_param_cb(vfe46_lsc, &vfe46_lsc_ops, NULL, 0664);
@@ -283,7 +283,7 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
 +	spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
 +}
 +
-+static void vfe46_pdaf_stop(struct vfe_device *vfe, bool hw_access)
++static void vfe46_pdaf_quiesce(struct vfe_device *vfe)
 +{
 +	unsigned long flags;
 +
@@ -293,9 +293,37 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
 +		return;
 +	}
 +	WRITE_ONCE(vfe46_pdaf.active, false);
++	if (vfe->power_count > 0) {
++		/*
++		 * Stop WM6 writes cleanly on the next RDI1 boundary without
++		 * touching XBAR yet: clearing XBAR_SEL from RDI1 (0xd) to 0x0
++		 * while PIX is still running would reconnect WM6 (4 KiB buffer)
++		 * to live 1.2 MiB PIX LUMA and overrun straight into the next
++		 * IOVA page (0xffc00000), faulting fda44000.iommu.
++		 */
++		vfe_wm_set_framedrop_pattern(vfe, VFE46_PDAF_WM, 0);
++		vfe_wm_enable(vfe, VFE46_PDAF_WM, 0);
++		vfe_enable_irq_wm_line(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1, 0);
++		vfe_reg_update(vfe, VFE_LINE_RDI1);
++	}
++	spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++}
++
++static void vfe46_pdaf_stop(struct vfe_device *vfe, bool hw_access)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&vfe46_pdaf.lock, flags);
++	if (vfe46_pdaf.vfe != vfe) {
++		spin_unlock_irqrestore(&vfe46_pdaf.lock, flags);
++		return;
++	}
++	WRITE_ONCE(vfe46_pdaf.active, false);
 +	vfe46_pdaf.vfe = NULL;
 +	if (hw_access && vfe->power_count > 0) {
++		vfe_wm_set_framedrop_pattern(vfe, VFE46_PDAF_WM, 0);
 +		vfe_wm_enable(vfe, VFE46_PDAF_WM, 0);
++		vfe_wm_frame_based(vfe, VFE46_PDAF_WM, 0);
 +		vfe_bus_disconnect_wm_from_rdi(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1);
 +		vfe_enable_irq_wm_line(vfe, VFE46_PDAF_WM, VFE_LINE_RDI1, 0);
 +		vfe_set_cgc_override(vfe, VFE46_PDAF_WM, 0);
@@ -333,7 +361,7 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
  
  static const struct vfe_hw_ops_gen1 vfe_ops_gen1_4_6 = {
  	.bus_connect_wm_to_rdi = vfe_bus_connect_wm_to_rdi,
-@@ -2311,15 +2482,27 @@
+@@ -2311,15 +2510,33 @@
  	.wm_set_ub_cfg = vfe_wm_set_ub_cfg,
  };
  
@@ -349,11 +377,19 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
  static int vfe46_disable(struct vfe_line *line)
  {
 -	if (line->id == VFE_LINE_PIX)
++	struct vfe_device *vfe = to_vfe(line);
++	int ret;
++
 +	if (line->id == VFE_LINE_PIX) {
-+		vfe46_pdaf_stop(to_vfe(line), true);
- 		vfe46_clear_active_pix(to_vfe(line));
++		vfe46_pdaf_quiesce(vfe);
++		vfe46_clear_active_pix(vfe);
 +	}
- 	return vfe_gen1_disable(line);
++	ret = vfe_gen1_disable(line);
++	if (line->id == VFE_LINE_PIX)
++		vfe46_pdaf_stop(vfe, true);
++	return ret;
+-		vfe46_clear_active_pix(to_vfe(line));
+-	return vfe_gen1_disable(line);
  }
  
  static void vfe46_pm_domain_off(struct vfe_device *vfe)
@@ -362,7 +398,7 @@ hardware Bayer-to-NV12 viewfinder on MSM8994:
  	vfe46_clear_active_pix(vfe);
  	vfe_pm_domain_off(vfe);
  }
-@@ -2337,7 +2522,7 @@
+@@ -2337,7 +2556,7 @@
  	.reg_update = vfe_reg_update,
  	.subdev_init = vfe_subdev_init,
  	.vfe_disable = vfe46_disable,

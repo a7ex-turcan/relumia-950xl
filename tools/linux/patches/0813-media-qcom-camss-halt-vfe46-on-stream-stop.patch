@@ -1,0 +1,36 @@
+From: relumia-950xl
+Subject: [PATCH 0813] media: qcom: camss: halt and reset VFE 4.6 on stream stop before STREAMOFF unmaps DMABUFs
+
+On MSM8994 VFE 4.6, vfe_gen1_disable() disables write masters and clears
+VFE_0_BUS_CFG, but defers the VFE AXI bus bridge halt (vfe_gen1_halt) until
+vfe_put() runs on device close. Meanwhile, video_stop_streaming() returns
+to vb2_core_streamoff() so any remaining in-flight AXI write burst or
+residual WM state can outlive buffer unmapping on fda44000.iommu.
+
+Halt the VFE 4.6 AXI bus bridge and issue a clean global reset directly
+inside vfe46_disable() once stream_count reaches 0 (clearing was_streaming
+so vfe_put() does not double-halt), after PIX/CAMIF and the WM6 PDAF
+side-channel have been quiesced and disconnected cleanly.
+---
+--- a/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
++++ b/drivers/media/platform/qcom/camss/camss-vfe-4-6.c
+@@ -2542,6 +2542,19 @@
+ 	ret = vfe_gen1_disable(line);
+ 	if (line->id == VFE_LINE_PIX)
+ 		vfe46_pdaf_stop(vfe, true);
++
++	/*
++	 * Drain and halt the VFE AXI bus bridge and reset VFE while VB2/DMABUF
++	 * buffers are still mapped in fda44000.iommu.
++	 */
++	mutex_lock(&vfe->stream_lock);
++	if (vfe->stream_count == 0 && vfe->was_streaming) {
++		vfe->was_streaming = 0;
++		vfe_gen1_halt(vfe);
++		vfe_reset(vfe);
++	}
++	mutex_unlock(&vfe->stream_lock);
++
+ 	return ret;
+ }
+ 
