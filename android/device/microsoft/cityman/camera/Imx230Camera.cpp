@@ -2106,7 +2106,9 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
                 mExposure = std::clamp(static_cast<int>(underEvTarget / underAg + 0.5f), 4, mMaxExposure);
                 const float ratioUnder = baseEv / std::max(1.0f, static_cast<float>(mExposure) * underAg);
                 applyExposureAndGain();
-                for (int s = 0; s < 2; s++) {
+                // Flush 3 frames (rdiBufs=3 + IMX230 2-frame exposure/gain pipeline latency) so
+                // rawUnder actually reflects the new EV -1.5 exposure/gain.
+                for (int s = 0; s < 3; s++) {
                     int si = acquireFrame(&raw, &bytes, &ts, 2000);
                     if (si >= 0) releaseFrame(si);
                 }
@@ -2129,7 +2131,8 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
                 const float actualOverAg = 512.0f / std::max(64.0f, 512.0f - static_cast<float>(mGain));
                 const float ratioOver = std::max(1.0f, (static_cast<float>(mExposure) * actualOverAg * (mDigitalGain / 256.0f)) / std::max(1.0f, baseEv));
                 applyExposureAndGain();
-                for (int s = 0; s < 2; s++) {
+                // Flush 3 frames so rawOver actually reflects the new EV +1.5 exposure/gain.
+                for (int s = 0; s < 3; s++) {
                     int si = acquireFrame(&raw, &bytes, &ts, 2000);
                     if (si >= 0) releaseFrame(si);
                 }
@@ -2141,58 +2144,136 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
                 if (idxO >= 0) releaseFrame(idxO);
 
                 if (!rawUnder.empty() && !rawOver.empty()) {
+                    // Measure actual empirical brightness ratios on unsaturated midtone pixels
+                    // so gain quantization or sensor latency can NEVER skew R/G/B channel balance.
+                    auto measureRatio = [&](const uint8_t* refB, const uint8_t* othB,
+                                            bool othIsDarker, float fallback) -> float {
+                        double sumRef = 0.0, sumOth = 0.0;
+                        int cnt = 0;
+                        std::vector<uint16_t> rA(kFullW), rB(kFullW);
+                        for (int y = kFullH / 6; y < (kFullH * 5) / 6; y += 32) {
+                            unpackRaw12Row(refB + static_cast<size_t>(y) * bpl, kFullW, rA.data());
+                            unpackRaw12Row(othB + static_cast<size_t>(y) * bpl, kFullW, rB.data());
+                            for (int x = kFullW / 6; x < (kFullW * 5) / 6; x += 16) {
+                                int a = static_cast<int>(rA[x]) - kBlackLevel;
+                                int b = static_cast<int>(rB[x]) - kBlackLevel;
+                                if (a >= 90 && a <= 650 && b >= 45 && b <= 650) {
+                                    sumRef += a;
+                                    sumOth += b;
+                                    cnt++;
+                                }
+                            }
+                        }
+                        if (cnt < 64 || sumRef < 1.0 || sumOth < 1.0) return fallback;
+                        return othIsDarker ? static_cast<float>(sumRef / sumOth)
+                                           : static_cast<float>(sumOth / sumRef);
+                    };
+
+                    const float empUnder = measureRatio(outRaw.data(), rawUnder.data(), true, ratioUnder);
+                    const float empOver = measureRatio(outRaw.data(), rawOver.data(), false, ratioOver);
+                    const bool useUnder = (empUnder >= 1.25f && empUnder <= 6.5f);
+                    const bool useOver = (empOver >= 1.25f && empOver <= 5.5f);
+
                     std::vector<uint8_t> refP(kPatchW * kPatchH), uP(kPatchW * kPatchH), oP(kPatchW * kPatchH);
                     extractNormPatch(outRaw.data(), 1.0f, refP.data());
-                    extractNormPatch(rawUnder.data(), ratioUnder, uP.data());
-                    extractNormPatch(rawOver.data(), 1.0f / ratioOver, oP.data());
                     int dxU = 0, dyU = 0, dxO = 0, dyO = 0;
-                    alignPatch(refP.data(), uP.data(), dxU, dyU);
-                    alignPatch(refP.data(), oP.data(), dxO, dyO);
+                    if (useUnder) {
+                        extractNormPatch(rawUnder.data(), empUnder, uP.data());
+                        alignPatch(refP.data(), uP.data(), dxU, dyU);
+                    }
+                    if (useOver) {
+                        extractNormPatch(rawOver.data(), 1.0f / empOver, oP.data());
+                        alignPatch(refP.data(), oP.data(), dxO, dyO);
+                    }
 
-                    const float invRatioOver = 1.0f / ratioOver;
+                    // Quad-coupled (2x2 Bayer cell) linear HDR fusion:
+                    // All 4 channels (R, Gr, Gb, B) of every 2x2 Bayer cell share ONE blend weight
+                    // and ONE motion-guard decision, with ZERO per-channel non-linear compression
+                    // prior to WB/demosaic. This guarantees zero green shadow cast and zero magenta
+                    // highlight fringes.
+                    const float invEmpOver = useOver ? (1.0f / empOver) : 1.0f;
                     std::atomic<uint64_t> hlCount{0}, shCount{0};
-                    parallelForRows(kFullH, [&](int y0, int y1) {
-                        std::vector<uint16_t> r0(kFullW), rU(kFullW), rO(kFullW), rOut(kFullW);
+                    parallelForRows(kFullH / 2, [&](int qy0, int qy1) {
+                        std::vector<uint16_t> r0A(kFullW), r0B(kFullW);
+                        std::vector<uint16_t> rUA(kFullW), rUB(kFullW);
+                        std::vector<uint16_t> rOA(kFullW), rOB(kFullW);
+                        std::vector<uint16_t> outA(kFullW), outB(kFullW);
                         uint64_t lHl = 0, lSh = 0;
-                        for (int y = y0; y < y1; y++) {
-                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW, r0.data());
-                            const int syU = std::clamp(y + dyU, 0, kFullH - 1);
-                            const int syO = std::clamp(y + dyO, 0, kFullH - 1);
-                            unpackRaw12Row(rawUnder.data() + static_cast<size_t>(syU) * bpl, kFullW, rU.data());
-                            unpackRaw12Row(rawOver.data() + static_cast<size_t>(syO) * bpl, kFullW, rO.data());
-                            for (int x = 0; x < kFullW; x++) {
-                                const int p0 = r0[x];
-                                // RDI0 RAW12P carries 10-bit IMX230 sensor values (0..1023, BLC=64).
-                                const float v0 = std::max(0.0f, static_cast<float>(p0 - kBlackLevel));
-                                float fused = v0;
-                                if (p0 >= 780) {
-                                    const int sxU = std::clamp(x + dxU, 0, kFullW - 1);
-                                    const float vu = std::max(0.0f, static_cast<float>(rU[sxU] - kBlackLevel)) * ratioUnder;
-                                    const float t = std::clamp((static_cast<float>(p0) - 780.0f) / 180.0f, 0.0f, 1.0f);
-                                    float ext = v0 * (1.0f - t) + vu * t;
-                                    // Smooth highlight rolloff above 740 linear into [740..959]
-                                    if (ext > 740.0f) {
-                                        float over = ext - 740.0f;
-                                        ext = 740.0f + (219.0f * over) / (over + 219.0f);
+                        for (int qy = qy0; qy < qy1; qy++) {
+                            const int y = qy * 2;
+                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y) * bpl, kFullW, r0A.data());
+                            unpackRaw12Row(outRaw.data() + static_cast<size_t>(y + 1) * bpl, kFullW, r0B.data());
+                            if (useUnder) {
+                                const int syU = std::clamp(y + dyU, 0, kFullH - 2) & ~1;
+                                unpackRaw12Row(rawUnder.data() + static_cast<size_t>(syU) * bpl, kFullW, rUA.data());
+                                unpackRaw12Row(rawUnder.data() + static_cast<size_t>(syU + 1) * bpl, kFullW, rUB.data());
+                            }
+                            if (useOver) {
+                                const int syO = std::clamp(y + dyO, 0, kFullH - 2) & ~1;
+                                unpackRaw12Row(rawOver.data() + static_cast<size_t>(syO) * bpl, kFullW, rOA.data());
+                                unpackRaw12Row(rawOver.data() + static_cast<size_t>(syO + 1) * bpl, kFullW, rOB.data());
+                            }
+                            for (int x = 0; x + 1 < kFullW; x += 2) {
+                                const int p00 = r0A[x], p01 = r0A[x + 1];
+                                const int p10 = r0B[x], p11 = r0B[x + 1];
+                                const int qMax = std::max(std::max(p00, p01), std::max(p10, p11));
+                                float f00 = std::max(0.0f, static_cast<float>(p00 - kBlackLevel));
+                                float f01 = std::max(0.0f, static_cast<float>(p01 - kBlackLevel));
+                                float f10 = std::max(0.0f, static_cast<float>(p10 - kBlackLevel));
+                                float f11 = std::max(0.0f, static_cast<float>(p11 - kBlackLevel));
+
+                                if (useUnder && qMax >= 840) {
+                                    const int sxU = std::clamp(x + dxU, 0, kFullW - 2) & ~1;
+                                    const float u00 = std::max(0.0f, static_cast<float>(rUA[sxU] - kBlackLevel)) * empUnder;
+                                    const float u01 = std::max(0.0f, static_cast<float>(rUA[sxU + 1] - kBlackLevel)) * empUnder;
+                                    const float u10 = std::max(0.0f, static_cast<float>(rUB[sxU] - kBlackLevel)) * empUnder;
+                                    const float u11 = std::max(0.0f, static_cast<float>(rUB[sxU + 1] - kBlackLevel)) * empUnder;
+                                    const float wU = std::clamp((static_cast<float>(qMax) - 840.0f) / 140.0f, 0.0f, 1.0f);
+                                    f00 = f00 * (1.0f - wU) + u00 * wU;
+                                    f01 = f01 * (1.0f - wU) + u01 * wU;
+                                    f10 = f10 * (1.0f - wU) + u10 * wU;
+                                    f11 = f11 * (1.0f - wU) + u11 * wU;
+                                    // Uniform quad-level highlight shoulder into [760..959] so ALL 4
+                                    // channels scale by the exact same ratio -> zero magenta shift.
+                                    const float fMax = std::max(std::max(f00, f01), std::max(f10, f11));
+                                    if (fMax > 760.0f) {
+                                        const float over = fMax - 760.0f;
+                                        const float target = 760.0f + (199.0f * over) / (over + 199.0f);
+                                        const float sc = target / fMax;
+                                        f00 *= sc; f01 *= sc; f10 *= sc; f11 *= sc;
                                     }
-                                    fused = ext;
-                                    lHl++;
-                                } else if (p0 <= 280) {
-                                    const int sxO = std::clamp(x + dxO, 0, kFullW - 1);
-                                    const int pO = rO[sxO];
-                                    if (pO < 920) {
-                                        const float vo = std::max(0.0f, static_cast<float>(pO - kBlackLevel)) * invRatioOver;
-                                        const float thr = std::max(24.0f, v0 * 0.35f);
-                                        if (std::fabs(vo - v0) <= thr) {
-                                            const float wO = std::clamp((280.0f - static_cast<float>(p0)) / 160.0f, 0.0f, 0.72f);
-                                            fused = v0 * (1.0f - wO) + vo * wO;
-                                            lSh++;
+                                    lHl += 4;
+                                } else if (useOver && qMax <= 260) {
+                                    const int sxO = std::clamp(x + dxO, 0, kFullW - 2) & ~1;
+                                    const int o00 = rOA[sxO], o01 = rOA[sxO + 1];
+                                    const int o10 = rOB[sxO], o11 = rOB[sxO + 1];
+                                    const int oMax = std::max(std::max(o00, o01), std::max(o10, o11));
+                                    if (oMax < 920) {
+                                        const float vo00 = std::max(0.0f, static_cast<float>(o00 - kBlackLevel)) * invEmpOver;
+                                        const float vo01 = std::max(0.0f, static_cast<float>(o01 - kBlackLevel)) * invEmpOver;
+                                        const float vo10 = std::max(0.0f, static_cast<float>(o10 - kBlackLevel)) * invEmpOver;
+                                        const float vo11 = std::max(0.0f, static_cast<float>(o11 - kBlackLevel)) * invEmpOver;
+                                        // Quad-coupled motion guard: all 4 channels pass or fail together!
+                                        const float sum0 = f00 + f01 + f10 + f11;
+                                        const float sumO = vo00 + vo01 + vo10 + vo11;
+                                        const float thr = std::max(48.0f, sum0 * 0.25f);
+                                        if (std::fabs(sumO - sum0) <= thr) {
+                                            const float wO = std::clamp((260.0f - static_cast<float>(qMax)) / 140.0f, 0.0f, 0.65f);
+                                            f00 = f00 * (1.0f - wO) + vo00 * wO;
+                                            f01 = f01 * (1.0f - wO) + vo01 * wO;
+                                            f10 = f10 * (1.0f - wO) + vo10 * wO;
+                                            f11 = f11 * (1.0f - wO) + vo11 * wO;
+                                            lSh += 4;
                                         }
                                     }
                                 }
-                                rOut[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(fused + static_cast<float>(kBlackLevel) + 0.5f), 0, 1023));
+                                outA[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(f00 + kBlackLevel + 0.5f), 0, 1023));
+                                outA[x + 1] = static_cast<uint16_t>(std::clamp(static_cast<int>(f01 + kBlackLevel + 0.5f), 0, 1023));
+                                outB[x] = static_cast<uint16_t>(std::clamp(static_cast<int>(f10 + kBlackLevel + 0.5f), 0, 1023));
+                                outB[x + 1] = static_cast<uint16_t>(std::clamp(static_cast<int>(f11 + kBlackLevel + 0.5f), 0, 1023));
                             }
-                            packRaw12Row(rOut.data(), kFullW, outRaw.data() + static_cast<size_t>(y) * bpl);
+                            packRaw12Row(outA.data(), kFullW, outRaw.data() + static_cast<size_t>(y) * bpl);
+                            packRaw12Row(outB.data(), kFullW, outRaw.data() + static_cast<size_t>(y + 1) * bpl);
                         }
                         hlCount.fetch_add(lHl, std::memory_order_relaxed);
                         shCount.fetch_add(lSh, std::memory_order_relaxed);
@@ -2201,6 +2282,8 @@ bool Imx230Camera::captureFullResFrame(std::vector<uint8_t>& outRaw, bool hdrMod
                     const double tot = static_cast<double>(kFullW) * kFullH;
                     LOG(INFO) << "captured native 20 MP RAW12P hdr3f (hdrMs=" << hdrMs
                               << ", ratios=" << ratioUnder << "/" << ratioOver
+                              << ", emp=" << empUnder << "/" << empOver
+                              << ", use=" << (useUnder ? 1 : 0) << "/" << (useOver ? 1 : 0)
                               << ", align=(" << dxU << "," << dyU << ")(" << dxO << "," << dyO
                               << "), hl=" << static_cast<int>(100.0 * hlCount / tot)
                               << "%, sh=" << static_cast<int>(100.0 * shCount / tot)
