@@ -228,6 +228,27 @@ Sony IMX230 (module 0x0a/0xeaca rev 5, sensor 0x0230):
  
  	return 0;
  }
+@@ -1594,13 +1594,20 @@
+ 	if (!sensor->reset && !sensor->xshutdown) {
+ 		u8 retry = 100;
+ 		u32 reset;
+ 
+ 		rval = ccs_write(sensor, SOFTWARE_RESET, CCS_SOFTWARE_RESET_ON);
++		if (rval < 0) {
++			msleep(10);
++			rval = ccs_write(sensor, SOFTWARE_RESET,
++					 CCS_SOFTWARE_RESET_ON);
++		}
+ 		if (rval < 0) {
+ 			dev_err(dev, "software reset failed\n");
+ 			goto out_cci_addr_fail;
+ 		}
+ 
++		/* IMX230 holds I2C quiet briefly during internal software reset */
++		usleep_range(5000, 6000);
+ 		do {
+ 			rval = ccs_read(sensor, SOFTWARE_RESET, &reset);
+ 			reset = !rval && reset == CCS_SOFTWARE_RESET_OFF;
 @@ -1747,11 +1755,33 @@
  			goto out;
  

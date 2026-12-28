@@ -66,7 +66,7 @@ diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
 diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
 --- /dev/null
 +++ b/drivers/media/i2c/rohm-bu242xx.c
-@@ -0,0 +1,446 @@
+@@ -0,0 +1,460 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ROHM BU242xx OIS + AF MCU/DSP V4L2 lens actuator driver.
@@ -243,27 +243,34 @@ diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
 +	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 +	struct bu242xx_dev *bu = sd_to_bu(sd);
 +	struct i2c_client *client = bu->client;
-+	int ret;
++	int ret = 0, attempt;
 +
 +	mutex_lock(&bu->lock);
-+	ret = regulator_bulk_enable(ARRAY_SIZE(bu->supplies), bu->supplies);
++	for (attempt = 0; attempt < 2; attempt++) {
++		ret = regulator_bulk_enable(ARRAY_SIZE(bu->supplies), bu->supplies);
++		if (ret)
++			goto out_unlock;
++
++		msleep(attempt == 0 ? 25 : 40);
++
++		ret = bu_poll_ready(client);
++		if (!ret)
++			ret = bu_write_reg(client, BU_REG_OIS_CTRL, 0x01);
++		if (!ret)
++			ret = bu_poll_ready(client);
++		if (!ret)
++			ret = bu_write_reg(client, BU_REG_AF_CMD, 0x02);
++		if (!ret)
++			break;
++
++		dev_warn(dev, "BU242xx init attempt %d failed (%d)\n",
++			 attempt + 1, ret);
++		regulator_bulk_disable(ARRAY_SIZE(bu->supplies), bu->supplies);
++		if (attempt == 0)
++			msleep(20);
++	}
 +	if (ret)
 +		goto out_unlock;
-+
-+	msleep(25);
-+
-+	ret = bu_poll_ready(client);
-+	if (!ret)
-+		ret = bu_write_reg(client, BU_REG_OIS_CTRL, 0x01);
-+	if (!ret)
-+		ret = bu_poll_ready(client);
-+	if (!ret)
-+		ret = bu_write_reg(client, BU_REG_AF_CMD, 0x02);
-+	if (ret) {
-+		dev_warn(dev, "BU242xx init failed (%d)\n", ret);
-+		regulator_bulk_disable(ARRAY_SIZE(bu->supplies), bu->supplies);
-+		goto out_unlock;
-+	}
 +
 +	bu->init_jiffies = jiffies;
 +	bu->powered = true;
@@ -355,7 +362,14 @@ diff --git a/drivers/media/i2c/rohm-bu242xx.c b/drivers/media/i2c/rohm-bu242xx.c
 +
 +static int bu_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
 +{
-+	return pm_runtime_resume_and_get(sd->dev);
++	int ret = pm_runtime_resume_and_get(sd->dev);
++
++	if (ret < 0 && sd->dev->power.runtime_error) {
++		/* Clear sticky pm_runtime error from a transient CCI timeout and retry. */
++		pm_runtime_set_suspended(sd->dev);
++		ret = pm_runtime_resume_and_get(sd->dev);
++	}
++	return ret;
 +}
 +
 +static int bu_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)

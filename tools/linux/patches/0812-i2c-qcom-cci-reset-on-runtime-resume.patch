@@ -1,0 +1,26 @@
+From: relumia-950xl
+Subject: [PATCH 0812] i2c: qcom-cci: reset CCI controller cleanly on runtime resume
+
+When CAMSS_TOP_GDSC power-collapses between camera sessions or stream
+transitions, the CCI controller loses hardware state (including IRQ masks).
+Unmask CCI_IRQ_MASK_0 via cci_init() before issuing cci_reset() in
+cci_resume_runtime(), then re-run cci_init() to restore timing registers,
+without ever poisoning pm_runtime error state on the parent CCI device.
+---
+ drivers/i2c/busses/i2c-qcom-cci.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/i2c/busses/i2c-qcom-cci.c b/drivers/i2c/busses/i2c-qcom-cci.c
+--- a/drivers/i2c/busses/i2c-qcom-cci.c
++++ b/drivers/i2c/busses/i2c-qcom-cci.c
+@@ -495,6 +495,10 @@ static int __maybe_unused cci_resume_runtime(struct device *dev)
+ 	if (ret)
+ 		return ret;
+ 
++	/* Unmask RST_DONE_ACK first so cci_reset() completes after GDSC collapse. */
++	cci_init(cci);
++	cci_reset(cci);
++
+ 	cci_init(cci);
+ 	return 0;
+ }

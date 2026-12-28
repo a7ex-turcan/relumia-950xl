@@ -80,7 +80,23 @@ constexpr const char* kVfe46GammaPath = "/sys/module/qcom_camss/parameters/vfe46
 constexpr const char* kVfe46LscPath = "/sys/module/qcom_camss/parameters/vfe46_lsc";
 constexpr const char* kVfe46PdafPath = "/sys/module/qcom_camss/parameters/vfe46_pdaf";
 constexpr const char* kImx230PdafPath = "/sys/module/ccs/parameters/imx230_pdaf";
-constexpr const char* kBu242OisModePath = "/sys/bus/i2c/devices/7-003e/ois_mode";
+std::string findBu242OisModePath() {
+    DIR* d = opendir("/sys/bus/i2c/devices");
+    if (!d) return "/sys/bus/i2c/devices/9-003e/ois_mode";
+    std::string found;
+    while (struct dirent* de = readdir(d)) {
+        std::string name(de->d_name);
+        if (name.size() >= 5 && name.compare(name.size() - 5, 5, "-003e") == 0) {
+            std::string p = "/sys/bus/i2c/devices/" + name + "/ois_mode";
+            if (access(p.c_str(), W_OK) == 0) {
+                found = p;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found.empty() ? std::string("/sys/bus/i2c/devices/9-003e/ois_mode") : found;
+}
 
 // Binary snapshot exposed by camss-vfe-4-6.c (0811) on /sys/module/qcom_camss/parameters/vfe46_pdaf.
 struct __attribute__((packed)) Vfe46PdafSnapshot {
@@ -455,19 +471,36 @@ inline void processRgb(int r, int g, int b, int rGainQ8, int bGainQ8, int lscQ8,
     int bl = b > kBlackLevel ? (((b - kBlackLevel) * lscQ8) >> 8) : 0;
     const int maxRaw = std::max(rl, std::max(gl, bl));
 
-    int rw = clamp959((rl * rGainQ8) >> 8);
-    int gw = clamp959(gl);
-    int bw = clamp959((bl * bGainQ8) >> 8);
+    // Keep white-balanced channels UNCLAMPED before highlight compression so R/B WB gains
+    // (~1.6x..2.0x) never hard-clip ahead of G and create magenta fringes around white surfaces.
+    int rw = (rl * rGainQ8) >> 8;
+    int gw = gl;
+    int bw = (bl * bGainQ8) >> 8;
+    const int maxWb = std::max(rw, std::max(gw, bw));
 
-    // Smooth highlight roll-off across 831..959 so clipped lamps/windows render pure white
-    // instead of turning neon magenta when green clips ahead of red/blue.
-    if (maxRaw > 831) {
-        const int alpha = std::min(128, maxRaw - 831);
-        const int maxWb = std::max(rw, std::max(gw, bw));
-        rw += ((maxWb - rw) * alpha) >> 7;
-        gw += ((maxWb - gw) * alpha) >> 7;
-        bw += ((maxWb - bw) * alpha) >> 7;
+    // Hue-preserving filmic highlight shoulder across 640..1900 -> 640..959:
+    // scales all 3 channels uniformly by the same ratio so whites retain texture & zero color shift.
+    if (maxWb > 640) {
+        const int over = maxWb - 640;
+        const int target = 640 + (319 * over) / (over + 319);
+        rw = (rw * target) / maxWb;
+        gw = (gw * target) / maxWb;
+        bw = (bw * target) / maxWb;
     }
+
+    // Only when raw sensor channels themselves clip (840..959), smoothly blend toward neutral
+    // achromatic white so clipped lamps/windows stay pure white instead of tinting.
+    if (maxRaw > 840) {
+        const int alpha = std::min(128, ((maxRaw - 840) * 128) / 119);
+        const int hi = std::max(rw, std::max(gw, bw));
+        rw += ((hi - rw) * alpha) >> 7;
+        gw += ((hi - gw) * alpha) >> 7;
+        bw += ((hi - bw) * alpha) >> 7;
+    }
+
+    rw = clamp959(rw);
+    gw = clamp959(gw);
+    bw = clamp959(bw);
 
     const int cr = (ccm[0] * rw + ccm[1] * gw + ccm[2] * bw) >> 8;
     const int cg = (ccm[3] * rw + ccm[4] * gw + ccm[5] * bw) >> 8;
@@ -969,7 +1002,7 @@ void Imx230Camera::initLuts() {
         if (x > 1.0f) x = 1.0f;
         float y = (x <= 0.0031308f) ? (12.92f * x) : (1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f);
         float sc = y * y * (3.0f - 2.0f * y);
-        y = 0.82f * y + 0.18f * sc;
+        y = 0.88f * y + 0.12f * sc;
         mGammaLut[i] = clampU8(static_cast<int>(y * 255.0f + 0.5f));
     }
     for (int i = 0; i <= 64; i++) {
@@ -2523,7 +2556,8 @@ void Imx230Camera::setLensOis(bool enable) {
     if (mLensFd < 0) return;
     if (enable) {
         // Select W10M BU242xx OIS mode: 2=video panning (0x0521=0x06), 1=still/VF (0x0521=0x02).
-        if (::android::base::WriteStringToFile(mVideoOisMode ? "2\n" : "1\n", kBu242OisModePath)) {
+        const std::string oisPath = findBu242OisModePath();
+        if (::android::base::WriteStringToFile(mVideoOisMode ? "2\n" : "1\n", oisPath)) {
             mOisEnabled = true;
             return;
         }
@@ -3117,7 +3151,7 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
         const uint8_t* uvPlane = frame + mPixUvOff;
 
         double yWeighted = 0.0, yWeightSum = 0.0;
-        int totalSamples = 0, hiSamples = 0;
+        int totalSamples = 0, hiSamples = 0, clipSamples = 0;
         double cbBiasSum = 0.0, crBiasSum = 0.0, awbYSum = 0.0;
         int awbCount = 0;
 
@@ -3131,7 +3165,8 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
                 yWeighted += Y * w;
                 yWeightSum += w;
                 totalSamples++;
-                if (Y >= 245) hiSamples++;
+                if (Y >= 230) hiSamples++;
+                if (Y >= 246) clipSamples++;
 
                 if (Y >= 40 && Y <= 228) {
                     const int cx = x & ~1;
@@ -3198,20 +3233,29 @@ void Imx230Camera::update3A(const uint8_t* frame, size_t bytes, int32_t aeCompSt
             }
         }
 
-        // Target W10M indoor sRGB brightness (~122/255) with EV compensation in gamma-2.2 space.
+        // Natural PureView indoor sRGB metering (~102/255) with active highlight protection so
+        // dark objects (monitors/chairs) never drag bright white surfaces +2 EV into clipping.
         const int32_t clampedEv = std::clamp(aeCompSteps, -6, 6);
         const float evScale = std::pow(2.0f, static_cast<float>(clampedEv) / 3.0f);
-        const float targetY = std::clamp(122.0f * std::pow(evScale, 1.0f / 2.2f), 42.0f, 205.0f);
+        const float targetY = std::clamp(102.0f * std::pow(evScale, 1.0f / 2.2f), 38.0f, 195.0f);
 
-        if (std::abs(aeY - targetY) <= 6.0f) {
-            mAeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
-            return;
-        }
+        const int hiPct = (totalSamples > 0) ? ((hiSamples * 100) / totalSamples) : 0;
+        const int clipPct = (totalSamples > 0) ? ((clipSamples * 100) / totalSamples) : 0;
 
         float ratio = std::pow(targetY / std::max(aeY, 5.0f), 2.2f);
-        // Protect bright windows/lamps from clipping while keeping dark indoor scenes bright.
-        if (totalSamples > 0 && (hiSamples * 100) / totalSamples >= 10 && ratio > 1.0f) {
-            ratio = 1.0f;
+        // Active highlight pullback: if >= 4% of frame is blowing out (Y >= 246), pull exposure
+        // down even if dark areas make average luma look normal; stop boosting if >= 8% is bright.
+        if (clampedEv <= 0) {
+            if (clipPct >= 10) {
+                ratio = std::min(ratio, 0.68f);
+            } else if (clipPct >= 4) {
+                ratio = std::min(ratio, 0.82f);
+            } else if (hiPct >= 8 && ratio > 1.0f) {
+                ratio = 1.0f;
+            }
+        }
+
+        if (ratio >= 0.92f && ratio <= 1.09f) {
             mAeState = ANDROID_CONTROL_AE_STATE_CONVERGED;
             return;
         }
@@ -4165,8 +4209,6 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                         const int16x8_t v1023 = vdupq_n_s16(1023);
                         const int16x8_t v959 = vdupq_n_s16(959);
                         const int16x8_t vBlk = vdupq_n_s16(kBlackLevel);
-                        const int16x8_t v831 = vdupq_n_s16(831);
-                        const int16x8_t v128 = vdupq_n_s16(128);
                         const int32x4_t vRG = vdupq_n_s32(rGainQ8);
                         const int32x4_t vBG = vdupq_n_s32(bGainQ8);
 
@@ -4210,32 +4252,53 @@ size_t Imx230Camera::renderToJpeg(const uint8_t* raw, int srcW, int srcH, int ds
                             int16x8_t bl = vcombine_s16(vmovn_s32(blLo), vmovn_s32(blHi));
                             int16x8_t maxRaw = vmaxq_s16(rl, vmaxq_s16(gl, bl));
 
-                            int16x8_t rw = vminq_s16(
-                                    vmaxq_s16(vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(rlLo, vRG), 8)),
-                                                           vmovn_s32(vshrq_n_s32(vmulq_s32(rlHi, vRG), 8))),
-                                              vZero16),
-                                    v959);
-                            int16x8_t gw = vminq_s16(vmaxq_s16(gl, vZero16), v959);
-                            int16x8_t bw = vminq_s16(
-                                    vmaxq_s16(vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(blLo, vBG), 8)),
-                                                           vmovn_s32(vshrq_n_s32(vmulq_s32(blHi, vBG), 8))),
-                                              vZero16),
-                                    v959);
+                            // Keep WB-scaled channels UNCLAMPED before filmic highlight compression
+                            // so R/B WB gains never hard-clip ahead of G and cause magenta fringes.
+                            int16x8_t rw = vmaxq_s16(
+                                    vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(rlLo, vRG), 8)),
+                                                 vmovn_s32(vshrq_n_s32(vmulq_s32(rlHi, vRG), 8))),
+                                    vZero16);
+                            int16x8_t gw = vmaxq_s16(gl, vZero16);
+                            int16x8_t bw = vmaxq_s16(
+                                    vcombine_s16(vmovn_s32(vshrq_n_s32(vmulq_s32(blLo, vBG), 8)),
+                                                 vmovn_s32(vshrq_n_s32(vmulq_s32(blHi, vBG), 8))),
+                                    vZero16);
 
-                            // Highlight roll-off across 831..959
-                            int16x8_t alpha = vminq_s16(vmaxq_s16(vsubq_s16(maxRaw, v831), vZero16), v128);
-                            if (vmaxvq_s16(alpha) > 0) {
-                                int16x8_t maxWb = vmaxq_s16(rw, vmaxq_s16(gw, bw));
-                                auto blend = [&](int16x8_t ch) -> int16x8_t {
-                                    int16x8_t d = vsubq_s16(maxWb, ch);
-                                    int32x4_t lo = vshrq_n_s32(
-                                            vmull_s16(vget_low_s16(d), vget_low_s16(alpha)), 7);
-                                    int32x4_t hi = vshrq_n_s32(vmull_high_s16(d, alpha), 7);
-                                    return vaddq_s16(ch, vcombine_s16(vmovn_s32(lo), vmovn_s32(hi)));
-                                };
-                                rw = blend(rw);
-                                gw = blend(gw);
-                                bw = blend(bw);
+                            int16x8_t maxWb = vmaxq_s16(rw, vmaxq_s16(gw, bw));
+                            if (vmaxvq_s16(maxWb) > 640 || vmaxvq_s16(maxRaw) > 840) {
+                                int16_t rA[8], gA[8], bA[8], mrA[8];
+                                vst1q_s16(rA, rw);
+                                vst1q_s16(gA, gw);
+                                vst1q_s16(bA, bw);
+                                vst1q_s16(mrA, maxRaw);
+                                for (int k = 0; k < 8; k++) {
+                                    int rk = rA[k], gk = gA[k], bk = bA[k];
+                                    int mw = std::max(rk, std::max(gk, bk));
+                                    if (mw > 640) {
+                                        int over = mw - 640;
+                                        int target = 640 + (319 * over) / (over + 319);
+                                        rk = (rk * target) / mw;
+                                        gk = (gk * target) / mw;
+                                        bk = (bk * target) / mw;
+                                    }
+                                    if (mrA[k] > 840) {
+                                        int a = std::min(128, ((mrA[k] - 840) * 128) / 119);
+                                        int hi = std::max(rk, std::max(gk, bk));
+                                        rk += ((hi - rk) * a) >> 7;
+                                        gk += ((hi - gk) * a) >> 7;
+                                        bk += ((hi - bk) * a) >> 7;
+                                    }
+                                    rA[k] = static_cast<int16_t>(clamp959(rk));
+                                    gA[k] = static_cast<int16_t>(clamp959(gk));
+                                    bA[k] = static_cast<int16_t>(clamp959(bk));
+                                }
+                                rw = vld1q_s16(rA);
+                                gw = vld1q_s16(gA);
+                                bw = vld1q_s16(bA);
+                            } else {
+                                rw = vminq_s16(rw, v959);
+                                gw = vminq_s16(gw, v959);
+                                bw = vminq_s16(bw, v959);
                             }
 
                             auto ccmRow = [&](int c0, int c1, int c2) -> int16x8_t {
